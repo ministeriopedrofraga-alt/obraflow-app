@@ -656,18 +656,20 @@ function checkinResolveMigratedStatus(activity, checkinAt, checkoutAt) {
   const rawStatus = String(activity?.status || '').trim();
   const planned = checkinParseNumber(activity?.plannedMeters);
   const executed = checkinParseNumber(activity?.executedMeters);
+  // Regra objetiva por metragem: bateu o previsto = Concluído; tem algo lançado abaixo do previsto = Parcial
+  if (planned > 0 && executed >= planned) return 'Concluído';
+  if (planned === 0 && executed > 0) return 'Concluído';
+  if (executed > 0 && executed < planned) return 'Parcial';
   if (rawStatus && rawStatus !== CHECKIN_EXTRA_LEGACY_STATUS && CHECKIN_STATUS.includes(rawStatus)) {
     // Se já tem check-in ativo mas o status ficou travado em "Não iniciado", corrige para "Iniciado"
     if (rawStatus === 'Não iniciado' && checkinAt && !checkoutAt) return 'Iniciado';
     return rawStatus;
   }
   if (checkoutAt) {
-    if (planned > 0 && executed > 0 && executed < planned) return 'Parcial';
+    if (planned > 0 && executed === 0) return 'Não iniciado';
     return 'Concluído';
   }
   if (checkinAt) return 'Iniciado';
-  if (planned > 0 && executed >= planned) return 'Concluído';
-  if (executed > 0) return 'Parcial';
   return 'Não iniciado';
 }
 
@@ -4691,34 +4693,59 @@ function checkinOpenReportPDF(initialScope = '') {
   const pathFor = key => points.map((p, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(p[key]).toFixed(1)}`).join(' ');
   const ticks = [0, maxValue / 2, maxValue];
 
-  // KPIs
-  const totalPlannedTasks = matchedActivities.reduce((s, item) => s + item.plannedTask, 0);
+  // KPIs (sem "Tarefas c/ Desvio" no cabeçalho — apenas Executadas e Não Executadas)
+  // No Fechamento do Dia (isDaily), considera todas as tarefas e metragens previstas no dia (inclusive saldos trazidos);
+  // no Período (Curva S), usa o previsto original sem duplicar saldos entre dias.
+  const kpiPlannedTask = item => (isDaily ? (item.isExtra ? 0 : 1) : item.plannedTask);
+  const kpiPlannedM = item => (item.isExtra ? 0 : (isDaily ? item.plannedM : item.origPlannedM));
+
+  const totalPlannedTasks = matchedActivities.reduce((s, item) => s + kpiPlannedTask(item), 0);
   const totalExtraTasks = matchedActivities.filter(item => item.isExtra).length;
   const totalExecutedTasks = matchedActivities.reduce((s, item) => s + item.executedTask, 0);
-  const totalCompletedTasks = matchedActivities.filter(item => item.isCompleted).length;
+  const totalCompletedTasks = matchedActivities.filter(item => checkinActivityBucket(item.activity) === 'completed').length;
   const totalPartialTasks = matchedActivities.filter(item => checkinActivityBucket(item.activity) === 'partial').length;
-  const totalDeviationTasks = matchedActivities.filter(item => item.isDeviation).length;
-  const totalPlannedM = matchedActivities.reduce((s, item) => s + (item.isExtra ? 0 : item.origPlannedM), 0);
-  const totalExecutedM = matchedActivities.reduce((s, item) => s + item.executedM, 0);
+  const totalExecutedCount = totalCompletedTasks + totalPartialTasks;
+  const totalNotExecutedTasks = matchedActivities.filter(item => checkinActivityBucket(item.activity) === 'notStarted').length;
+  const totalPlannedM = Math.round(matchedActivities.reduce((s, item) => s + kpiPlannedM(item), 0) * 100) / 100;
+  const totalExecutedM = Math.round(matchedActivities.reduce((s, item) => s + item.executedM, 0) * 100) / 100;
   const totalCrew = matchedActivities.reduce((s, item) => s + (Number(item.activity.actualCrew) || 0), 0);
   const totalPta = matchedActivities.reduce((s, item) => s + (Number(item.activity.ptaCount) || 0), 0);
   const totalForklift = matchedActivities.reduce((s, item) => s + (Number(item.activity.forkliftCount) || 0), 0);
   const adherencePct = totalPlannedTasks > 0 ? Math.round((totalExecutedTasks / totalPlannedTasks) * 100) : (totalExecutedTasks > 0 ? 100 : 0);
+
+  // Situação consolidada por tarefa ao longo do período (para indicar quando algo não feito num dia foi concluído em outro dia)
+  const periodTaskMap = new Map();
+  matchedActivities.forEach(({ report, activity, origPlannedM, executedM }) => {
+    const key = checkinActivityRecurrenceKey(report.dh, activity);
+    if (!key) return;
+    const entry = periodTaskMap.get(key) || {
+      plannedTotal: 0,
+      executedTotal: 0,
+      lastExecDate: '',
+      dates: new Set()
+    };
+    entry.plannedTotal = Math.round((entry.plannedTotal + origPlannedM) * 100) / 100;
+    entry.executedTotal = Math.round((entry.executedTotal + executedM) * 100) / 100;
+    entry.dates.add(report.workDate);
+    if (executedM > 0 && (!entry.lastExecDate || report.workDate > entry.lastExecDate)) {
+      entry.lastExecDate = report.workDate;
+    }
+    periodTaskMap.set(key, entry);
+  });
 
   // Resumo por disciplina
   const discOrder = checkinUniqueOptions([...CHECKIN_DISCIPLINES, ...matchedActivities.map(m => m.discipline)]);
   const byDiscipline = discOrder.map(disc => {
     const items = matchedActivities.filter(m => m.discipline === disc);
     if (!items.length) return null;
-    const plannedTasks = items.reduce((s, m) => s + m.plannedTask, 0);
+    const plannedTasks = items.reduce((s, m) => s + kpiPlannedTask(m), 0);
     const extraCount = items.filter(m => m.isExtra).length;
     const executedTasks = items.reduce((s, m) => s + m.executedTask, 0);
     const completed = items.filter(m => checkinActivityBucket(m.activity) === 'completed').length;
     const partial = items.filter(m => checkinActivityBucket(m.activity) === 'partial').length;
     const notStarted = items.filter(m => checkinActivityBucket(m.activity) === 'notStarted').length;
-    const deviations = items.filter(m => m.isDeviation).length;
-    const plannedM = items.reduce((s, m) => s + (m.isExtra ? 0 : m.origPlannedM), 0);
-    const executedM = items.reduce((s, m) => s + m.executedM, 0);
+    const plannedM = Math.round(items.reduce((s, m) => s + kpiPlannedM(m), 0) * 100) / 100;
+    const executedM = Math.round(items.reduce((s, m) => s + m.executedM, 0) * 100) / 100;
     const crew = items.reduce((s, m) => s + (Number(m.activity.actualCrew) || 0), 0);
     const topProblems = new Map();
     items.forEach(m => {
@@ -4735,7 +4762,6 @@ function checkinOpenReportPDF(initialScope = '') {
       completed,
       partial,
       notStarted,
-      deviations,
       adherencePct: plannedTasks > 0 ? Math.round((executedTasks / plannedTasks) * 100) : (executedTasks > 0 ? 100 : 0),
       plannedM,
       executedM,
@@ -4747,15 +4773,67 @@ function checkinOpenReportPDF(initialScope = '') {
 
   const sortedTasks = [...matchedActivities].sort((a, b) =>
     a.report.workDate.localeCompare(b.report.workDate)
+    || a.discipline.localeCompare(b.discipline, 'pt-BR')
     || a.report.dh.localeCompare(b.report.dh)
-    || a.discipline.localeCompare(b.discipline)
     || a.report.engineer.localeCompare(b.report.engineer, 'pt-BR')
   );
+
+  // Agrupamento do detalhamento por Dia -> Disciplina
+  const groupedByDay = [];
+  const dayMap = new Map();
+  sortedTasks.forEach(item => {
+    const dateKey = item.report.workDate;
+    let dayGroup = dayMap.get(dateKey);
+    if (!dayGroup) {
+      const weekdayName = CHECKIN_WEEKDAYS[new Date(`${dateKey}T12:00:00`).getDay()] || '';
+      dayGroup = {
+        date: dateKey,
+        label: `${weekdayName ? `${weekdayName}, ` : ''}${checkinFormatDate(dateKey)}`,
+        disciplines: new Map(),
+        totalTasks: 0,
+        completed: 0,
+        partial: 0,
+        notExecuted: 0,
+        plannedM: 0,
+        executedM: 0
+      };
+      dayMap.set(dateKey, dayGroup);
+      groupedByDay.push(dayGroup);
+    }
+    const bucket = checkinActivityBucket(item.activity);
+    dayGroup.totalTasks += 1;
+    if (bucket === 'completed') dayGroup.completed += 1;
+    else if (bucket === 'partial') dayGroup.partial += 1;
+    else dayGroup.notExecuted += 1;
+    dayGroup.plannedM = Math.round((dayGroup.plannedM + item.plannedM) * 100) / 100;
+    dayGroup.executedM = Math.round((dayGroup.executedM + item.executedM) * 100) / 100;
+
+    const discKey = item.discipline || 'Sem disciplina';
+    let discGroup = dayGroup.disciplines.get(discKey);
+    if (!discGroup) {
+      discGroup = {
+        discipline: discKey,
+        items: [],
+        completed: 0,
+        partial: 0,
+        notExecuted: 0,
+        plannedM: 0,
+        executedM: 0
+      };
+      dayGroup.disciplines.set(discKey, discGroup);
+    }
+    discGroup.items.push(item);
+    if (bucket === 'completed') discGroup.completed += 1;
+    else if (bucket === 'partial') discGroup.partial += 1;
+    else discGroup.notExecuted += 1;
+    discGroup.plannedM = Math.round((discGroup.plannedM + item.plannedM) * 100) / 100;
+    discGroup.executedM = Math.round((discGroup.executedM + item.executedM) * 100) / 100;
+  });
 
   const nowFormatted = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' }).format(new Date());
   const reportTitle = isDaily
     ? `RELATÓRIO DE FECHAMENTO DIÁRIO E CURVA S — ${checkinFormatDate(checkinSelectedDate)}`
-    : `RELATÓRIO CONSOLIDADO DE PRODUÇÃO, DESVIOS E CURVA S`;
+    : `RELATÓRIO CONSOLIDADO DE PRODUÇÃO E CURVA S`;
   const filterSummary = [
     isDaily ? `Data: ${checkinFormatDate(checkinSelectedDate)}` : `Período: ${checkinFormatDate(startDate)} a ${checkinFormatDate(endDate)}`,
     filterDh || 'Todos os DHs',
@@ -4811,12 +4889,12 @@ function checkinOpenReportPDF(initialScope = '') {
           <small>Tarefas Planejadas</small>
         </div>
         <div class="checkin-pdf-kpi is-green">
-          <b>${checkinNumber(totalExecutedTasks, 2)} (${adherencePct}%)</b>
-          <small>Avanço Tarefas (${totalCompletedTasks} concl. · ${totalPartialTasks} parc.)</small>
+          <b>${totalExecutedCount} (${adherencePct}%)</b>
+          <small>Executadas (${totalCompletedTasks} concl. · ${totalPartialTasks} parc.)</small>
         </div>
-        <div class="checkin-pdf-kpi is-red">
-          <b>${totalDeviationTasks}</b>
-          <small>Tarefas c/ Desvio</small>
+        <div class="checkin-pdf-kpi ${totalNotExecutedTasks ? 'is-red' : 'is-green'}">
+          <b>${totalNotExecutedTasks}</b>
+          <small>Não Executadas</small>
         </div>
         <div class="checkin-pdf-kpi is-blue">
           <b>${checkinNumber(totalPlannedM)} / ${checkinNumber(totalExecutedM)}</b>
@@ -4858,22 +4936,21 @@ function checkinOpenReportPDF(initialScope = '') {
       <!-- RESUMO POR DISCIPLINA -->
       <section class="checkin-pdf-section checkin-pdf-disc-section">
         <h2 class="checkin-pdf-h2 is-blue">
-          Desempenho e Desvios por Disciplina
+          Desempenho por Disciplina
         </h2>
         ${byDiscipline.length ? `
           <table class="checkin-pdf-table checkin-pdf-table-disc">
             <colgroup>
-              <col style="width:10%;">
-              <col style="width:8%;">
-              <col style="width:6%;">
-              <col style="width:6%;">
+              <col style="width:11%;">
+              <col style="width:9%;">
               <col style="width:7%;">
-              <col style="width:6.5%;">
-              <col style="width:9.5%;">
-              <col style="width:10%;">
-              <col style="width:7.5%;">
-              <col style="width:6.5%;">
-              <col style="width:23%;">
+              <col style="width:7%;">
+              <col style="width:8%;">
+              <col style="width:11%;">
+              <col style="width:11%;">
+              <col style="width:8%;">
+              <col style="width:7%;">
+              <col style="width:21%;">
             </colgroup>
             <thead>
               <tr>
@@ -4881,13 +4958,12 @@ function checkinOpenReportPDF(initialScope = '') {
                 <th class="col-center">TAREFAS PLAN.</th>
                 <th class="col-center">CONCL.</th>
                 <th class="col-center">PARC.</th>
-                <th class="col-center">NÃO INIC. / SUSP.</th>
-                <th class="col-center">C/ DESVIO</th>
+                <th class="col-center">NÃO EXEC.</th>
                 <th class="col-center">AVANÇO (TAREFAS)</th>
                 <th class="col-center">QTD PREV. / EXEC.</th>
                 <th class="col-center">SALDO QTD</th>
                 <th class="col-center">EFETIVO</th>
-                <th class="col-left">PRINCIPAIS MOTIVOS DE DESVIO</th>
+                <th class="col-left">OBSERVAÇÕES / MOTIVOS</th>
               </tr>
             </thead>
             <tbody>
@@ -4897,8 +4973,7 @@ function checkinOpenReportPDF(initialScope = '') {
                   <td class="col-center" style="font-weight:700;">${d.total}${d.extraCount ? ` (+${d.extraCount})` : ''}</td>
                   <td class="col-center" style="color:#15803d; font-weight:800;">${d.completed}</td>
                   <td class="col-center" style="color:#b45309; font-weight:700;">${d.partial}</td>
-                  <td class="col-center" style="color:#64748b;">${d.notStarted}</td>
-                  <td class="col-center" style="color:${d.deviations ? '#b91c1c' : '#15803d'}; font-weight:800;">${d.deviations}</td>
+                  <td class="col-center" style="color:${d.notStarted ? '#b91c1c' : '#64748b'}; font-weight:${d.notStarted ? '700' : '400'};">${d.notStarted}</td>
                   <td class="col-center" style="font-weight:800; color:${d.adherencePct >= 100 ? '#15803d' : '#0f172a'};">${checkinNumber(d.executedTasks, 2)} (${d.adherencePct}%)</td>
                   <td class="col-center">${checkinNumber(d.plannedM)} / ${checkinNumber(d.executedM)}</td>
                   <td class="col-center" style="font-weight:700; color:${d.diffM < 0 ? '#b91c1c' : '#15803d'};">${d.diffM > 0 ? '+' : ''}${checkinNumber(d.diffM)}</td>
@@ -4911,67 +4986,97 @@ function checkinOpenReportPDF(initialScope = '') {
         ` : `<p style="font-size:11px; color:#64748b;">Nenhuma atividade registrada neste período.</p>`}
       </section>
 
-      <!-- RELAÇÃO DE TAREFAS E DESVIOS -->
+      <!-- DETALHAMENTO SEPARADO POR DIA E DISCIPLINA -->
       <section class="checkin-pdf-section checkin-pdf-tasks-section">
         <h2 class="checkin-pdf-h2 is-dark">
-          Detalhamento de Atividades, Horários e Desvios (${sortedTasks.length} tarefas)
+          Detalhamento por Dia e Disciplina (${sortedTasks.length} ${sortedTasks.length === 1 ? 'registro' : 'registros'})
         </h2>
-        ${sortedTasks.length ? `
-          <table class="checkin-pdf-table checkin-pdf-table-tasks">
-            <colgroup>
-              <col style="width:7.5%;">
-              <col style="width:8.5%;">
-              <col style="width:11%;">
-              <col style="width:24%;">
-              <col style="width:7.5%;">
-              <col style="width:4%;">
-              <col style="width:5.5%;">
-              <col style="width:5.5%;">
-              <col style="width:5%;">
-              <col style="width:7.5%;">
-              <col style="width:14%;">
-            </colgroup>
-            <thead>
-              <tr>
-                <th class="col-center">DATA / DH</th>
-                <th class="col-left">DISCIPLINA / TURNO</th>
-                <th class="col-left">ENG. / EMPRESA</th>
-                <th class="col-left">LOCAL / ATIVIDADE</th>
-                <th class="col-center">INÍCIO / FIM</th>
-                <th class="col-center">EFET.</th>
-                <th class="col-center">PREV.</th>
-                <th class="col-center">EXEC.</th>
-                <th class="col-center">SALDO</th>
-                <th class="col-center">STATUS</th>
-                <th class="col-left">DESVIO / OBSERVAÇÕES</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${sortedTasks.map(({ report, activity, discipline, shift, company, isExtra, plannedM, executedM, diffM, isDeviation }) => {
-    const prob = activity.problemCode ? checkinProblemLabel(activity.problemCode, activity.problemOther) : '';
-    const obs = [prob ? `[${prob}]` : '', activity.notes || ''].filter(Boolean).join(' ') || '—';
-    const startTimeStr = checkinFormatTime(activity.checkinAt);
-    const endTimeStr = checkinFormatTime(activity.checkoutAt);
-    const currentStatus = checkinResolveMigratedStatus(activity, activity.checkinAt, activity.checkoutAt);
-    return `
-                  <tr class="${isDeviation ? 'is-deviation' : ''}">
-                    <td class="col-center" style="font-weight:700;">${checkinFormatDate(report.workDate)}<br><small style="color:#475569;">${esc(report.dh)}</small></td>
-                    <td class="col-left" style="font-weight:800;">${esc(discipline)}<br><small style="color:${shift === 'Noturno' ? '#1e3a8a' : '#b45309'}; font-weight:700;">${shift === 'Noturno' ? 'Noturno' : 'Diurno'}</small></td>
-                    <td class="col-left"><strong>${esc(report.engineer)}</strong><br><small style="color:#475569;">${esc(company || '—')}</small></td>
-                    <td class="col-left">${isExtra ? `<span class="checkin-pdf-badge-extra">EXTRA</span> ` : ''}<strong>${esc(activity.location || '—')}</strong><br><span style="color:#334155;">${esc([activity.pstItem, activity.scheduleId, activity.activity].filter(Boolean).join(' · '))}</span></td>
-                    <td class="col-center">${esc(startTimeStr)}<br><small style="color:#475569;">→ ${esc(endTimeStr)}</small></td>
-                    <td class="col-center">${Number(activity.actualCrew || 0) || '—'}</td>
-                    <td class="col-center">${checkinNumber(plannedM)} ${esc(activity.unit || 'm')}</td>
-                    <td class="col-center" style="font-weight:800;">${checkinNumber(executedM)} ${esc(activity.unit || 'm')}</td>
-                    <td class="col-center" style="font-weight:800; color:${diffM < 0 ? '#b91c1c' : '#15803d'};">${diffM > 0 ? '+' : ''}${checkinNumber(diffM)}</td>
-                    <td class="col-center" style="font-weight:700;">${esc(currentStatus)}</td>
-                    <td class="col-left" style="color:${prob ? '#b91c1c' : '#334155'}; font-weight:${prob ? '700' : '400'};">${esc(obs)}</td>
-                  </tr>
-                `;
-  }).join('')}
-            </tbody>
-          </table>
-        ` : `<div style="padding:20px; text-align:center; color:#64748b; border:1px dashed #cbd5e1; border-radius:6px;">Nenhuma tarefa encontrada para este filtro.</div>`}
+        ${groupedByDay.length ? groupedByDay.map(dayGroup => {
+          const orderedDiscs = [...dayGroup.disciplines.values()].sort((a, b) => {
+            const idxA = discOrder.indexOf(a.discipline);
+            const idxB = discOrder.indexOf(b.discipline);
+            return (idxA < 0 ? 99 : idxA) - (idxB < 0 ? 99 : idxB) || a.discipline.localeCompare(b.discipline, 'pt-BR');
+          });
+          return `
+            <div class="checkin-pdf-day-block">
+              <div class="checkin-pdf-day-head">
+                <strong>📅 ${esc(dayGroup.label)}</strong>
+                <span>${dayGroup.completed} concl. · ${dayGroup.partial} parc. · ${dayGroup.notExecuted} não exec. · Prev: ${checkinNumber(dayGroup.plannedM)} / Exec: ${checkinNumber(dayGroup.executedM)}</span>
+              </div>
+              ${orderedDiscs.map(discGroup => `
+                <div class="checkin-pdf-disc-subhead">
+                  <strong>${esc(discGroup.discipline)}</strong>
+                  <span>${discGroup.items.length} ${discGroup.items.length === 1 ? 'atividade' : 'atividades'} · ${discGroup.completed} concl. · ${discGroup.partial} parc. · ${discGroup.notExecuted} não exec. · Prev: ${checkinNumber(discGroup.plannedM)} / Exec: ${checkinNumber(discGroup.executedM)}</span>
+                </div>
+                <table class="checkin-pdf-table checkin-pdf-table-tasks">
+                  <colgroup>
+                    <col style="width:7%;">
+                    <col style="width:11%;">
+                    <col style="width:27%;">
+                    <col style="width:7.5%;">
+                    <col style="width:4.5%;">
+                    <col style="width:6%;">
+                    <col style="width:6%;">
+                    <col style="width:5.5%;">
+                    <col style="width:10.5%;">
+                    <col style="width:15%;">
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th class="col-center">DH / TURNO</th>
+                      <th class="col-left">ENG. / EMPRESA</th>
+                      <th class="col-left">LOCAL / ATIVIDADE</th>
+                      <th class="col-center">INÍCIO / FIM</th>
+                      <th class="col-center">EFET.</th>
+                      <th class="col-center">PREV.</th>
+                      <th class="col-center">EXEC.</th>
+                      <th class="col-center">SALDO</th>
+                      <th class="col-center">STATUS</th>
+                      <th class="col-left">OBSERVAÇÕES</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${discGroup.items.map(({ report, activity, shift, company, isExtra, plannedM, executedM }) => {
+                      const prob = activity.problemCode ? checkinProblemLabel(activity.problemCode, activity.problemOther) : '';
+                      const obs = [prob ? `[${prob}]` : '', activity.notes || ''].filter(Boolean).join(' ') || '—';
+                      const startTimeStr = checkinFormatTime(activity.checkinAt);
+                      const endTimeStr = checkinFormatTime(activity.checkoutAt);
+                      const currentStatus = checkinResolveMigratedStatus(activity, activity.checkinAt, activity.checkoutAt);
+                      const bucket = checkinActivityBucket(activity);
+                      const rowDiff = Math.round((executedM - plannedM) * 100) / 100;
+                      const unit = activity.unit || 'm';
+                      const recKey = checkinActivityRecurrenceKey(report.dh, activity);
+                      const periodInfo = !isDaily && recKey ? periodTaskMap.get(recKey) : null;
+                      let periodNoteHtml = '';
+                      if (periodInfo && periodInfo.dates.size > 1 && bucket !== 'completed' && periodInfo.lastExecDate && periodInfo.lastExecDate > report.workDate) {
+                        const completedLater = periodInfo.plannedTotal > 0 && periodInfo.executedTotal >= periodInfo.plannedTotal;
+                        const shortLastDate = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-digit' }).format(new Date(`${periodInfo.lastExecDate}T12:00:00`));
+                        periodNoteHtml = completedLater
+                          ? `<br><span class="checkin-pdf-status-note is-done">✓ Concl. em ${shortLastDate}</span>`
+                          : `<br><span class="checkin-pdf-status-note is-prog">↗ Avançou em ${shortLastDate}</span>`;
+                      }
+                      const statusClass = bucket === 'completed' ? 'is-done' : bucket === 'partial' ? 'is-partial' : 'is-pending';
+                      return `
+                        <tr class="${bucket === 'notStarted' ? 'is-not-executed' : ''}">
+                          <td class="col-center" style="font-weight:700;">${esc(report.dh)}<br><small style="color:${shift === 'Noturno' ? '#1e3a8a' : '#b45309'}; font-weight:700;">${shift === 'Noturno' ? 'Noturno' : 'Diurno'}</small></td>
+                          <td class="col-left"><strong>${esc(report.engineer)}</strong><br><small style="color:#475569;">${esc(company || '—')}</small></td>
+                          <td class="col-left">${isExtra ? `<span class="checkin-pdf-badge-extra">EXTRA</span> ` : ''}<strong>${esc(activity.location || '—')}</strong><br><span style="color:#334155;">${esc([activity.pstItem, activity.scheduleId, activity.activity].filter(Boolean).join(' · '))}</span></td>
+                          <td class="col-center">${esc(startTimeStr)}<br><small style="color:#475569;">→ ${esc(endTimeStr)}</small></td>
+                          <td class="col-center">${Number(activity.actualCrew || 0) || '—'}</td>
+                          <td class="col-center">${checkinNumber(plannedM)} ${esc(unit)}</td>
+                          <td class="col-center" style="font-weight:800;">${checkinNumber(executedM)} ${esc(unit)}</td>
+                          <td class="col-center" style="font-weight:800; color:${rowDiff < 0 ? '#b91c1c' : '#15803d'};">${rowDiff > 0 ? '+' : ''}${checkinNumber(rowDiff)}</td>
+                          <td class="col-center"><span class="checkin-pdf-status ${statusClass}">${esc(currentStatus)}</span>${periodNoteHtml}</td>
+                          <td class="col-left" style="color:${prob && bucket !== 'completed' ? '#b91c1c' : '#334155'}; font-weight:${prob && bucket !== 'completed' ? '700' : '400'};">${esc(obs)}</td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              `).join('')}
+            </div>
+          `;
+        }).join('') : `<div style="padding:20px; text-align:center; color:#64748b; border:1px dashed #cbd5e1; border-radius:6px;">Nenhuma tarefa encontrada para este filtro.</div>`}
       </section>
 
       <!-- ASSINATURAS -->

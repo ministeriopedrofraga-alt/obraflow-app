@@ -14790,8 +14790,109 @@ button.checkin-day-chip:hover {
   text-align: center;
 }
 
-.checkin-pdf-table tbody tr.is-deviation {
+.checkin-pdf-table tbody tr.is-deviation,
+.checkin-pdf-table tbody tr.is-not-executed {
   background: #fff8f8;
+}
+
+.checkin-pdf-day-block {
+  margin-bottom: 14px;
+}
+
+.checkin-pdf-day-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  background: #0f172a;
+  color: #ffffff;
+  border-radius: 5px 5px 0 0;
+  font-size: 10px;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.checkin-pdf-day-head strong {
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.checkin-pdf-day-head span {
+  font-size: 9px;
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+.checkin-pdf-disc-subhead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 10px;
+  margin-top: 6px;
+  background: #e2e8f0;
+  color: #0f172a;
+  border-left: 4px solid #2563eb;
+  font-size: 9.5px;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.checkin-pdf-disc-subhead strong {
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.checkin-pdf-disc-subhead span {
+  font-size: 8.8px;
+  color: #334155;
+  font-weight: 600;
+}
+
+.checkin-pdf-status {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 8.5px;
+  font-weight: 800;
+}
+
+.checkin-pdf-status.is-done {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.checkin-pdf-status.is-partial {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.checkin-pdf-status.is-pending {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.checkin-pdf-status-note {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 7.5px;
+  font-weight: 700;
+}
+
+.checkin-pdf-status-note.is-done {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+
+.checkin-pdf-status-note.is-prog {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
 }
 
 .checkin-pdf-badge-extra {
