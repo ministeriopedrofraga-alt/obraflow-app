@@ -14889,6 +14889,12 @@ button.checkin-day-chip:hover {
   border: 1px solid #a7f3d0;
 }
 
+.checkin-pdf-status-note.is-partial {
+  background: #fffbeb;
+  color: #b45309;
+  border: 1px solid #fde68a;
+}
+
 .checkin-pdf-status-note.is-prog {
   background: #eff6ff;
   color: #1d4ed8;
