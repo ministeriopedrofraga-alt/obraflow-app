@@ -21,7 +21,7 @@ try {
   localStorage.removeItem('obraflow_spools_v4');
   localStorage.removeItem('obraflow_spools_v3');
   localStorage.removeItem('obraflow_spools_v2');
-} catch (e) {}
+} catch (e) { }
 const SPOOL_LOG_KEY = 'obraflow_spool_daily_log_v4';
 
 // Normalização universal de Data Hall (DH): 'DH 4', 'dh04', '4', 'DH-04' -> 'DH 04'
@@ -596,7 +596,7 @@ function spoolTrackDeletedRecords(group, previousItems, currentItems) {
   // Um cadastro explícito com a mesma chave reativa o item.
   currentKeys.forEach(key => tombstoneMap.delete(key));
   spoolDeletedState[group] = Array.from(tombstoneMap.values());
-  try { localStorage.setItem(SPOOL_DELETED_STORE_KEY, JSON.stringify(spoolDeletedState)); } catch (error) {}
+  try { localStorage.setItem(SPOOL_DELETED_STORE_KEY, JSON.stringify(spoolDeletedState)); } catch (error) { }
 }
 
 function spoolStoreRecoveryBackup(items, reason = 'alteracao-em-massa') {
@@ -644,7 +644,7 @@ function spoolMarkSyncPending() {
   spoolDataRevision += 1;
   try {
     localStorage.setItem(SPOOL_SYNC_STATE_KEY, JSON.stringify({ pending: true, updatedAt: new Date().toISOString() }));
-  } catch (error) {}
+  } catch (error) { }
   spoolUpdateSyncIndicator(false);
   window.ObraflowOfflineSync?.refresh?.();
   return spoolDataRevision;
@@ -661,7 +661,7 @@ function spoolHasPendingSync() {
 function spoolClearPendingSync() {
   try {
     localStorage.setItem(SPOOL_SYNC_STATE_KEY, JSON.stringify({ pending: false, syncedAt: new Date().toISOString() }));
-  } catch (error) {}
+  } catch (error) { }
   window.ObraflowOfflineSync?.refresh?.();
 }
 
@@ -1564,7 +1564,7 @@ function spoolLoadAll() {
 
   try {
     localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(list));
-  } catch (e) {}
+  } catch (e) { }
 
   return list;
 }
@@ -1732,7 +1732,7 @@ function spoolSyncRemote(spools) {
         queueOffline: false,
         timeoutMs: 45000
       });
-      try { localStorage.setItem(SPOOL_REMOTE_UPDATED_AT_KEY, payload.updatedAt); } catch (error) {}
+      try { localStorage.setItem(SPOOL_REMOTE_UPDATED_AT_KEY, payload.updatedAt); } catch (error) { }
 
       // Não substitui uma edição que aconteceu enquanto o envio estava em andamento.
       if (revisionAtStart === spoolDataRevision) {
@@ -1776,7 +1776,7 @@ async function syncSpoolsFromSupabase(options = {}) {
   spoolActiveDownloadSync = (async () => {
     try {
       let knownRemoteUpdatedAt = '';
-      try { knownRemoteUpdatedAt = localStorage.getItem(SPOOL_REMOTE_UPDATED_AT_KEY) || ''; } catch (error) {}
+      try { knownRemoteUpdatedAt = localStorage.getItem(SPOOL_REMOTE_UPDATED_AT_KEY) || ''; } catch (error) { }
       if (knownRemoteUpdatedAt) {
         // Filtra pelo JSONB value.updatedAt e retorna só a chave. O snapshot inteiro
         // e as páginas spool_item só são lidos quando o servidor mudou.
@@ -1824,14 +1824,14 @@ async function syncSpoolsFromSupabase(options = {}) {
         spoolIsoDb = spoolMergeRecordCollections(spoolIsoDb, remoteValue.isometrics, { includeLocalOnly: true, kind: 'iso', deletedRecords: spoolDeletedState.isometrics });
       }
       if (remoteValue.updatedAt) {
-        try { localStorage.setItem(SPOOL_REMOTE_UPDATED_AT_KEY, String(remoteValue.updatedAt)); } catch (error) {}
+        try { localStorage.setItem(SPOOL_REMOTE_UPDATED_AT_KEY, String(remoteValue.updatedAt)); } catch (error) { }
       }
       try {
         localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
         localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolSupportDb));
         localStorage.setItem(SPOOL_ISO_STORE_KEY, JSON.stringify(spoolIsoDb));
         localStorage.setItem(SPOOL_DELETED_STORE_KEY, JSON.stringify(spoolDeletedState));
-      } catch(e) {}
+      } catch (e) { }
       const navCount = document.getElementById('navSpoolCount');
       if (navCount) navCount.textContent = spoolDb.length + spoolSupportDb.length;
       if (window.location.hash === '#spools') renderSpools();
@@ -1962,7 +1962,7 @@ function formatSpoolTime(raw) {
       const mm = String(d.getMinutes()).padStart(2, '0');
       return `${hh}:${mm}`;
     }
-  } catch (e) {}
+  } catch (e) { }
   const m = str.match(/T?(\d{2}):(\d{2})/);
   return m ? `${m[1]}:${m[2]}` : '';
 }
@@ -1975,7 +1975,7 @@ function formatSpoolLocalDate(raw) {
   try {
     const d = new Date(raw);
     if (!isNaN(d.getTime())) return getLocalDateStr(d);
-  } catch (e) {}
+  } catch (e) { }
   return String(raw).slice(0, 10);
 }
 
@@ -2014,7 +2014,7 @@ let spoolPendingItemEvents = spoolLoadPendingItemEvents();
 if (spoolDb.length > 0) {
   try {
     localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
-  } catch (e) {}
+  } catch (e) { }
 }
 
 // Estado da Aplicação
@@ -2542,13 +2542,13 @@ function spoolRenderAuxiliaryControl(app, kind) {
 
   app.innerHTML = `
     ${pageHeader(
-      'Controle Operacional de Spools e Suportes',
-      'Um único controle para os mesmos setores, subáreas e Data Halls. Use o filtro de tipo para alternar a lista.',
-      'MÓDULO DE REFRIGERAÇÃO & TUBULAÇÃO',
-      `<span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} Online · ${source.length} ${plural.toLowerCase()}</span>
+    'Controle Operacional de Spools e Suportes',
+    'Um único controle para os mesmos setores, subáreas e Data Halls. Use o filtro de tipo para alternar a lista.',
+    'MÓDULO DE REFRIGERAÇÃO & TUBULAÇÃO',
+    `<span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} Online · ${source.length} ${plural.toLowerCase()}</span>
        <button id="spoolForceSyncButton" class="button button-outline" onclick="spoolForceSyncNow()" title="Buscar agora as alterações feitas em outros aparelhos">🔄 Atualizar agora</button>
        <button class="button button-green" onclick="spoolOpenAssetModal('${kind}')">${icon('plus')} Novo ${singular}</button>`
-    )}
+  )}
 
     ${spoolRenderKindFilter()}
 
@@ -2557,11 +2557,11 @@ function spoolRenderAuxiliaryControl(app, kind) {
         <span>🌐</span><span>Todos os Setores</span><span class="spool-sector-badge">${source.length}</span>
       </button>
       ${availableSectors.map(sector => {
-        const count = source.filter(item => item.area === sector.id).length;
-        return `<button type="button" class="spool-sector-btn ${spoolActiveSector === sector.id ? 'active' : ''}" data-sector="${esc(sector.id)}" onclick="spoolSelectSector(this.dataset.sector)">
+    const count = source.filter(item => item.area === sector.id).length;
+    return `<button type="button" class="spool-sector-btn ${spoolActiveSector === sector.id ? 'active' : ''}" data-sector="${esc(sector.id)}" onclick="spoolSelectSector(this.dataset.sector)">
           <span>${sector.icon}</span><span>${esc(sector.name)}</span><span class="spool-sector-badge">${count}</span>
         </button>`;
-      }).join('')}
+  }).join('')}
     </div>
 
     ${availableSubAreas.length ? `
@@ -2572,14 +2572,14 @@ function spoolRenderAuxiliaryControl(app, kind) {
           <span class="spool-sector-badge">${source.filter(item => spoolActiveSector === 'all' || item.area === spoolActiveSector).length}</span>
         </button>
         ${availableSubAreas.map(sub => {
-          const subItems = source.filter(item =>
-            (spoolActiveSector === 'all' || item.area === spoolActiveSector) &&
-            spoolCanonicalSubArea(item.subArea, item.area) === sub.id
-          );
-          return `<button type="button" class="spool-subarea-btn ${spoolCanonicalSubArea(spoolActiveSubArea, spoolActiveSector) === sub.id ? 'active' : ''}" data-subarea="${esc(sub.id)}" onclick="spoolSelectSubArea(this.dataset.subarea)">
+    const subItems = source.filter(item =>
+      (spoolActiveSector === 'all' || item.area === spoolActiveSector) &&
+      spoolCanonicalSubArea(item.subArea, item.area) === sub.id
+    );
+    return `<button type="button" class="spool-subarea-btn ${spoolCanonicalSubArea(spoolActiveSubArea, spoolActiveSector) === sub.id ? 'active' : ''}" data-subarea="${esc(sub.id)}" onclick="spoolSelectSubArea(this.dataset.subarea)">
             <span>📍 ${esc(sub.name)}</span><span class="spool-sector-badge">${subItems.length}</span>
           </button>`;
-        }).join('')}
+  }).join('')}
       </div>
     ` : ''}
 
@@ -2589,12 +2589,12 @@ function spoolRenderAuxiliaryControl(app, kind) {
         Todos os DHs <span class="spool-dh-pill-badge">${source.filter(item => spoolActiveSector === 'all' || item.area === spoolActiveSector).length}</span>
       </button>
       ${Array.from({ length: 10 }, (_, index) => {
-        const dh = `DH ${String(index + 1).padStart(2, '0')}`;
-        const count = source.filter(item => (spoolActiveSector === 'all' || item.area === spoolActiveSector) && normalizeDh(item.dh) === dh).length;
-        return `<button type="button" class="spool-dh-pill ${normalizeDh(spoolActiveDh) === dh && spoolActiveDh !== 'ALL' ? 'active' : ''}" onclick="spoolSelectDh('${dh}')">
+    const dh = `DH ${String(index + 1).padStart(2, '0')}`;
+    const count = source.filter(item => (spoolActiveSector === 'all' || item.area === spoolActiveSector) && normalizeDh(item.dh) === dh).length;
+    return `<button type="button" class="spool-dh-pill ${normalizeDh(spoolActiveDh) === dh && spoolActiveDh !== 'ALL' ? 'active' : ''}" onclick="spoolSelectDh('${dh}')">
           ${dh} <span class="spool-dh-pill-badge">${count}</span>
         </button>`;
-      }).join('')}
+  }).join('')}
       ${locationItems.length ? `<button type="button" class="button compact spool-protected-delete-button" onclick="spoolClearSupportsInCurrentLocation()" title="Exige a senha do usuário conectado">
         ${icon('trash')} Excluir todos deste local (${locationItems.length}) 🔒
       </button>` : ''}
@@ -2602,11 +2602,11 @@ function spoolRenderAuxiliaryControl(app, kind) {
 
     <div class="spool-aux-kpis">
       ${['not-started', 'received', 'installed', 'rejected', 'returned'].map(status => {
-        const meta = spoolAssetStatusMeta(status, kind);
-        return `<button type="button" class="spool-aux-kpi ${spoolAuxStatusFilter === status ? 'active' : ''}" onclick="spoolSetAuxStatusFilter('${status}')" style="--asset-color:${meta.color}; --asset-bg:${meta.bg}; --asset-border:${meta.border};">
+    const meta = spoolAssetStatusMeta(status, kind);
+    return `<button type="button" class="spool-aux-kpi ${spoolAuxStatusFilter === status ? 'active' : ''}" onclick="spoolSetAuxStatusFilter('${status}')" style="--asset-color:${meta.color}; --asset-bg:${meta.bg}; --asset-border:${meta.border};">
           <span>${meta.icon} ${meta.label}</span><strong>${totals[status]}</strong>
         </button>`;
-      }).join('')}
+  }).join('')}
     </div>
 
     <section class="panel spool-aux-panel">
@@ -2619,16 +2619,16 @@ function spoolRenderAuxiliaryControl(app, kind) {
         <select class="spool-filter-select" onchange="spoolSelectDh(this.value)" aria-label="Filtrar por Data Hall">
           <option value="ALL" ${spoolActiveDh === 'ALL' ? 'selected' : ''}>Todos os DHs</option>
           ${Array.from({ length: 10 }, (_, index) => {
-            const dh = `DH ${String(index + 1).padStart(2, '0')}`;
-            return `<option value="${dh}" ${normalizeDh(spoolActiveDh) === dh && spoolActiveDh !== 'ALL' ? 'selected' : ''}>${dh}</option>`;
-          }).join('')}
+    const dh = `DH ${String(index + 1).padStart(2, '0')}`;
+    return `<option value="${dh}" ${normalizeDh(spoolActiveDh) === dh && spoolActiveDh !== 'ALL' ? 'selected' : ''}>${dh}</option>`;
+  }).join('')}
         </select>
         <select class="spool-filter-select" onchange="spoolSetAuxStatusFilter(this.value)" aria-label="Filtrar por status">
           <option value="all" ${spoolAuxStatusFilter === 'all' ? 'selected' : ''}>Todos os status</option>
           ${['not-started', 'received', 'installed', 'rejected', 'returned'].map(status => {
-            const meta = spoolAssetStatusMeta(status, kind);
-            return `<option value="${status}" ${spoolAuxStatusFilter === status ? 'selected' : ''}>${meta.icon} ${meta.label}</option>`;
-          }).join('')}
+    const meta = spoolAssetStatusMeta(status, kind);
+    return `<option value="${status}" ${spoolAuxStatusFilter === status ? 'selected' : ''}>${meta.icon} ${meta.label}</option>`;
+  }).join('')}
         </select>
         <button type="button" class="button button-outline" onclick="spoolClearAuxFilters()">Limpar filtros</button>
       </div>
@@ -2642,8 +2642,8 @@ function spoolRenderAuxiliaryControl(app, kind) {
           </tr></thead>
           <tbody>
             ${filtered.length ? filtered.map(item => {
-              const meta = spoolAssetStatusMeta(item.status, kind);
-              return `<tr>
+    const meta = spoolAssetStatusMeta(item.status, kind);
+    return `<tr>
                 <td><strong class="spool-asset-number">${esc(item.number)}</strong></td>
                 ${isSupport ? `<td><span class="spool-support-type ${item.supportType === 'movable' ? 'movable' : 'fixed'}">${item.supportType === 'movable' ? '↔️ Móvel' : '🔒 Fixo'}</span></td>` : ''}
                 <td><span class="spool-dh-inline">${esc(normalizeDh(item.dh))}</span></td>
@@ -2660,7 +2660,7 @@ function spoolRenderAuxiliaryControl(app, kind) {
                   <button type="button" title="Excluir" onclick="spoolDeleteAsset('${kind}','${item.id}')">🗑️</button>
                 </div></td>
               </tr>`;
-            }).join('') : `<tr><td colspan="${isSupport ? 7 : 6}" class="spool-aux-empty">Nenhum ${singular.toLowerCase()} encontrado. <button type="button" class="button button-green compact" onclick="spoolOpenAssetModal('${kind}')">Cadastrar agora</button></td></tr>`}
+  }).join('') : `<tr><td colspan="${isSupport ? 7 : 6}" class="spool-aux-empty">Nenhum ${singular.toLowerCase()} encontrado. <button type="button" class="button button-green compact" onclick="spoolOpenAssetModal('${kind}')">Cadastrar agora</button></td></tr>`}
           </tbody>
         </table>
       </div>
@@ -2707,15 +2707,15 @@ function spoolOpenAssetModal(kind, assetId = '') {
         ${isSupport ? `<label><span>Tipo do suporte *</span><select name="supportType" required><option value="fixed" ${item?.supportType !== 'movable' ? 'selected' : ''}>🔒 Fixo</option><option value="movable" ${item?.supportType === 'movable' ? 'selected' : ''}>↔️ Móvel</option></select></label>` : ''}
         <label><span>Setor *</span><input name="sector" required list="spoolAssetSectorList" value="${esc(currentSector)}" placeholder="Digite ou selecione o setor"><datalist id="spoolAssetSectorList">${sectorSuggestions.map(sector => `<option value="${esc(sector.name)}"></option>`).join('')}</datalist></label>
         <label><span>Data Hall *</span><select name="dh" required>${Array.from({ length: 10 }, (_, index) => {
-          const dh = `DH ${String(index + 1).padStart(2, '0')}`;
-          const selectedDh = item?.dh || (spoolActiveDh !== 'ALL' ? spoolActiveDh : 'DH 04');
-          return `<option value="${dh}" ${normalizeDh(selectedDh) === dh ? 'selected' : ''}>${dh}</option>`;
-        }).join('')}</select></label>
+    const dh = `DH ${String(index + 1).padStart(2, '0')}`;
+    const selectedDh = item?.dh || (spoolActiveDh !== 'ALL' ? spoolActiveDh : 'DH 04');
+    return `<option value="${dh}" ${normalizeDh(selectedDh) === dh ? 'selected' : ''}>${dh}</option>`;
+  }).join('')}</select></label>
         <label><span>Subárea / local específico</span><input name="subArea" value="${esc(item?.subArea || '')}" placeholder="Ex.: Chillers, corredor técnico..."></label>
         <label><span>Status</span><select name="status">${['not-started', 'received', 'installed', 'rejected', 'returned'].map(status => {
-          const meta = spoolAssetStatusMeta(status, kind);
-          return `<option value="${status}" ${currentStatus === status ? 'selected' : ''}>${meta.icon} ${meta.label}</option>`;
-        }).join('')}</select></label>
+    const meta = spoolAssetStatusMeta(status, kind);
+    return `<option value="${status}" ${currentStatus === status ? 'selected' : ''}>${meta.icon} ${meta.label}</option>`;
+  }).join('')}</select></label>
         <label class="spool-asset-form-wide"><span>Motivo / observação do status</span><input name="statusReason" value="${esc(item?.statusReason || '')}" placeholder="Digite o motivo real quando houver reprovação ou devolução"></label>
         <label class="spool-asset-form-wide"><span>Observações gerais</span><textarea name="notes" rows="3" placeholder="Referências, pendências, localização...">${esc(item?.notes || '')}</textarea></label>
       </div>
@@ -3087,10 +3087,10 @@ function renderSpools() {
 
   app.innerHTML = `
     ${pageHeader(
-      'Controle Operacional de Spools e Suportes',
-      'Um único controle para os mesmos setores, subáreas e Data Halls. Use o filtro de tipo para alternar a lista.',
-      'MÓDULO DE REFRIGERAÇÃO & TUBULAÇÃO',
-      `<span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} Online (${spoolDb.length} spools)</span>
+    'Controle Operacional de Spools e Suportes',
+    'Um único controle para os mesmos setores, subáreas e Data Halls. Use o filtro de tipo para alternar a lista.',
+    'MÓDULO DE REFRIGERAÇÃO & TUBULAÇÃO',
+    `<span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} Online (${spoolDb.length} spools)</span>
        <button id="spoolForceSyncButton" class="button button-outline" onclick="spoolForceSyncNow()" title="Buscar agora as alterações feitas no tablet ou em outro computador">🔄 Atualizar agora</button>
        <button class="button ${spoolSafeTapMode ? 'button-green' : 'button-outline'}" onclick="spoolToggleSafeTapMode()" title="${spoolSafeTapMode ? 'Modo Seguro ATIVO: toque abre menu de ações deliberadas' : 'Modo Rápido: toque alterna status diretamente'}" style="font-size:12px;">${spoolSafeTapMode ? '🛡️ Modo Seguro' : '⚡ Modo Rápido'}</button>
        <button class="button ${spoolMultiSelectMode ? 'button-green' : 'button-outline'}" onclick="spoolToggleMultiSelectMode()" title="Selecionar vários spools e alterar status em lote" style="font-size:12px;">${spoolMultiSelectMode ? '☑️ Seleção Ativa' : '☑️ Selecionar Vários'}</button>
@@ -3103,7 +3103,7 @@ function renderSpools() {
        <button class="button button-outline" onclick="spoolCopyDailyReport('${filterDate}')" title="Copiar fechamento do dia para o WhatsApp">${icon('calendar')} Fechamento do Dia</button>
        <button class="button button-outline" onclick="spoolOpenCopyModal()" title="Mais opções de cópia e compartilhamento">${icon('share')} Opções Copiar</button>
        <button class="button button-outline" onclick="spoolOpenManualEntryModal()" title="Escrever / colar tags manualmente">${icon('plus')} Escrever Spools</button>`
-    )}
+  )}
 
     ${spoolRenderKindFilter()}
 
@@ -3183,7 +3183,7 @@ function renderSpools() {
       <div class="spool-filter-group">
         <label class="spool-filter-label" for="spoolFilterStatusSelect">Situa\u00e7\u00e3o atual:</label>
         <details id="spoolFilterStatusSelect" class="spool-status-multiselect">
-          <summary><span id="spoolStatusFilterSummary">${spoolHasStatusFilter() ? `${spoolStatusFilter.length} status selecionado(s)` : 'Todos os Status' }</span></summary>
+          <summary><span id="spoolStatusFilterSummary">${spoolHasStatusFilter() ? `${spoolStatusFilter.length} status selecionado(s)` : 'Todos os Status'}</span></summary>
           <div class="spool-status-options">
             <label><input type="checkbox" value="all" ${!spoolHasStatusFilter() ? 'checked' : ''} onchange="spoolToggleStatusFilter(this.value, this.checked)"> Todos os Status</label>
             ${SPOOL_STATUS_OPTIONS.map(status => `<label><input type="checkbox" value="${status.value}" ${spoolStatusFilter.includes(status.value) ? 'checked' : ''} onchange="spoolToggleStatusFilter(this.value, this.checked)"> ${status.label}</label>`).join('')}
@@ -3192,10 +3192,10 @@ function renderSpools() {
       </div>
 
       ${spoolRenderMultiFilter('spoolFilterTypeSelect', 'type', 'Classifica\u00e7\u00e3o:', 'Todas as Pe\u00e7as', [
-        { value: 'straight', label: '\ud83d\udccf Trecho Reto' },
-        { value: 'branch', label: '\ud83d\udcd0 Deriva\u00e7\u00e3o (Ramal)' },
-        { value: 'valve', label: 'V\u00e1lvula' }
-      ])}
+    { value: 'straight', label: '\ud83d\udccf Trecho Reto' },
+    { value: 'branch', label: '\ud83d\udcd0 Deriva\u00e7\u00e3o (Ramal)' },
+    { value: 'valve', label: 'V\u00e1lvula' }
+  ])}
       ${spoolRenderMultiFilter('spoolFilterDiaSelect', 'diameter', 'Di\u00e2metro:', 'Todos os Di\u00e2metros', availableDiameters.map(d => ({ value: d, label: esc(d) })))}
       <!-- Filtro por Dia de Movimentação -->
       <div class="spool-filter-group" style="min-width:260px;">
@@ -3381,6 +3381,9 @@ function renderSpools() {
         <button type="button" class="button compact" style="background:#2563eb; color:#ffffff; font-weight:800; border:none; height:32px; padding:4px 12px; border-radius:6px; cursor:pointer;" onclick="spoolOpenBulkEdit()" title="Alterar diâmetro e outros dados dos spools selecionados">
           ✏️ Editar Selecionados
         </button>
+        <button type="button" class="button compact" style="background:#0f766e; color:#ffffff; font-weight:800; border:none; height:32px; padding:4px 12px; border-radius:6px; cursor:pointer;" onclick="spoolOpenBulkDates()" title="Alterar datas de recebimento, instalação, reprovação ou devolução dos spools selecionados">
+          📅 Alterar Datas
+        </button>
         <button type="button" class="button compact" style="background:#dc2626; color:#ffffff; font-weight:800; border:none; height:32px; padding:4px 14px; border-radius:6px; cursor:pointer;" onclick="spoolBulkDelete()">
           🔒 Excluir Selecionados
         </button>
@@ -3390,16 +3393,16 @@ function renderSpools() {
         <button type="button" class="button compact" onclick="spoolBulkReturn()" style="background:#ea580c; color:#ffffff; font-weight:800; border:none; height:32px; padding:4px 12px; border-radius:6px; cursor:pointer;">
           ↩️ Devolvido
         </button>
-        <button type="button" class="button button-outline compact" onclick="spoolBulkSetStatus('not-started')" style="color:#ffffff; border-color:rgba(255,255,255,0.4);">
+        <button type="button" class="button button-outline compact" onclick="spoolBulkSetStatus('not-started')" style="background:rgba(255,255,255,0.12); color:#ffffff; border-color:rgba(255,255,255,0.4);">
           ⚪ Pendente
         </button>
-        <button type="button" class="button button-outline compact" onclick="spoolBulkSetStatus('received')" style="color:#ffffff; border-color:rgba(255,255,255,0.4);">
+        <button type="button" class="button button-outline compact" onclick="spoolBulkSetStatus('received')" style="background:rgba(255,255,255,0.12); color:#ffffff; border-color:rgba(255,255,255,0.4);">
           🟡 Recebido
         </button>
         <button type="button" class="button button-green compact" onclick="spoolBulkSetStatus('installed')">
           🟢 Instalado
         </button>
-        <button type="button" class="button button-outline compact" onclick="spoolClearSelection()" style="color:#ffffff; border-color:rgba(255,255,255,0.3);">
+        <button type="button" class="button button-outline compact" onclick="spoolClearSelection()" style="background:rgba(255,255,255,0.12); color:#ffffff; border-color:rgba(255,255,255,0.3);">
           Desmarcar
         </button>
       </div>
@@ -3594,22 +3597,22 @@ function spoolRenderTubeSquares(list, filterDate) {
   return `
     <div class="spool-tube-grid">
       ${list.map(spool => {
-        const isStraight = spool.type === 'straight';
-        const isValve = spool.type === 'valve';
-        const isInst = spool.status === 'installed';
-        const isRec = spool.status === 'received';
-        const isRej = spool.status === 'rejected';
-        const isReturned = spool.status === 'returned';
-        const statusClass = isInst ? 'status-installed' : (isRec ? 'status-received' : (isRej ? 'status-rejected' : (isReturned ? 'status-returned' : 'status-pending')));
-        const typeClass = isValve ? 'is-valve' : (isStraight ? 'is-straight' : 'is-branch');
+    const isStraight = spool.type === 'straight';
+    const isValve = spool.type === 'valve';
+    const isInst = spool.status === 'installed';
+    const isRec = spool.status === 'received';
+    const isRej = spool.status === 'rejected';
+    const isReturned = spool.status === 'returned';
+    const statusClass = isInst ? 'status-installed' : (isRec ? 'status-received' : (isRej ? 'status-rejected' : (isReturned ? 'status-returned' : 'status-pending')));
+    const typeClass = isValve ? 'is-valve' : (isStraight ? 'is-straight' : 'is-branch');
 
-        const cardRecInfo = spool.receivedDate ? `\n• Recebido em: ${formatSpoolDateDisplay(spool.receivedDate)}${spool.receivedAt ? ` às ${formatSpoolTime(spool.receivedAt)}` : ''}${spool.receivedBy ? ` (${spool.receivedBy})` : ''}` : '';
-        const cardInstInfo = spool.installedDate ? `\n• Instalado em: ${formatSpoolDateDisplay(spool.installedDate)}${spool.installedAt ? ` às ${formatSpoolTime(spool.installedAt)}` : ''}${spool.installedBy ? ` (${spool.installedBy})` : ''}` : '';
-        const cardRejInfo = spool.rejectedDate ? `\n• Reprovado em: ${formatSpoolDateDisplay(spool.rejectedDate)}${spool.rejectedReason ? ` (Motivo: ${spool.rejectedReason})` : ''}${spool.rejectedBy ? ` por ${spool.rejectedBy}` : ''}` : '';
-        const cardReturnInfo = spool.returnedDate ? `\n• Devolvido em: ${formatSpoolDateDisplay(spool.returnedDate)}${spool.returnedReason ? ` (Motivo: ${spool.returnedReason})` : ''}${spool.returnedBy ? ` por ${spool.returnedBy}` : ''}` : '';
+    const cardRecInfo = spool.receivedDate ? `\n• Recebido em: ${formatSpoolDateDisplay(spool.receivedDate)}${spool.receivedAt ? ` às ${formatSpoolTime(spool.receivedAt)}` : ''}${spool.receivedBy ? ` (${spool.receivedBy})` : ''}` : '';
+    const cardInstInfo = spool.installedDate ? `\n• Instalado em: ${formatSpoolDateDisplay(spool.installedDate)}${spool.installedAt ? ` às ${formatSpoolTime(spool.installedAt)}` : ''}${spool.installedBy ? ` (${spool.installedBy})` : ''}` : '';
+    const cardRejInfo = spool.rejectedDate ? `\n• Reprovado em: ${formatSpoolDateDisplay(spool.rejectedDate)}${spool.rejectedReason ? ` (Motivo: ${spool.rejectedReason})` : ''}${spool.rejectedBy ? ` por ${spool.rejectedBy}` : ''}` : '';
+    const cardReturnInfo = spool.returnedDate ? `\n• Devolvido em: ${formatSpoolDateDisplay(spool.returnedDate)}${spool.returnedReason ? ` (Motivo: ${spool.returnedReason})` : ''}${spool.returnedBy ? ` por ${spool.returnedBy}` : ''}` : '';
 
-        const isSelected = spoolSelectedIds.has(spool.id);
-        return `
+    const isSelected = spoolSelectedIds.has(spool.id);
+    return `
           <div class="spool-tube-card ${typeClass} ${statusClass}${isSelected ? ' is-selected' : ''}" data-spool-id="${esc(spool.id)}" onclick="spoolHandleTubeTap('${spool.id}', event)" title="Spool ${esc(spoolDisplayNumber(spool))} (${esc(spool.dh || '')})${spoolLengthText(spool, '\n• Comprimento: ')}${cardRecInfo}${cardInstInfo}${cardRejInfo}${cardReturnInfo}\nClique para ${spoolMultiSelectMode ? 'marcar/desmarcar' : (spoolSafeTapMode ? 'abrir menu de ações' : 'alternar status')} ou no 📅 para ver/editar datas">
             ${spoolMultiSelectMode ? `<input type="checkbox" class="spool-card-select-check" ${isSelected ? 'checked' : ''} onclick="event.stopPropagation(); spoolToggleCardSelection('${spool.id}')" aria-label="Selecionar spool ${esc(spoolDisplayNumber(spool))}">` : ''}
             <div class="tube-header">
@@ -3658,7 +3661,7 @@ function spoolRenderTubeSquares(list, filterDate) {
             </div>
           </div>
         `;
-      }).join('')}
+  }).join('')}
     </div>
   `;
 }
@@ -3697,7 +3700,7 @@ function spoolRenderTubeTable(list, filterDate) {
             </button>
           `}
           <span style="font-size:12px; color:#64748b;">
-            Marque as linhas para <strong>editar em massa</strong>, mudar o status ou excluir.
+            Marque as linhas para <strong>editar em massa</strong>, <strong>alterar datas</strong>, mudar o status ou excluir.
           </span>
         </div>
       </div>
@@ -3718,6 +3721,9 @@ function spoolRenderTubeTable(list, filterDate) {
           </button>
           <button type="button" class="button compact" onclick="spoolOpenBulkEdit()" style="background:#2563eb; color:#ffffff; font-weight:800; border:none; height:30px; padding:4px 12px; border-radius:6px; cursor:pointer; font-size:12px;" title="Alterar diâmetro e outros dados dos spools marcados">
             ✏️ Editar Selecionados
+          </button>
+          <button type="button" class="button compact" onclick="spoolOpenBulkDates()" style="background:#0f766e; color:#ffffff; font-weight:800; border:none; height:30px; padding:4px 12px; border-radius:6px; cursor:pointer; font-size:12px;" title="Alterar datas de recebimento, instalação, reprovação ou devolução dos spools marcados">
+            📅 Alterar Datas
           </button>
           <button type="button" class="button compact" onclick="spoolBulkDelete()" style="background:#dc2626; color:#ffffff; font-weight:800; border:none; height:30px; padding:4px 14px; border-radius:6px; cursor:pointer; font-size:12px;">
             🔒 Excluir Selecionados
@@ -3761,17 +3767,17 @@ function spoolRenderTubeTable(list, filterDate) {
           </thead>
           <tbody>
             ${list.length ? list.map(s => {
-              const isReceived = s.status === 'received';
-              const isInstalled = s.status === 'installed';
-              const isRejected = s.status === 'rejected';
-              const isReturned = s.status === 'returned';
-              const sector = SPOOL_SECTORS[s.area] || { name: s.area || 'Geral' };
+    const isReceived = s.status === 'received';
+    const isInstalled = s.status === 'installed';
+    const isRejected = s.status === 'rejected';
+    const isReturned = s.status === 'returned';
+    const sector = SPOOL_SECTORS[s.area] || { name: s.area || 'Geral' };
 
-              // Estilização robusta inline para garantir 100% de visibilidade e contraste
-              const pillBg = isInstalled ? '#059669' : (isReceived ? '#0284c7' : (isRejected ? '#dc2626' : (isReturned ? '#ea580c' : '#0f172a')));
-              const pillBorder = isInstalled ? '#047857' : (isReceived ? '#0369a1' : (isRejected ? '#b91c1c' : (isReturned ? '#c2410c' : '#334155')));
+    // Estilização robusta inline para garantir 100% de visibilidade e contraste
+    const pillBg = isInstalled ? '#059669' : (isReceived ? '#0284c7' : (isRejected ? '#dc2626' : (isReturned ? '#ea580c' : '#0f172a')));
+    const pillBorder = isInstalled ? '#047857' : (isReceived ? '#0369a1' : (isRejected ? '#b91c1c' : (isReturned ? '#c2410c' : '#334155')));
 
-              return `
+    return `
                 <tr style="border-bottom:1px solid #e2e8f0; ${isRejected ? 'background:#fff8f8;' : (isReturned ? 'background:#fff7ed;' : '')}">
                   <td style="text-align:center; padding:10px 6px;">
                     <input type="checkbox" class="spool-select-check" value="${esc(s.id)}" ${spoolSelectedIds.has(s.id) ? 'checked' : ''} onchange="spoolSetSelectionFromCheckbox(this)" style="cursor:pointer; width:16px; height:16px;" title="Selecionar este spool">
@@ -3796,10 +3802,10 @@ function spoolRenderTubeTable(list, filterDate) {
                   </td>
                   <td style="padding:10px 14px;">
                     ${s.type === 'valve'
-                      ? '<span class="badge-valve">🔘 VÁLVULA DE PONTA</span>'
-                      : (s.type === 'straight'
-                        ? '<span class="badge-straight">📏 TRECHO RETO (LINHA)</span>'
-                        : '<span class="badge-branch">📐 DERIVAÇÃO</span>')}
+        ? '<span class="badge-valve">🔘 VÁLVULA DE PONTA</span>'
+        : (s.type === 'straight'
+          ? '<span class="badge-straight">📏 TRECHO RETO (LINHA)</span>'
+          : '<span class="badge-branch">📐 DERIVAÇÃO</span>')}
                   </td>
                   <td style="padding:10px 14px;">
                     <strong style="font-size:13px; font-weight:800; color:#0f172a;">${esc(s.diameter || '—')}</strong>
@@ -3809,14 +3815,14 @@ function spoolRenderTubeTable(list, filterDate) {
                   </td>
                   <td style="padding:10px 14px;">
                     ${isInstalled
-                      ? '<span class="spool-status done"><i></i>Instalado</span>'
-                      : (isReceived
-                        ? '<span class="spool-status in-progress"><i></i>Recebido</span>'
-                        : (isRejected
-                          ? '<span class="spool-status rejected" style="background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5;"><i></i>🔴 Reprovado</span>'
-                          : (isReturned
-                            ? '<span class="spool-status" style="background:#ffedd5; color:#9a3412; border:1px solid #fdba74;"><i></i>↩️ Devolvido</span>'
-                            : '<span class="spool-status"><i></i>Pendente</span>')))}
+        ? '<span class="spool-status done"><i></i>Instalado</span>'
+        : (isReceived
+          ? '<span class="spool-status in-progress"><i></i>Recebido</span>'
+          : (isRejected
+            ? '<span class="spool-status rejected" style="background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5;"><i></i>🔴 Reprovado</span>'
+            : (isReturned
+              ? '<span class="spool-status" style="background:#ffedd5; color:#9a3412; border:1px solid #fdba74;"><i></i>↩️ Devolvido</span>'
+              : '<span class="spool-status"><i></i>Pendente</span>')))}
                   </td>
                   <td style="text-align:center; padding:10px 14px;">
                     <div class="spool-action-group">
@@ -3881,7 +3887,7 @@ function spoolRenderTubeTable(list, filterDate) {
                   </td>
                 </tr>
               `;
-            }).join('') : `
+  }).join('') : `
               <tr>
                 <td colspan="11" style="text-align:center; padding:36px 16px; color:#64748b; font-size:13px; font-weight:700;">
                   Nenhum spool encontrado com estes filtros. <button type="button" class="button button-green compact" onclick="spoolShowAllMySpools()" style="margin-left:8px;">Ver Todos os ${spoolDb.length} Spools</button>
@@ -4010,7 +4016,7 @@ function spoolSetFilter(filterKey) {
     spoolStatusFilter = ['installed'];
   } else if (filterKey === 'received_today') {
     spoolDateFilterMode = 'received';
-    spoolStatusFilter = ['received'];
+    spoolStatusFilter = ['received', 'installed'];
   } else if (filterKey === 'pending') {
     spoolStatusFilter = ['not-started'];
     spoolDateFilterMode = 'all';
@@ -4618,7 +4624,7 @@ function spoolLogDailyAction(number, area, status, date) {
       at: new Date().toISOString()
     });
     localStorage.setItem(SPOOL_LOG_KEY, JSON.stringify(logs.slice(-500)));
-  } catch (e) {}
+  } catch (e) { }
 }
 
 /* ==========================================================================
@@ -4834,7 +4840,7 @@ async function ensureSpoolExcelLibrary() {
     try {
       await loadExternalScript('exceljs.min.js', 'exceljs-local');
       if (window.ExcelJS) return true;
-    } catch (e) {}
+    } catch (e) { }
   }
   if (typeof ensureExcelExportLibrary === 'function') {
     return await ensureExcelExportLibrary();
@@ -5241,10 +5247,10 @@ function spoolOpenImportModal() {
             </span>
             <select id="spoolImportDefaultDh" style="width:100%; padding:9px 12px; border-radius:8px; border:1.5px solid #cbd5e1; background:#ffffff; color:#0f172a; font-weight:700;">
               ${Array.from({ length: 10 }, (_, i) => {
-                const name = `DH ${String(i + 1).padStart(2, '0')}`;
-                const isSel = normalizeDh(currentDh) === name;
-                return `<option value="${name}" ${isSel ? 'selected' : ''}>${name}</option>`;
-              }).join('')}
+    const name = `DH ${String(i + 1).padStart(2, '0')}`;
+    const isSel = normalizeDh(currentDh) === name;
+    return `<option value="${name}" ${isSel ? 'selected' : ''}>${name}</option>`;
+  }).join('')}
             </select>
           </label>
 
@@ -5416,7 +5422,7 @@ async function spoolHandleExcelUpload(event) {
         const rowStr = rows[r].map(c => String(c || '').trim().toLowerCase());
         const tIdx = rowStr.findIndex(h => /^(?:tag|spool|tubo|tag\s*\/|n[uú]mero\s*(?:do\s*)?(?:spool|tubo)?)$/i.test(h) || (/tag|spool/.test(h) && !/status|setor|dh|data/.test(h)));
         const numIdx = rowStr.findIndex(h => /n[uú]mero|c[oó]digo/i.test(h) && !/documento|nf|nota/i.test(h));
-        
+
         if (tIdx !== -1 || numIdx !== -1) {
           headerRowIndex = r;
           tagIdx = tIdx !== -1 ? tIdx : numIdx;
@@ -5780,10 +5786,10 @@ async function spoolHandleExcelUpload(event) {
                     </td>
                     <td>
                       ${s.type === 'valve'
-                        ? '<span class="badge-valve">🔘 Válvula</span>'
-                        : (s.type === 'straight'
-                          ? '<span class="badge-straight">📏 Trecho Reto</span>'
-                          : '<span class="badge-branch">📐 Derivação</span>')}
+          ? '<span class="badge-valve">🔘 Válvula</span>'
+          : (s.type === 'straight'
+            ? '<span class="badge-straight">📏 Trecho Reto</span>'
+            : '<span class="badge-branch">📐 Derivação</span>')}
                     </td>
                     <td><strong style="color:#0f172a; font-size:13px;">${esc(s.diameter)}</strong></td>
                     <td><strong style="color:#166534; font-size:13px;">${formatSpoolMeters(spoolLengthMeters(s))}</strong></td>
@@ -6326,6 +6332,403 @@ function spoolConfirmBulkEdit(event) {
   toast(`✅ ${ids.length} spool(s) atualizados em massa · ${summary.join(' · ')}`);
 }
 
+function spoolToggleBulkDateRow(key, checked) {
+  const fieldMap = {
+    rec: ['spoolBulkRecDate', 'spoolBulkRecTime'],
+    inst: ['spoolBulkInstDate', 'spoolBulkInstTime'],
+    rej: ['spoolBulkRejDate', 'spoolBulkRejTime', 'spoolBulkRejReason'],
+    ret: ['spoolBulkReturnDate', 'spoolBulkReturnTime', 'spoolBulkReturnReason'],
+    resp: ['spoolBulkResp']
+  };
+  (fieldMap[key] || []).forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !checked;
+  });
+}
+
+function spoolBulkDatesQuickFill(mode) {
+  const today = getLocalDateStr();
+  const curTime = getLocalTimeStr();
+  const setCheck = (id, key, val) => {
+    const cb = document.getElementById(id);
+    if (cb) {
+      cb.checked = val;
+      spoolToggleBulkDateRow(key, val);
+    }
+  };
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.value = val;
+  };
+
+  if (mode === 'received-today') {
+    setCheck('spoolBulkUseRecDate', 'rec', true);
+    setVal('spoolBulkRecDate', today);
+    setVal('spoolBulkRecTime', curTime);
+  } else if (mode === 'installed-today') {
+    setCheck('spoolBulkUseInstDate', 'inst', true);
+    setVal('spoolBulkInstDate', today);
+    setVal('spoolBulkInstTime', curTime);
+  } else if (mode === 'match-rec-inst') {
+    const instDate = document.getElementById('spoolBulkInstDate')?.value || '';
+    const recDate = document.getElementById('spoolBulkRecDate')?.value || '';
+    const targetDate = instDate || recDate || today;
+    const targetTime = document.getElementById('spoolBulkInstTime')?.value || document.getElementById('spoolBulkRecTime')?.value || '';
+    setCheck('spoolBulkUseRecDate', 'rec', true);
+    setCheck('spoolBulkUseInstDate', 'inst', true);
+    setVal('spoolBulkRecDate', targetDate);
+    setVal('spoolBulkInstDate', targetDate);
+    if (targetTime) {
+      setVal('spoolBulkRecTime', targetTime);
+      setVal('spoolBulkInstTime', targetTime);
+    }
+    toast(`Datas de recebimento e instalação igualadas para ${formatSpoolDateDisplay(targetDate)}.`);
+  } else if (mode === 'clear-all') {
+    setCheck('spoolBulkUseRecDate', 'rec', true);
+    setCheck('spoolBulkUseInstDate', 'inst', true);
+    setCheck('spoolBulkUseRejDate', 'rej', true);
+    setCheck('spoolBulkUseReturnDate', 'ret', true);
+    ['spoolBulkRecDate', 'spoolBulkRecTime', 'spoolBulkInstDate', 'spoolBulkInstTime', 'spoolBulkRejDate', 'spoolBulkRejTime', 'spoolBulkRejReason', 'spoolBulkReturnDate', 'spoolBulkReturnTime', 'spoolBulkReturnReason']
+      .forEach(id => setVal(id, ''));
+    toast('Todas as datas foram marcadas para limpeza (status voltará para Pendente ao aplicar).');
+  }
+}
+
+function spoolOpenBulkDates() {
+  const ids = spoolGetSelectedIds({ visibleOnly: true });
+  if (!ids.length) return toast('Selecione ao menos um spool para alterar datas.', true);
+
+  const idSet = new Set(ids);
+  const selectedItems = spoolDb.filter(s => idSet.has(s.id));
+  const commonValue = key => {
+    const values = [...new Set(selectedItems.map(item => String(item?.[key] || '').trim()))];
+    return values.length === 1 ? values[0] : '';
+  };
+
+  const commonRecDate = commonValue('receivedDate');
+  const commonInstDate = commonValue('installedDate');
+  const commonRejDate = commonValue('rejectedDate');
+  const commonRejReason = commonValue('rejectedReason');
+  const commonReturnDate = commonValue('returnedDate');
+  const commonReturnReason = commonValue('returnedReason');
+  const commonResp = [...new Set(selectedItems.map(s => String(s.installedBy || s.receivedBy || s.rejectedBy || s.returnedBy || '').trim()).filter(Boolean))];
+  const initialResp = commonResp.length === 1 ? commonResp[0] : '';
+
+  const previewTags = selectedItems.slice(0, 6).map(s => esc(spoolDisplayNumber(s))).join(', ')
+    + (selectedItems.length > 6 ? ` e +${selectedItems.length - 6}` : '');
+
+  const inputStyle = 'width:100%; padding:8px 10px; border-radius:6px; border:1.5px solid #cbd5e1; font-weight:700; background:#ffffff; color:#0f172a;';
+
+  modal(`
+    <form onsubmit="spoolConfirmBulkDates(event)">
+      ${modalHead('Alterar Datas em Lote', `${ids.length} spool(s) selecionado(s)`)}
+      <div class="modal-body" style="display:grid; gap:12px; background:#f8fafc; color:#0f172a;">
+        <div style="padding:11px 14px; border:1.5px solid #5eead4; border-radius:10px; background:#f0fdfa;">
+          <strong style="display:block; color:#0f766e; font-size:13px;">📅 Alteração de datas em ${ids.length} spool(s)</strong>
+          <small style="display:block; margin-top:3px; color:#475569; font-weight:600; line-height:1.45;">
+            Marque apenas as datas que deseja alterar. Campos desmarcados mantêm o valor atual de cada spool. Se marcar um campo e deixá-lo vazio, essa data será limpa.
+          </small>
+          <small style="display:block; margin-top:4px; color:#0f766e; font-weight:700;">Seleção: ${previewTags}</small>
+        </div>
+
+        <!-- 1. RECEBIMENTO -->
+        <div style="background:#f0f9ff; border:1.5px solid #7dd3fc; border-radius:10px; padding:12px 14px;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin-bottom:8px;">
+            <input type="checkbox" id="spoolBulkUseRecDate" onchange="spoolToggleBulkDateRow('rec', this.checked)" style="width:18px; height:18px; cursor:pointer;">
+            <strong style="font-size:13px; color:#0369a1;">🟡 1. Data de Recebimento na Obra</strong>
+          </label>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+            <div>
+              <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Nova Data:</label>
+              <input type="date" id="spoolBulkRecDate" disabled value="${esc(commonRecDate)}" style="${inputStyle}">
+            </div>
+            <div>
+              <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Horário (opcional):</label>
+              <input type="time" id="spoolBulkRecTime" disabled value="" style="${inputStyle}">
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. INSTALAÇÃO -->
+        <div style="background:#f0fdf4; border:1.5px solid #86efac; border-radius:10px; padding:12px 14px;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin-bottom:8px;">
+            <input type="checkbox" id="spoolBulkUseInstDate" onchange="spoolToggleBulkDateRow('inst', this.checked)" style="width:18px; height:18px; cursor:pointer;">
+            <strong style="font-size:13px; color:#065f46;">🟢 2. Data de Instalação / Montagem</strong>
+          </label>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+            <div>
+              <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Nova Data:</label>
+              <input type="date" id="spoolBulkInstDate" disabled value="${esc(commonInstDate)}" style="${inputStyle}">
+            </div>
+            <div>
+              <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Horário (opcional):</label>
+              <input type="time" id="spoolBulkInstTime" disabled value="" style="${inputStyle}">
+            </div>
+          </div>
+          <small style="display:block; margin-top:5px; color:#047857; font-size:11px; font-weight:600;">Se algum spool ainda não tiver data de recebimento, ela será preenchida com esta mesma data.</small>
+        </div>
+
+        <!-- 3. REPROVAÇÃO -->
+        <div style="background:#fef2f2; border:1.5px solid #fca5a5; border-radius:10px; padding:12px 14px;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin-bottom:8px;">
+            <input type="checkbox" id="spoolBulkUseRejDate" onchange="spoolToggleBulkDateRow('rej', this.checked)" style="width:18px; height:18px; cursor:pointer;">
+            <strong style="font-size:13px; color:#b91c1c;">🔴 3. Data de Reprovação / Quarentena</strong>
+          </label>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:8px;">
+            <div>
+              <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Nova Data:</label>
+              <input type="date" id="spoolBulkRejDate" disabled value="${esc(commonRejDate)}" style="${inputStyle}">
+            </div>
+            <div>
+              <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Horário (opcional):</label>
+              <input type="time" id="spoolBulkRejTime" disabled value="" style="${inputStyle}">
+            </div>
+          </div>
+          <div>
+            <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Motivo da Reprovação (deixe vazio para manter o motivo atual de cada spool):</label>
+            <input type="text" id="spoolBulkRejReason" disabled value="${esc(commonRejReason)}" placeholder="Ex.: Defeito de solda, dimensional incorreto..." style="${inputStyle}">
+          </div>
+        </div>
+
+        <!-- 4. DEVOLUÇÃO -->
+        <div style="background:#fff7ed; border:1.5px solid #fdba74; border-radius:10px; padding:12px 14px;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin-bottom:8px;">
+            <input type="checkbox" id="spoolBulkUseReturnDate" onchange="spoolToggleBulkDateRow('ret', this.checked)" style="width:18px; height:18px; cursor:pointer;">
+            <strong style="font-size:13px; color:#9a3412;">↩️ 4. Data de Devolução</strong>
+          </label>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:8px;">
+            <div>
+              <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Nova Data:</label>
+              <input type="date" id="spoolBulkReturnDate" disabled value="${esc(commonReturnDate)}" style="${inputStyle}">
+            </div>
+            <div>
+              <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Horário (opcional):</label>
+              <input type="time" id="spoolBulkReturnTime" disabled value="" style="${inputStyle}">
+            </div>
+          </div>
+          <div>
+            <label style="font-size:11px; font-weight:700; color:#475569; display:block; margin-bottom:4px;">Motivo da Devolução (deixe vazio para manter o motivo atual de cada spool):</label>
+            <input type="text" id="spoolBulkReturnReason" disabled value="${esc(commonReturnReason)}" placeholder="Ex.: Devolvido para fábrica / ajuste..." style="${inputStyle}">
+          </div>
+        </div>
+
+        <!-- 5. RESPONSÁVEL OPCIONAL -->
+        <div style="background:#ffffff; border:1.5px solid #cbd5e1; border-radius:10px; padding:12px 14px;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin-bottom:8px;">
+            <input type="checkbox" id="spoolBulkUseResp" onchange="spoolToggleBulkDateRow('resp', this.checked)" style="width:18px; height:18px; cursor:pointer;">
+            <strong style="font-size:13px; color:#1e293b;">👤 Alterar Responsável pelo Apontamento (opcional)</strong>
+          </label>
+          <input type="text" id="spoolBulkResp" disabled value="${esc(initialResp)}" placeholder="Ex.: Pedro Alves, Equipe HVAC..." style="${inputStyle}">
+        </div>
+
+        <!-- ATALHOS RÁPIDOS -->
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="button compact" style="background:#0284c7; color:#ffffff; font-weight:700; border:none;" onclick="spoolBulkDatesQuickFill('received-today')">
+            🟡 Recebido Hoje
+          </button>
+          <button type="button" class="button button-green compact" style="font-weight:700;" onclick="spoolBulkDatesQuickFill('installed-today')">
+            🟢 Instalado Hoje
+          </button>
+          <button type="button" class="button button-dark compact" style="font-weight:700;" onclick="spoolBulkDatesQuickFill('match-rec-inst')">
+            📅 Igualar Rec. = Inst.
+          </button>
+          <button type="button" class="button button-outline compact" style="color:#dc2626; border-color:#fca5a5; font-weight:700;" onclick="spoolBulkDatesQuickFill('clear-all')">
+            🧹 Limpar Todas (Pendente)
+          </button>
+        </div>
+      </div>
+
+      <div class="modal-foot" style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+        <button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button>
+        <button type="submit" class="button" style="background:#0f766e; color:#ffffff; font-weight:800; border:none;">
+          💾 Aplicar Datas em ${ids.length} Spools
+        </button>
+      </div>
+    </form>
+  `, 'modal-medium');
+}
+
+function spoolConfirmBulkDates(event) {
+  event.preventDefault();
+  const ids = spoolGetSelectedIds({ visibleOnly: true });
+  if (!ids.length) {
+    closeModal();
+    return toast('A seleção não está mais disponível.', true);
+  }
+
+  const useRecDate = Boolean(document.getElementById('spoolBulkUseRecDate')?.checked);
+  const useInstDate = Boolean(document.getElementById('spoolBulkUseInstDate')?.checked);
+  const useRejDate = Boolean(document.getElementById('spoolBulkUseRejDate')?.checked);
+  const useReturnDate = Boolean(document.getElementById('spoolBulkUseReturnDate')?.checked);
+  const useResp = Boolean(document.getElementById('spoolBulkUseResp')?.checked);
+
+  if (!useRecDate && !useInstDate && !useRejDate && !useReturnDate && !useResp) {
+    return toast('Marque ao menos um campo de data ou responsável para alterar.', true);
+  }
+
+  const recDate = document.getElementById('spoolBulkRecDate')?.value || '';
+  const recTime = document.getElementById('spoolBulkRecTime')?.value || '';
+  const instDate = document.getElementById('spoolBulkInstDate')?.value || '';
+  const instTime = document.getElementById('spoolBulkInstTime')?.value || '';
+  const rejDate = document.getElementById('spoolBulkRejDate')?.value || '';
+  const rejTime = document.getElementById('spoolBulkRejTime')?.value || '';
+  const rejReason = (document.getElementById('spoolBulkRejReason')?.value || '').trim();
+  const returnDate = document.getElementById('spoolBulkReturnDate')?.value || '';
+  const returnTime = document.getElementById('spoolBulkReturnTime')?.value || '';
+  const returnReason = (document.getElementById('spoolBulkReturnReason')?.value || '').trim();
+  const resp = (document.getElementById('spoolBulkResp')?.value || '').trim();
+
+  const idSet = new Set(ids);
+  const selectedItems = spoolDb.filter(s => idSet.has(s.id));
+
+  if (useRejDate && rejDate && !rejReason && selectedItems.some(s => !String(s.rejectedReason || '').trim())) {
+    document.getElementById('spoolBulkRejReason')?.focus();
+    return toast('Informe o motivo da reprovação (há spools selecionados sem motivo cadastrado).', true);
+  }
+  if (useReturnDate && returnDate && !returnReason && selectedItems.some(s => !String(s.returnedReason || '').trim())) {
+    document.getElementById('spoolBulkReturnReason')?.focus();
+    return toast('Informe o motivo da devolução (há spools selecionados sem motivo cadastrado).', true);
+  }
+  if (useResp && !resp) {
+    document.getElementById('spoolBulkResp')?.focus();
+    return toast('Informe o nome do responsável ou desmarque a opção.', true);
+  }
+
+  const summary = [];
+  if (useRecDate) summary.push(`Recebimento: ${recDate ? formatSpoolDateDisplay(recDate) + (recTime ? ` às ${recTime}` : '') : 'Limpar'}`);
+  if (useInstDate) summary.push(`Instalação: ${instDate ? formatSpoolDateDisplay(instDate) + (instTime ? ` às ${instTime}` : '') : 'Limpar'}`);
+  if (useRejDate) summary.push(`Reprovação: ${rejDate ? formatSpoolDateDisplay(rejDate) + (rejTime ? ` às ${rejTime}` : '') + (rejReason ? ` (${rejReason})` : '') : 'Limpar'}`);
+  if (useReturnDate) summary.push(`Devolução: ${returnDate ? formatSpoolDateDisplay(returnDate) + (returnTime ? ` às ${returnTime}` : '') + (returnReason ? ` (${returnReason})` : '') : 'Limpar'}`);
+  if (useResp) summary.push(`Responsável: ${resp}`);
+
+  if (!confirm(`Aplicar estas alterações de data em ${ids.length} spool(s)?\n\n${summary.join('\n')}`)) return;
+
+  const defaultUser = (window.currentUser?.name) || 'Operador';
+
+  spoolDb = spoolDb.map(spool => {
+    if (!idSet.has(spool.id)) return spool;
+    const next = { ...spool };
+
+    if (useRecDate) {
+      if (recDate) {
+        const effTime = recTime || formatSpoolTime(spool.receivedAt) || '';
+        next.receivedDate = recDate;
+        next.receivedAt = buildIsoFromLocalDateAndTime(recDate, effTime);
+        next.receivedBy = (useResp && resp) ? resp : (spool.receivedBy || defaultUser);
+      } else {
+        next.receivedDate = '';
+        next.receivedAt = '';
+        next.receivedBy = '';
+      }
+    }
+
+    if (useInstDate) {
+      if (instDate) {
+        const effTime = instTime || formatSpoolTime(spool.installedAt) || '';
+        next.installedDate = instDate;
+        next.installedAt = buildIsoFromLocalDateAndTime(instDate, effTime);
+        next.installedBy = (useResp && resp) ? resp : (spool.installedBy || defaultUser);
+        next.rejectedDate = '';
+        next.rejectedAt = '';
+        next.rejectedBy = '';
+        next.rejectedReason = '';
+        next.returnedDate = '';
+        next.returnedAt = '';
+        next.returnedBy = '';
+        next.returnedReason = '';
+        if (!next.receivedDate) {
+          next.receivedDate = instDate;
+          next.receivedAt = next.installedAt;
+          next.receivedBy = next.installedBy;
+        }
+      } else {
+        next.installedDate = '';
+        next.installedAt = '';
+        next.installedBy = '';
+      }
+    }
+
+    if (useRejDate) {
+      if (rejDate) {
+        const effTime = rejTime || formatSpoolTime(spool.rejectedAt) || '';
+        next.rejectedDate = rejDate;
+        next.rejectedAt = buildIsoFromLocalDateAndTime(rejDate, effTime);
+        next.rejectedBy = (useResp && resp) ? resp : (spool.rejectedBy || defaultUser);
+        if (rejReason) next.rejectedReason = rejReason;
+        next.installedDate = '';
+        next.installedAt = '';
+        next.installedBy = '';
+        next.returnedDate = '';
+        next.returnedAt = '';
+        next.returnedBy = '';
+        next.returnedReason = '';
+      } else {
+        next.rejectedDate = '';
+        next.rejectedAt = '';
+        next.rejectedBy = '';
+        next.rejectedReason = '';
+      }
+    }
+
+    if (useReturnDate) {
+      if (returnDate) {
+        const effTime = returnTime || formatSpoolTime(spool.returnedAt) || '';
+        next.returnedDate = returnDate;
+        next.returnedAt = buildIsoFromLocalDateAndTime(returnDate, effTime);
+        next.returnedBy = (useResp && resp) ? resp : (spool.returnedBy || defaultUser);
+        if (returnReason) next.returnedReason = returnReason;
+        next.installedDate = '';
+        next.installedAt = '';
+        next.installedBy = '';
+      } else {
+        next.returnedDate = '';
+        next.returnedAt = '';
+        next.returnedBy = '';
+        next.returnedReason = '';
+      }
+    }
+
+    if (useResp && resp) {
+      if (next.receivedDate) next.receivedBy = resp;
+      if (next.installedDate) next.installedBy = resp;
+      if (next.rejectedDate) next.rejectedBy = resp;
+      if (next.returnedDate) next.returnedBy = resp;
+    }
+
+    if (next.returnedDate) {
+      next.status = 'returned';
+      next.installedDate = '';
+      next.installedAt = '';
+      next.installedBy = '';
+    } else if (next.rejectedDate) {
+      next.status = 'rejected';
+      next.installedDate = '';
+      next.installedAt = '';
+      next.installedBy = '';
+    } else if (next.installedDate) {
+      next.status = 'installed';
+      if (!next.receivedDate) {
+        next.receivedDate = next.installedDate;
+        next.receivedAt = next.installedAt;
+        next.receivedBy = next.installedBy || defaultUser;
+      }
+    } else if (next.receivedDate) {
+      next.status = 'received';
+    } else {
+      next.status = 'not-started';
+    }
+
+    return next;
+  });
+
+  spoolSaveAll(spoolDb);
+  spoolSelectedIds.clear();
+  spoolMultiSelectMode = false;
+  closeModal();
+  renderSpools();
+  toast(`📅 Datas atualizadas em ${ids.length} spool(s) · ${summary.join(' · ')}`);
+}
+
 function spoolBulkDelete() {
   const ids = spoolGetSelectedIds({ visibleOnly: true });
   if (!ids.length) return toast('Selecione ao menos um spool para excluir.', true);
@@ -6580,9 +6983,9 @@ function spoolOpenManualEntryModal() {
             <span style="font-weight:800; font-size:12px; color:#0f172a; display:block; margin-bottom:4px;">DATA HALL (DH) *</span>
             <select name="dh" style="width:100%; padding:9px 12px; border-radius:8px; border:1.5px solid #cbd5e1; background:#ffffff; color:#0f172a; font-weight:700;">
               ${Array.from({ length: 10 }, (_, i) => {
-                const name = `DH ${String(i + 1).padStart(2, '0')}`;
-                return `<option value="${name}" ${normalizeDh(name) === normalizeDh(currentDh) ? 'selected' : ''}>${name}</option>`;
-              }).join('')}
+    const name = `DH ${String(i + 1).padStart(2, '0')}`;
+    return `<option value="${name}" ${normalizeDh(name) === normalizeDh(currentDh) ? 'selected' : ''}>${name}</option>`;
+  }).join('')}
             </select>
           </label>
 
@@ -6797,7 +7200,7 @@ function spoolOpenReportPDF(scope = 'daily') {
   const tableRows = items.map(s => {
     const secName = spoolSectorDisplayName(s) || '—';
     const typeLabel = s.type === 'straight' ? '📏 Trecho Reto' : (s.type === 'branch' ? '📐 Derivação' : '📏 Tubo');
-    
+
     let statusBadge = '<span style="display:inline-block; padding:2px 8px; border-radius:4px; font-weight:800; font-size:10px; background:#f1f5f9; color:#475569; border:1px solid #cbd5e1;">⚪ Pendente</span>';
     if (s.status === 'installed') {
       statusBadge = '<span style="display:inline-block; padding:2px 8px; border-radius:4px; font-weight:800; font-size:10px; background:#dcfce7; color:#15803d; border:1px solid #86efac;">🟢 Instalado</span>';
@@ -7485,14 +7888,14 @@ function spoolOpenTrackingModal(spoolId) {
           </div>
           <div>
             ${isInst
-              ? '<span class="spool-status done" style="font-size:13px; font-weight:900; padding:6px 14px;"><i></i>🟢 INSTALADO</span>'
-              : (isRec
-                ? '<span class="spool-status in-progress" style="font-size:13px; font-weight:900; padding:6px 14px;"><i></i>🟡 RECEBIDO</span>'
-                : (spool.status === 'rejected'
-                  ? '<span class="spool-status rejected" style="font-size:13px; font-weight:900; padding:6px 14px; background:#fee2e2; color:#b91c1c; border-color:#fca5a5;"><i></i>🔴 REPROVADO / QUARENTENA</span>'
-                  : (isReturned
-                    ? '<span class="spool-status" style="font-size:13px;font-weight:900;padding:6px 14px;background:#ffedd5;color:#9a3412;border-color:#fdba74;"><i></i>↩️ DEVOLVIDO</span>'
-                    : '<span class="spool-status" style="font-size:13px; font-weight:900; padding:6px 14px;"><i></i>⚪ PENDENTE</span>')))}
+      ? '<span class="spool-status done" style="font-size:13px; font-weight:900; padding:6px 14px;"><i></i>🟢 INSTALADO</span>'
+      : (isRec
+        ? '<span class="spool-status in-progress" style="font-size:13px; font-weight:900; padding:6px 14px;"><i></i>🟡 RECEBIDO</span>'
+        : (spool.status === 'rejected'
+          ? '<span class="spool-status rejected" style="font-size:13px; font-weight:900; padding:6px 14px; background:#fee2e2; color:#b91c1c; border-color:#fca5a5;"><i></i>🔴 REPROVADO / QUARENTENA</span>'
+          : (isReturned
+            ? '<span class="spool-status" style="font-size:13px;font-weight:900;padding:6px 14px;background:#ffedd5;color:#9a3412;border-color:#fdba74;"><i></i>↩️ DEVOLVIDO</span>'
+            : '<span class="spool-status" style="font-size:13px; font-weight:900; padding:6px 14px;"><i></i>⚪ PENDENTE</span>')))}
           </div>
         </div>
 
@@ -7808,6 +8211,10 @@ window.spoolUpdateSelection = spoolUpdateSelection;
 window.spoolClearSelection = spoolClearSelection;
 window.spoolOpenBulkEdit = spoolOpenBulkEdit;
 window.spoolConfirmBulkEdit = spoolConfirmBulkEdit;
+window.spoolOpenBulkDates = spoolOpenBulkDates;
+window.spoolConfirmBulkDates = spoolConfirmBulkDates;
+window.spoolToggleBulkDateRow = spoolToggleBulkDateRow;
+window.spoolBulkDatesQuickFill = spoolBulkDatesQuickFill;
 window.spoolBulkDelete = spoolBulkDelete;
 window.spoolBulkSetStatus = spoolBulkSetStatus;
 window.spoolDownloadSupercoreSpreadsheet = spoolDownloadSupercoreSpreadsheet;

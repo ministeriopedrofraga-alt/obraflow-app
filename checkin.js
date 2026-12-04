@@ -22,6 +22,7 @@ const CHECKIN_PROBLEMS = [
 
 let checkinReports = checkinLoadLocal();
 let checkinLoadedRemote = false;
+const checkinSubItemsCollapsed = new Map();
 let checkinActiveTab = 'diario';
 let checkinSelectedDate = checkinToday();
 let checkinDisciplineFilter = '';
@@ -1785,12 +1786,24 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
 
   const subItems = Array.isArray(activity.subItems) ? activity.subItems : [];
   const subSummary = checkinSubItemsSummary(subItems);
+  const subCollapsed = subItems.length ? checkinIsSubItemsCollapsed(report.id, activity.id, subItems.length) : false;
+  const subPendingShort = subSummary && subSummary.pendingLabels.length
+    ? ` · ${subSummary.pendingLabels.length} pendente${subSummary.pendingLabels.length > 1 ? 's' : ''}`
+    : ' · Todas concluídas';
+  const subPendingFull = subSummary && subSummary.pendingLabels.length
+    ? ` · Falta: <strong>${esc(subSummary.pendingLabels.join(', '))}</strong>`
+    : ' · <strong>Todas concluídas</strong>';
   const detectedTpl = !subItems.length ? checkinDetectSubItemTemplate(activity.activity) : null;
-  const subItemsHtml = subItems.length
-    ? `<div class="checkin-subitems-box">
+  const subItemsHtml = subItems.length && subSummary
+    ? `<div class="checkin-subitems-box ${subCollapsed ? 'is-collapsed' : ''}" data-subitems-box="${esc(report.id)}|${esc(activity.id)}">
         <div class="checkin-subitems-head">
-          <span>🔧 <strong>${subSummary.done}/${subSummary.total}</strong>${subSummary.pendingLabels.length ? ` · Falta: <strong>${esc(subSummary.pendingLabels.join(', '))}</strong>` : ' · <strong>Todas concluídas</strong>'}</span>
-          <button type="button" class="checkin-subitem-add" onclick="checkinEditSubItems('${esc(report.id)}','${esc(activity.id)}')" title="Editar ou limpar checklist de máquinas/itens">Editar</button>
+          <button type="button" class="checkin-subitems-summary-btn" onclick="checkinToggleSubItemsCollapse('${esc(report.id)}','${esc(activity.id)}',this)" title="${subCollapsed ? 'Expandir checklist' : 'Recolher checklist'}">
+            <span>🔧 <strong>${subSummary.done}/${subSummary.total}</strong><span class="checkin-subitems-summary-short">${esc(subPendingShort)}</span><span class="checkin-subitems-summary-full">${subPendingFull}</span></span>
+          </button>
+          <div class="checkin-subitems-head-actions">
+            <button type="button" class="checkin-subitem-toggle" onclick="checkinToggleSubItemsCollapse('${esc(report.id)}','${esc(activity.id)}',this)" title="${subCollapsed ? 'Expandir checklist' : 'Recolher checklist'}">${subCollapsed ? '▾ Expandir' : '▴ Recolher'}</button>
+            <button type="button" class="checkin-subitem-add" onclick="checkinEditSubItems('${esc(report.id)}','${esc(activity.id)}')" title="Editar ou limpar checklist de máquinas/itens">Editar</button>
+          </div>
         </div>
         <div class="checkin-subitems-list">
           ${subItems.map((si, idx) => `<button type="button" class="checkin-subitem-pill ${si.done ? 'is-done' : 'is-pending'}" onclick="checkinToggleSubItem('${esc(report.id)}','${esc(activity.id)}',${idx})">${si.done ? '✓' : '○'} ${esc(si.label)}</button>`).join('')}
@@ -2036,6 +2049,36 @@ async function checkinOnExecutedChange(input, reportId, activityId) {
   if (!checkinRefreshDailyDom()) renderCheckIn();
 }
 
+function checkinIsSubItemsCollapsed(reportId, activityId, count = 0) {
+  const key = `${reportId}|${activityId}`;
+  if (checkinSubItemsCollapsed.has(key)) {
+    return checkinSubItemsCollapsed.get(key);
+  }
+  return count > 6;
+}
+
+function checkinToggleSubItemsCollapse(reportId, activityId, triggerEl) {
+  const key = `${reportId}|${activityId}`;
+  const box = triggerEl?.closest?.('.checkin-subitems-box')
+    || document.querySelector(`[data-subitems-box="${CSS.escape(key)}"]`);
+  const nextCollapsed = box
+    ? !box.classList.contains('is-collapsed')
+    : !checkinSubItemsCollapsed.get(key);
+  checkinSubItemsCollapsed.set(key, nextCollapsed);
+  if (box) {
+    box.classList.toggle('is-collapsed', nextCollapsed);
+    const toggleBtn = box.querySelector('.checkin-subitem-toggle');
+    if (toggleBtn) {
+      toggleBtn.textContent = nextCollapsed ? '▾ Expandir' : '▴ Recolher';
+      toggleBtn.title = nextCollapsed ? 'Expandir checklist' : 'Recolher checklist';
+    }
+    const summaryBtn = box.querySelector('.checkin-subitems-summary-btn');
+    if (summaryBtn) {
+      summaryBtn.title = nextCollapsed ? 'Expandir checklist' : 'Recolher checklist';
+    }
+  }
+}
+
 async function checkinCreateSubItems(reportId, activityId, presetCount = 0, presetPrefix = '') {
   const report = checkinCaptureReport(reportId) || checkinGetReport(reportId);
   if (!report) return;
@@ -2058,6 +2101,7 @@ async function checkinCreateSubItems(reportId, activityId, presetCount = 0, pres
     label: `${prefix} ${i + 1}`,
     done: false
   }));
+  checkinSubItemsCollapsed.set(`${reportId}|${activityId}`, false);
   await checkinPersistReports(report, { silent: true });
   toast(`Checklist com ${count}x ${prefix} criado na tarefa.`);
   if (!checkinRefreshDailyDom()) renderCheckIn();
@@ -2075,6 +2119,7 @@ async function checkinEditSubItems(reportId, activityId) {
   const parts = edited.split(',').map(s => s.trim()).filter(Boolean);
   if (!parts.length) {
     delete activity.subItems;
+    checkinSubItemsCollapsed.delete(`${reportId}|${activityId}`);
   } else {
     const prevDone = new Map((activity.subItems || []).map(i => [checkinNormalizeHeader(i.label), Boolean(i.done)]));
     activity.subItems = parts.map(label => ({
@@ -5738,6 +5783,7 @@ window.checkinDismissCarryover = checkinDismissCarryover;
 window.checkinCreateSubItems = checkinCreateSubItems;
 window.checkinEditSubItems = checkinEditSubItems;
 window.checkinToggleSubItem = checkinToggleSubItem;
+window.checkinToggleSubItemsCollapse = checkinToggleSubItemsCollapse;
 window.checkinJumpToDay = checkinJumpToDay;
 window.checkinOnTaskDisciplineChange = checkinOnTaskDisciplineChange;
 window.checkinOnTaskShiftChange = checkinOnTaskShiftChange;

@@ -44,56 +44,73 @@ const icons = {
 };
 
 const seedEquipments = [
-  // 08M
-  { id: 'tpta00674', code: 'TPTA00674', afNumber: '948', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC023A00135', productCode: '931-000235', invoice: '2623', emissionDate: '2026-09-10', hourmeter: 170, battery: 'Chumbo', contractor: '', status: 'in-use', inspection: '', usage: { person: 'BRUNO DOS SANTOS SILVA', company: 'HEATING COOLING', role: 'Encanador', phone: '', dataHall: 'Data Hall 04', location: 'corredor a forca a', activity: 'Instalação Hidráulica', expectedAt: '2026-09-16T22:27:00' } },
-  { id: 'tpta00845', code: 'TPTA00845', afNumber: '626', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: '0775300701N010208', productCode: '931-000233', invoice: '2533', emissionDate: '2026-08-12', hourmeter: 101, battery: 'Lítio', contractor: 'LA', status: 'in-use', inspection: '', usage: { person: 'JOSE VERAS CARVALHO', company: 'LA', role: 'Eletricista', phone: '', dataHall: 'Data Hall 06', location: 'corredor a', activity: 'Instalação Elétrica', expectedAt: '2026-09-16T22:56:00' } },
-  { id: 'tpta02796', code: 'TPTA02796', afNumber: '686', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: 'JPAC125K04867', productCode: '931-000233', invoice: '2572', emissionDate: '2026-08-25', hourmeter: 1, battery: 'Lítio', contractor: 'AIRTEC', status: 'available', inspection: '', usage: null },
-  { id: 'tpta02797', code: 'TPTA02797', afNumber: '687', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: 'JPAC125K04855', productCode: '931-000233', invoice: '2572', emissionDate: '2026-08-25', hourmeter: 1, battery: 'Lítio', contractor: 'SIP', status: 'available', inspection: '', usage: null },
-  { id: 'tpta02798', code: 'TPTA02798', afNumber: '683', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: 'JPAC125K04865', productCode: '931-000233', invoice: '2572', emissionDate: '2026-08-25', hourmeter: 1, battery: 'Lítio', contractor: 'SIP', status: 'available', inspection: '', usage: null },
-  { id: 'tpta02799', code: 'TPTA02799', afNumber: '685', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: 'JPAC125K04874', productCode: '931-000233', invoice: '2572', emissionDate: '2026-08-25', hourmeter: 1, battery: 'Lítio', contractor: 'SIP', status: 'available', inspection: '', usage: null },
-  { id: 'tpta01333', code: 'TPTA01333', afNumber: '', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: '0775300701N010217', productCode: '931-000233', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 118.5, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
-  { id: 'tpta01604', code: 'TPTA01604', afNumber: '', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: '0775300701P010467', productCode: '931-000233', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 158, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
-  { id: 'tpta01605', code: 'TPTA01605', afNumber: '', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: '0775300701P010468', productCode: '931-000233', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 196.5, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
-  { id: 'tpta00389', code: 'TPTA00389', afNumber: '955', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC022K02449', productCode: '931-000235', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 172.8, battery: 'Chumbo', contractor: '', status: 'available', inspection: '', usage: null },
-  { id: 'tpta00408', code: 'TPTA00408', afNumber: '', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC022K02453', productCode: '931-000235', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 215.3, battery: 'Chumbo', contractor: '', status: 'available', inspection: '', usage: null },
+  // EMPILHADEIRAS / PALETEIRAS ELÉTRICAS (8)
+  { id: 'pal-1790764426221', code: '340260D05095', afNumber: '1075', name: 'EMPILHADEIRA ELETRICA PATOLADA 1,4 TON', type: 'Paleteira Elétrica', brand: 'Tecnogera', model: 'EMPILHADEIRA ELETRICA PATOLADA 1,4 TON', serial: '', productCode: '', invoice: '8148', emissionDate: '2026-09-03', hourmeter: 0, battery: '', capacity: '1,4 TON', contractor: 'LA', status: 'in-use', inspection: '', usage: { responsible: 'LA', company: 'LA', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'pal-1790764444541', code: '0261F00311', afNumber: '1092', name: 'EMPILHADEIRA ELETRICA PATOLADA 1,6 TON', type: 'Paleteira Elétrica', brand: 'Tecnogera', model: 'EMPILHADEIRA ELETRICA PATOLADA 1,6 TON', serial: '', productCode: '', invoice: '8149', emissionDate: '2026-09-03', hourmeter: 0, battery: '', capacity: '1,6 TON', contractor: 'LA', status: 'in-use', inspection: '', usage: { responsible: 'LA', company: 'LA', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'pal-1790764329621', code: '340261J02457', afNumber: '1076', name: 'EMPILHADEIRA ELETRICA PATOLADA 1,6 TON', type: 'Paleteira Elétrica', brand: 'Tecnogera', model: 'EMPILHADEIRA ELETRICA PATOLADA 1,6 TON', serial: '', productCode: '', invoice: '8144', emissionDate: '2026-09-02', hourmeter: 0, battery: '', capacity: '1,6 TON', contractor: 'SIP', status: 'available', inspection: '', usage: null },
+  { id: 'pal-1790764159406', code: 'B4X091B03082', afNumber: '1079', name: 'EMPILHADEIRA ELETRICA PATOLADA 1,6 TON', type: 'Paleteira Elétrica', brand: 'Tecnogera', model: 'EMPILHADEIRA ELETRICA PATOLADA 1,6 TON', serial: '', productCode: '', invoice: '8146', emissionDate: '2026-09-02', hourmeter: 0, battery: '', capacity: '1,6 TON', contractor: 'SIP', status: 'in-use', inspection: '', usage: { responsible: 'SIP', company: 'SIP', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'emp-b4x091e05450', code: 'B4X091E05450', afNumber: '1092', name: 'EMPILHADEIRA ELETRICA PATOLADA 1,6 TON - TPX 5.466 mm (CHUMBO)', type: 'Paleteira Elétrica', brand: 'Tecnogera', model: 'EMPILHADEIRA ELETRICA PATOLADA 1,6 TON - TPX 5.466 mm (CHUMBO)', serial: '', productCode: '', invoice: '8193', emissionDate: '2026-10-06', hourmeter: 0, battery: 'Chumbo', capacity: '1,6 TON', contractor: '', status: 'available', inspection: '', usage: null },
+  { id: 'emp-08026005089989', code: '08026005089989-', afNumber: '1068', name: 'EMPILHADEIRA ELETRICA PATOLADA 2,0 TON TPX 5.500 mm (LI-ON)', type: 'Paleteira Elétrica', brand: 'Tecnogera', model: 'EMPILHADEIRA ELETRICA PATOLADA 2,0 TON TPX 5.500 mm (LI-ON)', serial: '', productCode: '', invoice: '8192', emissionDate: '2026-10-06', hourmeter: 0, battery: 'Lítio', capacity: '2,0 TON', contractor: 'L.A', status: 'in-use', inspection: '', usage: { responsible: 'L.A', company: 'L.A', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'emp-802605089987', code: '802605089987', afNumber: '1091', name: 'EMPILHADEIRA ELETRICA PATOLADA 2,0 TON TPX 5.500 mm (LI-ON)', type: 'Paleteira Elétrica', brand: 'Tecnogera', model: 'EMPILHADEIRA ELETRICA PATOLADA 2,0 TON TPX 5.500 mm (LI-ON)', serial: '', productCode: '', invoice: '8191', emissionDate: '2026-10-06', hourmeter: 0, battery: 'Lítio', capacity: '2,0 TON', contractor: 'L.A', status: 'in-use', inspection: '', usage: { responsible: 'L.A', company: 'L.A', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'pal-test-1', code: 'PAL-01', afNumber: '', name: 'Paleteira Eletrica 2.0T', type: 'Paleteira Elétrica', brand: 'Still', model: 'EGU-20', serial: '', productCode: '', invoice: '', emissionDate: '', hourmeter: 0, battery: '', capacity: '2,0 TON', contractor: '', status: 'available', inspection: '', usage: null },
+  // 06M (6)
+  { id: 'tpta00007', code: 'TPTA00007', afNumber: '1231', name: 'Plataforma Tesoura 06m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 06m 4x2 Pb', serial: '', productCode: '', invoice: '2733', emissionDate: '2026-10-07', hourmeter: 0, battery: 'Chumbo', contractor: 'L.A', status: 'in-use', inspection: '', usage: { responsible: 'L.A', company: 'L.A', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta00792', code: 'TPTA00792', afNumber: '1228', name: 'Plataforma Tesoura 06m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 06m 4x2 Pb', serial: '', productCode: '', invoice: '2733', emissionDate: '2026-10-07', hourmeter: 0, battery: 'Chumbo', contractor: 'MBS', status: 'in-use', inspection: '', usage: { responsible: 'MBS', company: 'MBS', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta00986', code: 'TPTA00986', afNumber: '1151', name: 'Plataforma Tesoura 06m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 06m 4x2 Pb', serial: '', productCode: '', invoice: '2733', emissionDate: '2026-10-07', hourmeter: 0, battery: 'Chumbo', contractor: 'SIP', status: 'in-use', inspection: '', usage: { responsible: 'SIP', company: 'SIP', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta00988', code: 'TPTA00988', afNumber: '1149', name: 'Plataforma Tesoura 06m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 06m 4x2 Pb', serial: '', productCode: '', invoice: '2733', emissionDate: '2026-10-07', hourmeter: 0, battery: 'Chumbo', contractor: 'SIP', status: 'in-use', inspection: '', usage: { responsible: 'SIP', company: 'SIP', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta00990', code: 'TPTA00990', afNumber: '1175', name: 'Plataforma Tesoura 06m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 06m 4x2 Pb', serial: '', productCode: '', invoice: '2733', emissionDate: '2026-10-07', hourmeter: 0, battery: 'Chumbo', contractor: '', status: 'available', inspection: '', usage: null },
+  { id: 'tpta00995', code: 'TPTA00995', afNumber: '1150', name: 'Plataforma Tesoura 06m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 06m 4x2 Pb', serial: '', productCode: '', invoice: '2733', emissionDate: '2026-10-07', hourmeter: 0, battery: 'Chumbo', contractor: 'SIP', status: 'in-use', inspection: '', usage: { responsible: 'SIP', company: 'SIP', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  // 08M (13)
+  { id: 'tpta00845', code: 'TPTA00845', afNumber: '626', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: '0775300701N010208', productCode: '931-000233', invoice: '2533', emissionDate: '2026-08-12', hourmeter: 101, battery: 'Lítio', contractor: 'LA', status: 'in-use', inspection: '', usage: { person: 'JOSE VERAS CARVALHO', responsible: 'JOSE VERAS CARVALHO', company: 'LA', role: 'Eletricista', phone: '', dataHall: 'Data Hall 06', location: 'corredor a', activity: 'Instalação Elétrica', expectedAt: '2026-09-16T22:56:00' } },
+  { id: 'tpta01333', code: 'TPTA01333', afNumber: '1015', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: '0775300701N010217', productCode: '931-000233', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 118.5, battery: 'Lítio', contractor: 'MBS', status: 'in-use', inspection: '', usage: { responsible: 'MBS', company: 'MBS', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta01604', code: 'TPTA01604', afNumber: '1007', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: '0775300701P010467', productCode: '931-000233', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 158, battery: 'Lítio', contractor: 'MBS', status: 'in-use', inspection: '', usage: { responsible: 'MBS', company: 'MBS', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta01605', code: 'TPTA01605', afNumber: '', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: '0775300701P010468', productCode: '931-000233', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 196.5, battery: 'Lítio', contractor: '', status: 'maintenance', inspection: '', usage: null },
+  { id: 'tpta02796', code: 'TPTA02796', afNumber: '686', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: 'JPAC125K04867', productCode: '931-000233', invoice: '2572', emissionDate: '2026-08-25', hourmeter: 1, battery: 'Lítio', contractor: 'AIRTEC', status: 'in-use', inspection: '', usage: { responsible: 'AIRTEC', company: 'AIRTEC', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta02797', code: 'TPTA02797', afNumber: '687', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: 'JPAC125K04855', productCode: '931-000233', invoice: '2572', emissionDate: '2026-08-25', hourmeter: 1, battery: 'Lítio', contractor: 'SIP', status: 'in-use', inspection: '', usage: { responsible: 'SIP', company: 'SIP', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta02798', code: 'TPTA02798', afNumber: '683', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: 'JPAC125K04865', productCode: '931-000233', invoice: '2572', emissionDate: '2026-08-25', hourmeter: 1, battery: 'Lítio', contractor: 'SIP', status: 'in-use', inspection: '', usage: { responsible: 'SIP', company: 'SIP', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta02799', code: 'TPTA02799', afNumber: '685', name: 'Plataforma Tesoura 08m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Li', serial: 'JPAC125K04874', productCode: '931-000233', invoice: '2572', emissionDate: '2026-08-25', hourmeter: 1, battery: 'Lítio', contractor: 'SIP', status: 'in-use', inspection: '', usage: { responsible: 'SIP', company: 'SIP', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta00389', code: 'TPTA00389', afNumber: '955', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC022K02449', productCode: '931-000235', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 172.8, battery: 'Chumbo', contractor: 'MBS', status: 'in-use', inspection: '', usage: { responsible: 'MBS', company: 'MBS', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta00408', code: 'TPTA00408', afNumber: '969', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC022K02453', productCode: '931-000235', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 215.3, battery: 'Chumbo', contractor: 'SIP', status: 'in-use', inspection: '', usage: { responsible: 'SIP', company: 'SIP', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
   { id: 'tpta00664', code: 'TPTA00664', afNumber: '953', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC023A00124', productCode: '931-000235', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 201, battery: 'Chumbo', contractor: '', status: 'available', inspection: '', usage: null },
-  { id: 'tpta00823', code: 'TPTA00823', afNumber: '954', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC023B00418', productCode: '931-000235', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 203, battery: 'Chumbo', contractor: '', status: 'available', inspection: '', usage: null },
-  // 10M
+  { id: 'tpta00674', code: 'TPTA00674', afNumber: '948', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC023A00135', productCode: '931-000235', invoice: '2623', emissionDate: '2026-09-10', hourmeter: 170, battery: 'Chumbo', contractor: 'AIRTEC', status: 'in-use', inspection: '', usage: { responsible: 'AIRTEC', company: 'AIRTEC', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta00823', code: 'TPTA00823', afNumber: '954', name: 'Plataforma Tesoura 08m 4x2 Pb', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 08m 4x2 Pb', serial: 'JPAC023B00418', productCode: '931-000235', invoice: '2650', emissionDate: '2026-09-15', hourmeter: 203, battery: 'Chumbo', contractor: 'AIRTEC', status: 'in-use', inspection: '', usage: { responsible: 'AIRTEC', company: 'AIRTEC', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  // 10M (13)
+  { id: 'tpta00143', code: 'TPTA00143', afNumber: '1230', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '', productCode: '931-000236', invoice: '2756', emissionDate: '2026-10-16', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
+  { id: 'tpta00254', code: 'TPTA00254', afNumber: '615', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: 'JPAC022K02485', productCode: '931-000236', invoice: '2533', emissionDate: '2026-08-12', hourmeter: 206.7, battery: 'Lítio', contractor: 'LA', status: 'in-use', inspection: '', usage: { responsible: 'LA', company: 'LA', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta00288', code: 'TPTA00288', afNumber: '', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '', productCode: '931-000236', invoice: '2752', emissionDate: '2026-10-15', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
+  { id: 'tpta00854', code: 'TPTA00854', afNumber: '1229', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '', productCode: '931-000236', invoice: '2756', emissionDate: '2026-10-16', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
+  { id: 'tpta00893', code: 'TPTA00893', afNumber: '1131', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '', productCode: '931-000236', invoice: '2756', emissionDate: '2026-10-16', hourmeter: 0, battery: 'Lítio', contractor: 'DEFEITO', status: 'maintenance', inspection: '', usage: null },
+  { id: 'tpta00984', code: 'TPTA00984', afNumber: '659', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '0775400501N010148', productCode: '931-000236', invoice: '2571', emissionDate: '2026-08-25', hourmeter: 131, battery: 'Lítio', contractor: 'LA', status: 'in-use', inspection: '', usage: { responsible: 'LA', company: 'LA', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta01867', code: 'TPTA01867', afNumber: '1152', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '', productCode: '931-000236', invoice: '2752', emissionDate: '2026-10-15', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
+  { id: 'tpta01868', code: 'TPTA01868', afNumber: '618', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: 'JPAC023K05802', productCode: '931-000236', invoice: '2533', emissionDate: '2026-08-12', hourmeter: 82.6, battery: 'Lítio', contractor: 'AIRTEC', status: 'in-use', inspection: '', usage: { responsible: 'AIRTEC', company: 'AIRTEC', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta01902', code: 'TPTA01902', afNumber: '', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '', productCode: '931-000236', invoice: '2752', emissionDate: '2026-10-15', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
   { id: 'tpta02019', code: 'TPTA02019', afNumber: '947', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '0775400501P010468', productCode: '931-000236', invoice: '2623', emissionDate: '2026-09-10', hourmeter: 156.7, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
-  { id: 'tpta00254', code: 'TPTA00254', afNumber: '615', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: 'JPAC022K02485', productCode: '931-000236', invoice: '2533', emissionDate: '2026-08-12', hourmeter: 206.7, battery: 'Lítio', contractor: 'A.LA', status: 'available', inspection: '', usage: null },
-  { id: 'tpta01868', code: 'TPTA01868', afNumber: '618', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: 'JPAC023K05802', productCode: '931-000236', invoice: '2533', emissionDate: '2026-08-12', hourmeter: 82.6, battery: 'Lítio', contractor: 'AIRTEC', status: 'available', inspection: '', usage: null },
-  { id: 'tpta02162', code: 'TPTA02162', afNumber: '617', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '0775400501S010034', productCode: '931-000236', invoice: '2533', emissionDate: '2026-08-12', hourmeter: 111.5, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
-  { id: 'tpta00984', code: 'TPTA00984', afNumber: '659', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '0775400501N010148', productCode: '931-000236', invoice: '2571', emissionDate: '2026-08-25', hourmeter: 131, battery: 'Lítio', contractor: 'A.LA', status: 'available', inspection: '', usage: null },
-  // 12M
-  { id: 'tpta01095', code: 'TPTA01095', afNumber: '949', name: 'Plataforma Tesoura 12m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 12m 4x2 Li', serial: '0775500500N010105', productCode: '931-000238', invoice: '2623', emissionDate: '2026-09-10', hourmeter: 112.4, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
-  // 14M
+  { id: 'tpta02162', code: 'TPTA02162', afNumber: '617', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '0775400501S010034', productCode: '931-000236', invoice: '2533', emissionDate: '2026-08-12', hourmeter: 111.5, battery: 'Lítio', contractor: '', status: 'in-use', inspection: '', usage: { responsible: 'Em uso (Planilha)', company: '', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta02409', code: 'TPTA02409', afNumber: '1134', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '', productCode: '931-000236', invoice: '2756', emissionDate: '2026-10-16', hourmeter: 0, battery: 'Lítio', contractor: 'J.I', status: 'in-use', inspection: '', usage: { responsible: 'J.I', company: 'J.I', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta02412', code: 'TPTA02412', afNumber: '1133', name: 'Plataforma Tesoura 10m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 10m 4x2 Li', serial: '', productCode: '931-000236', invoice: '2752', emissionDate: '2026-10-15', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null },
+  // 12M (1)
+  { id: 'tpta01095', code: 'TPTA01095', afNumber: '949', name: 'Plataforma Tesoura 12m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 12m 4x2 Li', serial: '0775500500N010105', productCode: '931-000238', invoice: '2623', emissionDate: '2026-09-10', hourmeter: 112.4, battery: 'Lítio', contractor: 'LA', status: 'in-use', inspection: '', usage: { responsible: 'LA', company: 'LA', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  // 14M (6)
   { id: 'tpta01122', code: 'TPTA01122', afNumber: '', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: 'SIP', status: 'maintenance', inspection: '', usage: null },
-  { id: 'tpta01667', code: 'TPTA01667', afNumber: '', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: 'SIP', status: 'maintenance', inspection: '', usage: null },
-  { id: 'tpta02233', code: 'TPTA02233', afNumber: '', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'maintenance', inspection: '', usage: null },
-  { id: 'tpta02236', code: 'TPTA02236', afNumber: '', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'maintenance', inspection: '', usage: null },
-  { id: 'tpta02240', code: 'TPTA02240', afNumber: '968', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: 'A.L.A', status: 'in-use', inspection: '', usage: { responsible: 'A.L.A', company: 'A.L.A', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-09-25T16:36:06.000Z' } },
-  { id: 'tpta02664', code: 'TPTA02664', afNumber: '', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'maintenance', inspection: '', usage: null }
+  { id: 'tpta01667', code: 'TPTA01667', afNumber: '1019', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: 'LA', status: 'in-use', inspection: '', usage: { responsible: 'LA', company: 'LA', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta02233', code: 'TPTA02233', afNumber: '1020', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: 'LA', status: 'in-use', inspection: '', usage: { responsible: 'LA', company: 'LA', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta02236', code: 'TPTA02236', afNumber: '', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: 'DEFEITO', status: 'maintenance', inspection: '', usage: null },
+  { id: 'tpta02240', code: 'TPTA02240', afNumber: '968', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: 'LA', status: 'in-use', inspection: '', usage: { responsible: 'LA', company: 'LA', phone: '', dataHall: '—', location: '—', activity: 'Em uso via planilha', expectedAt: '', startedAt: '2026-11-30T14:00:00.000Z' } },
+  { id: 'tpta02664', code: 'TPTA02664', afNumber: '1095', name: 'Plataforma Tesoura 14m 4x2 Li', type: 'PTA Tesoura', brand: 'Tecnogera', model: 'Tesoura 14m 4x2 Li', serial: '', productCode: '', invoice: '2669', emissionDate: '2026-09-19', hourmeter: 0, battery: 'Lítio', contractor: '', status: 'available', inspection: '', usage: null }
 ];
 
-const equipmentCatalogRevision = '2026-09-21-aff-1';
-const equipmentOperationalRevision = '2026-09-28-planilha-25-10-em-uso-v3';
-const equipmentOperationalCutoff = Date.parse('2026-09-26T00:00:00.000Z');
-const verifiedAfNumbers = {
-  TPTA00845: '626', TPTA02796: '686', TPTA02797: '687', TPTA02798: '683', TPTA02799: '685',
-  TPTA00389: '955', TPTA00408: '969', TPTA00664: '953', TPTA00674: '948', TPTA00823: '954', TPTA00254: '615',
-  TPTA00984: '659', TPTA01868: '618', TPTA02019: '947', TPTA02162: '617', TPTA01095: '949', TPTA02240: '968'
-};
+const equipmentCatalogRevision = '2026-11-30-tecnogera-47-v2';
+const equipmentOperationalRevision = '2026-11-30-tecnogera-47-v1';
+const equipmentOperationalCutoff = Date.parse('2026-11-30T17:00:00.000Z');
+const verifiedAfNumbers = Object.fromEntries(
+  seedEquipments.filter(item => item.afNumber).map(item => [item.code.toUpperCase(), item.afNumber])
+);
 
-// Retrato confirmado na planilha "controle-ptas-omnia-2026-09-25 atualizado.xlsx".
+// Retrato confirmado na relação atualizada de equipamentos (Tecnogera — 47 itens).
 // A revisão é aplicada uma única vez e nunca substitui uma movimentação posterior.
-const verifiedEquipmentOperationalStates = {
-  TPTA00845: 'in-use', TPTA01333: 'maintenance', TPTA01604: 'maintenance', TPTA01605: 'maintenance',
-  TPTA02796: 'in-use', TPTA02797: 'in-use', TPTA02798: 'in-use', TPTA02799: 'available',
-  TPTA00389: 'available', TPTA00408: 'available', TPTA00664: 'available', TPTA00674: 'available', TPTA00823: 'available',
-  TPTA00254: 'in-use', TPTA00984: 'in-use', TPTA01868: 'in-use', TPTA02019: 'in-use', TPTA02162: 'in-use',
-  TPTA01095: 'available', TPTA01122: 'maintenance', TPTA01667: 'maintenance', TPTA02233: 'maintenance',
-  TPTA02236: 'maintenance', TPTA02240: 'in-use', TPTA02664: 'maintenance'
-};
+const verifiedEquipmentOperationalStates = Object.fromEntries(
+  seedEquipments.map(item => [item.code.toUpperCase(), item.status])
+);
 
 const seedHistory = [
   {
@@ -235,8 +252,7 @@ const equipmentReceivingChecklistItems = [
 
 const formLibrary = [
   { id: 'for-alm-5-1', code: 'FOR.ALM-5-1', revision: '01', issuedAt: '17/06/2026', category: 'Almoxarifado', title: 'Check List de Equipamentos', description: 'Vistoria de equipamento recebido, enviado ou retornado à obra.', format: 'XLSX', file: 'assets/formularios/FOR-ALM-5.1-check-list-de-equipamentos-rev01.xlsx', digital: 'recebimento' },
-  { id: 'romaneio-materiais', code: 'ROM-OBRA', revision: 'Digital', issuedAt: '', category: 'Almoxarifado', title: 'Romaneio de Materiais', description: 'Controle dos materiais expedidos pelo almoxarifado para a obra.', format: 'DIGITAL', digital: 'romaneio' },
-  { id: 'fv-maq-st', code: 'FV-MAQ-ST', revision: '00', issuedAt: '', category: 'Equipamentos', title: 'Inspeção PEMT', description: 'Verificação de retirada, uso diário e devolução de plataforma elevatória.', format: 'DIGITAL', digital: 'pemt' }
+  { id: 'romaneio-materiais', code: 'ROM-OBRA', revision: 'Digital', issuedAt: '', category: 'Almoxarifado', title: 'Romaneio de Materiais', description: 'Controle dos materiais expedidos pelo almoxarifado para a obra.', format: 'DIGITAL', digital: 'romaneio' }
 ];
 
 const supabaseUrl = 'https://qjopbdkobxotynyrqsgk.supabase.co';
@@ -1200,11 +1216,7 @@ function updateAppShellAccess() {
   const isPublicPage = document.body.classList.contains('public-access-page');
   if (sidebar) sidebar.style.display = isPublicPage ? 'none' : 'flex';
   if (mainArea) {
-    if (isPublicPage || window.innerWidth <= 1024 || document.body.classList.contains('sidebar-collapsed')) {
-      mainArea.style.marginLeft = '0';
-    } else {
-      mainArea.style.marginLeft = '252px';
-    }
+    mainArea.style.marginLeft = '0';
   }
 
   const userBox = document.getElementById('sidebarUserContainer') || document.querySelector('.sidebar-user');
@@ -2673,11 +2685,34 @@ function normalizeEquipmentUsage(usage) {
 function migrateVerifiedEquipmentCatalog() {
   if (localStorage.getItem('obraflow_equipment_catalog_revision') === equipmentCatalogRevision) return false;
   let changed = false;
+  const migratedAt = new Date().toISOString();
+  const seedByCode = new Map(seedEquipments.map(seed => [String(seed.code || '').toUpperCase(), seed]));
   equipments = equipments.map(equipment => {
-    const afNumber = verifiedAfNumbers[String(equipment.code || '').toUpperCase()];
-    if (!afNumber || String(equipment.afNumber || '') === afNumber) return equipment;
+    const code = String(equipment.code || '').toUpperCase();
+    const seed = seedByCode.get(code);
+    const afNumber = verifiedAfNumbers[code] || seed?.afNumber || '';
+    if (!seed) {
+      if (!afNumber || String(equipment.afNumber || '') === afNumber) return equipment;
+      changed = true;
+      return { ...equipment, afNumber, updatedAt: migratedAt };
+    }
+    const next = {
+      ...equipment,
+      name: seed.name || equipment.name,
+      type: seed.type || equipment.type,
+      model: seed.model || equipment.model,
+      invoice: seed.invoice || equipment.invoice || '',
+      emissionDate: seed.emissionDate || equipment.emissionDate || '',
+      battery: seed.battery || equipment.battery || '',
+      capacity: seed.capacity || equipment.capacity || '',
+      afNumber: afNumber || equipment.afNumber || '',
+      contractor: seed.contractor ?? ''
+    };
+    const diff = ['name', 'type', 'model', 'invoice', 'emissionDate', 'battery', 'capacity', 'afNumber', 'contractor']
+      .some(field => String(next[field] || '') !== String(equipment[field] || ''));
+    if (!diff) return equipment;
     changed = true;
-    return { ...equipment, afNumber };
+    return { ...next, updatedAt: migratedAt };
   });
   localStorage.setItem('obraflow_equipment_catalog_revision', equipmentCatalogRevision);
   return changed;
@@ -2687,16 +2722,17 @@ function migrateVerifiedEquipmentOperationalStates() {
   if (localStorage.getItem('obraflow_equipment_operational_revision') === equipmentOperationalRevision) return false;
 
   let changed = false;
+  const migratedAt = new Date().toISOString();
+  const seedByCode = new Map(seedEquipments.map(seed => [String(seed.code || '').toUpperCase(), seed]));
   const knownCodes = new Set(equipments.map(equipment => String(equipment.code || '').toUpperCase()));
   seedEquipments.forEach(seed => {
     const code = String(seed.code || '').toUpperCase();
     if (!verifiedEquipmentOperationalStates[code] || knownCodes.has(code)) return;
-    equipments.push(sanitizeEquipment(seed));
+    equipments.push(sanitizeEquipment({ ...seed, updatedAt: migratedAt }));
     knownCodes.add(code);
     changed = true;
   });
 
-  const migratedAt = new Date().toISOString();
   equipments = equipments.map(equipment => {
     const code = String(equipment.code || '').toUpperCase();
     const desiredStatus = verifiedEquipmentOperationalStates[code];
@@ -2709,20 +2745,25 @@ function migrateVerifiedEquipmentOperationalStates() {
     );
     if (hasManualEventAfterCutoff) return equipment;
 
+    const seed = seedByCode.get(code);
+    const contractor = seed ? (seed.contractor ?? '') : (equipment.contractor || '');
+    const existingUsage = normalizeEquipmentUsage(equipment.usage);
+    const hasManualUsage = existingUsage && existingUsage.activity && existingUsage.activity !== 'Em uso via planilha';
+
     const usage = desiredStatus === 'in-use'
-      ? (normalizeEquipmentUsage(equipment.usage) || {
-        responsible: equipment.contractor || 'Em uso (Planilha)',
-        company: equipment.contractor || '',
+      ? (hasManualUsage ? existingUsage : {
+        responsible: contractor || 'Em uso (Planilha)',
+        company: contractor || '',
         phone: '',
         dataHall: '—',
         location: '—',
         activity: 'Em uso via planilha',
         expectedAt: '',
-        startedAt: '2026-09-25T16:36:06.000Z'
+        startedAt: migratedAt
       })
       : null;
     changed = true;
-    return { ...equipment, status: desiredStatus, usage, updatedAt: migratedAt };
+    return { ...equipment, contractor, status: desiredStatus, usage, updatedAt: migratedAt };
   });
 
   localStorage.setItem('obraflow_equipment_operational_revision', equipmentOperationalRevision);
@@ -3905,8 +3946,128 @@ function responsibleOptions(company = '', selected = '') {
   const legacyOption = selected && !selectedIsListed ? `<option value="${esc(selected)}" selected>${esc(selected)} — responsável atual</option>` : '';
   return `<option value="">Selecione o responsável...</option>${legacyOption}${people.map(person => `<option value="${esc(person.name)}" ${person.name === selected ? 'selected' : ''}>${esc(person.name)}${person.role ? ` — ${esc(person.role)}` : ''}</option>`).join('')}`;
 }
+function normalizeSearchText(value = '') {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+function workforcePickerHTML({ label = 'Quem está retirando (Efetivo)', selectedName = '', placeholder = 'Digite o nome para pesquisar no efetivo...' } = {}) {
+  return `<div class="field full wf-picker-field">
+    <label>${label} <em>*</em></label>
+    <div class="wf-picker">
+      <input type="text" name="responsible" class="wf-picker-input" required autocomplete="off"
+        placeholder="${esc(placeholder)}" value="${esc(selectedName)}"
+        onfocus="openWorkforcePicker(this)"
+        oninput="filterWorkforcePicker(this)"
+        onkeydown="handleWorkforcePickerKey(event, this)"
+        onblur="setTimeout(() => closeWorkforcePicker(this), 180)">
+      <div class="wf-picker-list" hidden></div>
+    </div>
+  </div>`;
+}
+
+function getWorkforcePickerMatches(query = '', company = '') {
+  const q = normalizeSearchText(query);
+  const compKey = normalizeSearchText(company);
+  const list = (workforce || []).filter(p => p && p.name);
+  const filtered = list.filter(p => {
+    const pComp = normalizeSearchText(p.company || '');
+    if (compKey && pComp !== compKey) return false;
+    if (!q) return true;
+    const hay = normalizeSearchText(`${p.name} ${p.role || ''} ${p.company || ''}`);
+    return q.split(/\s+/).every(token => hay.includes(token));
+  });
+  return filtered.sort((a, b) => safeSort(a.name, b.name)).slice(0, 60);
+}
+
+function renderWorkforcePickerList(inputEl) {
+  const picker = inputEl?.closest('.wf-picker');
+  const listEl = picker?.querySelector('.wf-picker-list');
+  if (!listEl) return;
+  const matches = getWorkforcePickerMatches(inputEl.value, '');
+  if (!matches.length) {
+    listEl.innerHTML = `<div class="wf-picker-empty">Nenhum colaborador encontrado no efetivo.</div>`;
+  } else {
+    listEl.innerHTML = matches.map(p => `<button type="button" class="wf-picker-item" onmousedown="selectWorkforcePickerItem(this)" data-name="${esc(p.name)}" data-company="${esc(p.company || '')}" data-phone="${esc(p.phone || '')}"><strong>${esc(p.name)}</strong><small>${esc([p.role, p.company].filter(Boolean).join(' · '))}</small></button>`).join('');
+  }
+  listEl.hidden = false;
+}
+
+function openWorkforcePicker(inputEl) {
+  renderWorkforcePickerList(inputEl);
+}
+
+function filterWorkforcePicker(inputEl) {
+  const form = inputEl?.closest('form');
+  const companyField = form?.querySelector('[name="company"]');
+  const phoneField = form?.querySelector('[name="phone"]');
+  const typed = normalizeSearchText(inputEl?.value || '');
+  const exact = (workforce || []).find(p => p?.name && normalizeSearchText(p.name) === typed);
+  if (companyField && companyField.tagName === 'INPUT') {
+    companyField.value = exact?.company || '';
+  }
+  if (phoneField && exact?.phone) {
+    phoneField.value = exact.phone;
+  }
+  renderWorkforcePickerList(inputEl);
+}
+
+function closeWorkforcePicker(inputEl) {
+  const listEl = inputEl?.closest('.wf-picker')?.querySelector('.wf-picker-list');
+  if (listEl) listEl.hidden = true;
+}
+
+function selectWorkforcePickerItem(btn) {
+  const picker = btn.closest('.wf-picker');
+  const inputEl = picker?.querySelector('.wf-picker-input');
+  const form = btn.closest('form');
+  const name = btn.dataset.name || '';
+  const company = btn.dataset.company || '';
+  const phone = btn.dataset.phone || '';
+  if (inputEl) inputEl.value = name;
+  if (form) {
+    const companyField = form.querySelector('[name="company"]');
+    if (companyField) {
+      if (companyField.tagName === 'SELECT' && company) {
+        let opt = [...companyField.options].find(o => o.value.trim().toLowerCase() === company.trim().toLowerCase());
+        if (!opt) {
+          opt = new Option(company, company, true, true);
+          companyField.add(opt);
+        }
+        companyField.value = opt.value;
+      } else {
+        companyField.value = company;
+      }
+    }
+    const phoneInput = form.querySelector('[name="phone"]');
+    if (phoneInput && phone) phoneInput.value = phone;
+  }
+  closeWorkforcePicker(inputEl);
+}
+
+function handleWorkforcePickerKey(event, inputEl) {
+  if (event.key === 'Escape') {
+    closeWorkforcePicker(inputEl);
+    return;
+  }
+  if (event.key === 'Enter') {
+    const listEl = inputEl?.closest('.wf-picker')?.querySelector('.wf-picker-list');
+    if (listEl && !listEl.hidden) {
+      const firstItem = listEl.querySelector('.wf-picker-item');
+      if (firstItem) {
+        event.preventDefault();
+        selectWorkforcePickerItem(firstItem);
+      }
+    }
+  }
+}
+
 function updateResponsibleOptions(companySelect) {
   const form = companySelect.closest('form');
+  const pickerInput = form ? form.querySelector('.wf-picker-input') : null;
+  if (pickerInput && document.activeElement === pickerInput) {
+    renderWorkforcePickerList(pickerInput);
+    return;
+  }
   const responsible = form ? form.querySelector('select[name="responsible"]') : null;
   const currentVal = responsible ? responsible.value : '';
   if (responsible) {
@@ -3950,7 +4111,7 @@ function icon(name) { return icons[name] || ''; }
 function hydrateIcons(root = document) {
   root.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); });
 }
-function equipmentIcon(eq) { return eq.type.includes('Paleteira') ? icon('pallet') : icon('lift'); }
+function equipmentIcon(eq) { return /paleteira|empilhadeira/i.test(eq.type || '') ? icon('pallet') : icon('lift'); }
 function statusLabel(status) { return ({ available: 'Disponível', 'in-use': 'Em uso', maintenance: 'Indisponível' })[status]; }
 function statusBadge(status) { return `<span class="status ${status}">${statusLabel(status)}</span>`; }
 function dateTime(value) {
@@ -4283,9 +4444,9 @@ function render() {
       renderEquipments();
       const id = hash.split('/')[1];
       setTimeout(() => openScannedEquipment(id), 40);
-    } else if (hash === 'pemt-checklists') {
+    } else if (hash === 'historico-equipamentos' || hash === 'pemt-checklists') {
       currentPage = 'equipamentos';
-      renderMovements();
+      renderEquipmentHistory();
     } else {
       currentPage = ['dashboard', 'equipamentos', 'romaneios', 'formularios', 'empresas', 'relatorios', 'materiais', 'notas-entrada', 'movimentacoes-materiais', 'usuarios', 'cautelas', 'radios', 'spools', 'checkin'].includes(hash) ? hash : 'equipamentos';
       const views = {
@@ -4330,7 +4491,7 @@ function render() {
   }
 }
 function equipmentModuleTabs(active = 'equipamentos') {
-  return `<nav class="module-tabs" aria-label="Seções do controle de PTAs"><a href="#equipamentos" class="${active === 'equipamentos' ? 'active' : ''}">${icon('lift')} Equipamentos</a><a href="#pemt-checklists" class="${active === 'checklists' ? 'active' : ''}">${icon('file')} Checklists PEMT <b>${history.filter(item => item.inspection).length}</b></a></nav>`;
+  return `<nav class="module-tabs" aria-label="Seções do controle de PTAs"><a href="#equipamentos" class="${active === 'equipamentos' ? 'active' : ''}">${icon('lift')} Equipamentos</a><a href="#historico-equipamentos" class="${active === 'history' ? 'active' : ''}">${icon('clock')} Histórico por dia <b>${history.length}</b></a></nav>`;
 }
 
 let userManagementTab = 'pendentes';
@@ -5313,9 +5474,9 @@ function activityItem(item) {
 function renderEquipments() {
   const models = [...new Set(equipments.map(e => e.model).filter(Boolean))].sort();
   document.getElementById('app').innerHTML = `
-    ${pageHeader('Controle de PTAs e paleteiras', 'Consulte rapidamente quem está usando, onde está e quando será devolvida.', 'MÓDULO DE EQUIPAMENTOS', `<button class="button button-outline" onclick="openScanModal()">${icon('scan')} Ler QR</button><button class="button button-green" onclick="openEquipmentModal()">${icon('plus')} Cadastrar</button>`)}
+    ${pageHeader('Controle de PTAs e paleteiras', 'Consulte rapidamente quem está usando, onde está e quando será devolvida.', 'MÓDULO DE EQUIPAMENTOS', `<button class="button button-outline" onclick="printAllQRCodes()">${icon('print')} Imprimir QR Codes</button><button class="button button-outline" onclick="openScanModal()">${icon('scan')} Ler QR</button><button class="button button-green" onclick="openEquipmentModal()">${icon('plus')} Cadastrar</button>`)}
     ${equipmentModuleTabs('equipamentos')}
-    <section class="control-summary"><span><b>${equipments.length}</b> equipamentos</span><span class="summary-green"><i></i><b>${equipments.filter(e => e.status === 'available').length}</b> disponíveis</span><span class="summary-amber"><i></i><b>${equipments.filter(e => e.status === 'in-use').length}</b> em uso</span><div class="summary-actions"><button onclick="syncFromSupabase().then(() => { renderEquipments(); toast('Equipamentos e paleteiras sincronizados com a nuvem!'); })">${icon('refresh')} Sincronizar</button><button onclick="openEquipmentImportModal()">${icon('download')} Atualizar PTAs</button><button onclick="printAllQRCodes()">${icon('print')} QR Codes</button></div></section>
+    <section class="control-summary"><span><b>${equipments.length}</b> equipamentos</span><span class="summary-green"><i></i><b>${equipments.filter(e => e.status === 'available').length}</b> disponíveis</span><span class="summary-amber"><i></i><b>${equipments.filter(e => e.status === 'in-use').length}</b> em uso</span><span class="summary-red"><i></i><b>${equipments.filter(e => e.status === 'maintenance').length}</b> indisponíveis</span><div class="summary-actions"><button type="button" onclick="syncFromSupabase().then(() => { renderEquipments(); toast('Equipamentos e paleteiras sincronizados com a nuvem!'); })">${icon('refresh')} Sincronizar</button><button type="button" onclick="openEquipmentImportModal()">${icon('download')} Atualizar PTAs</button><button type="button" onclick="printAllQRCodes()">${icon('print')} Imprimir QR Codes</button></div></section>
     <div class="simple-filters">
       <label class="search-box">${icon('search')}<input id="assetSearch" type="search" placeholder="Buscar patrimônio, código AFF, empreiteiro, série..." oninput="filterAssets()"></label>
       <label class="filter-field"><span>Nº AF</span><input id="afFilter" type="search" placeholder="Filtrar AF..." oninput="filterAssets()"></label>
@@ -5324,12 +5485,11 @@ function renderEquipments() {
       <label class="filter-field"><span>Tipo</span><select id="typeFilter" onchange="filterAssets()"><option value="">Todos</option><option>PTA Tesoura</option><option>PTA Articulada</option><option>PTA Mastro</option><option>Paleteira Elétrica</option></select></label>
       <label class="filter-field"><span>Status</span><select id="statusFilter" onchange="filterAssets()"><option value="">Todos</option><option value="available">Disponível</option><option value="in-use">Em uso</option><option value="maintenance">Indisponível</option></select></label>
     </div>
-    <article class="panel compact-equipment-panel"><div class="table-wrap"><table class="data-table equipment-control-table"><thead><tr><th>Equipamento</th><th>codigo AFF</th><th>Empreiteiro</th><th>Modelo</th><th>Status</th><th>Em uso por</th><th>Local</th><th>Previsão de devolução</th><th>Checklist</th><th></th></tr></thead><tbody id="equipmentControlBody">${equipments.map(equipmentControlRow).join('')}</tbody></table></div><div class="no-filter-results" id="noFilterResults">Nenhum equipamento encontrado com estes filtros.</div></article>`;
+    <article class="panel compact-equipment-panel"><div class="table-wrap equipment-table-scroll"><table class="data-table equipment-control-table"><thead><tr><th>Equipamento</th><th>codigo AFF</th><th>Empreiteiro</th><th>Modelo</th><th>Status</th><th>Em uso por</th><th>Local</th><th>Previsão de devolução</th><th></th></tr></thead><tbody id="equipmentControlBody">${equipments.map(equipmentControlRow).join('')}</tbody></table></div><div class="no-filter-results" id="noFilterResults">Nenhum equipamento encontrado com estes filtros.</div></article>`;
 }
 function equipmentControlRow(eq) {
-  const latest = history.find(item => item.equipmentId === eq.id && item.inspection);
   const dates = [eq.emissionDate || '', ...history.filter(item => item.equipmentId === eq.id).map(item => item.date?.slice(0, 10) || '')].join(' ');
-  return `<tr class="equipment-control-row" data-status="${eq.status}" data-type="${esc(eq.type)}" data-model="${esc(eq.model || '')}" data-af="${esc(eq.afNumber || '')}" data-dates="${dates}" data-search="${esc(`${eq.name} ${eq.code} ${eq.afNumber || ''} ${eq.contractor || ''} ${eq.serial || ''} ${eq.model || ''} ${eq.usage?.responsible || ''} ${eq.usage?.company || ''} ${eq.usage?.activity || ''}`.toLowerCase())}"><td><div class="equipment-identity"><span>${equipmentIcon(eq)}</span><div><strong>${esc(eq.code)}</strong><small>${esc(eq.name)}</small></div></div></td><td>${eq.afNumber ? `<span class="af-badge">${esc(eq.afNumber)}</span>` : '<span class="muted-dash">—</span>'}</td><td><strong>${esc(eq.contractor || '—')}</strong></td><td><strong>${esc(eq.model || '—')}</strong><small class="table-sub">${esc(eq.battery ? `Bateria ${eq.battery}` : eq.brand || '')}</small></td><td>${statusBadge(eq.status)}</td><td>${eq.usage ? `<strong>${esc(eq.usage.responsible)}</strong><small class="table-sub">${esc(eq.usage.company)}</small>` : '<span class="muted-dash">—</span>'}</td><td>${eq.usage ? `<strong>${esc(eq.usage.dataHall)}</strong><small class="table-sub">${esc(eq.usage.location)}</small><small class="table-sub activity-sub">${esc(eq.usage.activity || '')}</small>` : '<span class="muted-dash">Pátio / Base</span>'}</td><td>${eq.usage ? `<strong>${fullDate(eq.usage.expectedAt)}</strong>` : '<span class="muted-dash">—</span>'}</td><td>${latest ? `<button class="table-action" onclick="openInspectionRecord('${latest.id}')">${icon('file')} Ver</button>` : '<span class="muted-dash">Sem registro</span>'}</td><td><div class="control-row-actions"><button class="icon-button" title="QR Code" onclick="openQRModal('${eq.id}')">${icon('qr')}</button><button class="icon-button" title="Editar equipamento" onclick="openEquipmentModal('${eq.id}')">${icon('edit')}</button><button class="icon-button danger-icon" style="color:var(--red);" title="Excluir PTA do sistema" onclick="deleteEquipment('${eq.id}')">${icon('trash')}</button><button class="button ${eq.status === 'available' ? 'button-green' : 'button-outline'} compact" onclick="openEquipmentDetails('${eq.id}')">${eq.status === 'available' ? 'Retirar' : 'Detalhes'}</button></div></td></tr>`;
+  return `<tr class="equipment-control-row" data-status="${eq.status}" data-type="${esc(eq.type)}" data-model="${esc(eq.model || '')}" data-af="${esc(eq.afNumber || '')}" data-dates="${dates}" data-search="${esc(`${eq.name} ${eq.code} ${eq.afNumber || ''} ${eq.contractor || ''} ${eq.serial || ''} ${eq.model || ''} ${eq.usage?.responsible || ''} ${eq.usage?.company || ''} ${eq.usage?.activity || ''}`.toLowerCase())}"><td><div class="equipment-identity" style="cursor:pointer;" onclick="openEquipmentDetails('${eq.id}')" title="Abrir detalhes / movimentação"><span>${equipmentIcon(eq)}</span><div><strong>${esc(eq.code)}</strong><small>${esc(eq.name)}</small></div></div></td><td>${eq.afNumber ? `<span class="af-badge">${esc(eq.afNumber)}</span>` : '<span class="muted-dash">—</span>'}</td><td><strong>${esc(eq.contractor || '—')}</strong></td><td><strong>${esc(eq.model || '—')}</strong><small class="table-sub">${esc(eq.battery ? `Bateria ${eq.battery}` : eq.brand || '')}</small></td><td>${statusBadge(eq.status)}</td><td style="cursor:pointer;" onclick="${eq.status === 'in-use' ? `openChangeResponsibleModal('${eq.id}')` : eq.status === 'available' ? `openCheckoutModal('${eq.id}')` : `openEquipmentDetails('${eq.id}')`}" title="${eq.status === 'in-use' ? 'Clique para alterar quem está usando' : eq.status === 'available' ? 'Clique para retirar equipamento' : 'Ver detalhes'}">${eq.usage ? `<strong>${esc(eq.usage.responsible)}</strong><small class="table-sub">${esc(eq.usage.company || 'Clique para alterar')}</small>` : '<span class="muted-dash">—</span>'}</td><td>${eq.usage ? `<strong>${esc(eq.usage.dataHall)}</strong><small class="table-sub">${esc(eq.usage.location)}</small><small class="table-sub activity-sub">${esc(eq.usage.activity || '')}</small>` : '<span class="muted-dash">Pátio / Base</span>'}</td><td>${eq.usage ? `<strong>${fullDate(eq.usage.expectedAt)}</strong>` : '<span class="muted-dash">—</span>'}</td><td><div class="control-row-actions"><button class="icon-button" title="QR Code" onclick="openQRModal('${eq.id}')">${icon('qr')}</button><button class="icon-button" title="Editar equipamento" onclick="openEquipmentModal('${eq.id}')">${icon('edit')}</button><button class="icon-button danger-icon" style="color:var(--red);" title="Excluir PTA do sistema" onclick="deleteEquipment('${eq.id}')">${icon('trash')}</button><button class="button ${eq.status === 'available' ? 'button-green' : 'button-outline'} compact" onclick="${eq.status === 'in-use' ? `openReturnModal('${eq.id}')` : eq.status === 'available' ? `openCheckoutModal('${eq.id}')` : `openEquipmentDetails('${eq.id}')`}">${eq.status === 'in-use' ? 'Devolver' : eq.status === 'available' ? 'Retirar' : 'Detalhes'}</button></div></td></tr>`;
 }
 function assetCard(eq) {
   return `<article class="asset-card" data-status="${eq.status}" data-type="${esc(eq.type)}" data-search="${esc(`${eq.name} ${eq.code} ${eq.afNumber || ''} ${eq.contractor || ''} ${eq.brand} ${eq.model}`.toLowerCase())}"><div class="asset-card-top"><span class="asset-icon">${equipmentIcon(eq)}</span>${statusBadge(eq.status)}</div><h3>${esc(eq.name)}</h3><div class="asset-code">${esc(eq.code)} ${eq.afNumber ? `· <span class="af-badge">AFF: ${esc(eq.afNumber)}</span>` : ''} · ${esc(eq.contractor || eq.brand)} ${esc(eq.model)}</div><div class="asset-meta"><div><span>Localização</span><strong>${esc(eq.usage?.dataHall || 'Pátio / Base')}</strong></div><div><span>Responsável</span><strong>${esc(eq.usage?.responsible || 'Sem responsável')}</strong></div></div><div class="asset-actions"><button class="button button-outline" onclick="openQRModal('${eq.id}')">${icon('qr')} QR Code</button><button class="button ${eq.status === 'available' ? 'button-green' : 'button-dark'}" onclick="openEquipmentDetails('${eq.id}')">${eq.status === 'available' ? 'Liberar uso' : 'Ver detalhes'} ${icon('arrow')}</button></div></article>`;
@@ -5523,7 +5683,7 @@ function equipmentSpreadsheetStatus(equipment) {
   return equipment?.status === 'maintenance' ? 'INDISPONÍVEL' : 'DISPONÍVEL';
 }
 function equipmentTypeFromDescription(description) {
-  if (/paleteira/i.test(description)) return 'Paleteira Elétrica'; if (/articulada/i.test(description)) return 'PTA Articulada'; if (/mastro/i.test(description)) return 'PTA Mastro'; return 'PTA Tesoura';
+  if (/paleteira|empilhadeira/i.test(description)) return 'Paleteira Elétrica'; if (/articulada/i.test(description)) return 'PTA Articulada'; if (/mastro/i.test(description)) return 'PTA Mastro'; return 'PTA Tesoura';
 }
 async function handleEquipmentUpload(event) {
   const file = event.target.files?.[0]; if (!file) return;
@@ -5708,6 +5868,153 @@ async function handleEquipmentUpload(event) {
       : `${updated} equipamento(s) atualizado(s), ${added} novo(s)${removedMsg} salvos somente neste aparelho. Verifique a internet e importe novamente.`,
       !shared);
   } catch (error) { toast(error.message || 'Não foi possível ler a planilha de equipamentos.', true); }
+}
+
+function equipmentHistoryDateKey(value) {
+  if (!value) return '';
+  const str = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+    const parsed = new Date(str);
+    if (!Number.isNaN(parsed.getTime())) {
+      const y = parsed.getFullYear();
+      const m = String(parsed.getMonth() + 1).padStart(2, '0');
+      const d = String(parsed.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+    return str.slice(0, 10);
+  }
+  return '';
+}
+
+function equipmentHistoryActionMeta(action) {
+  if (action === 'withdraw') return { label: 'Retirada', cls: 'in-use' };
+  if (action === 'return') return { label: 'Devolução', cls: 'available' };
+  if (action === 'transfer') return { label: 'Troca de responsável', cls: 'in-use' };
+  return { label: 'Ocorrência', cls: 'maintenance' };
+}
+
+function renderEquipmentHistory(selectedDate = '') {
+  const todayObj = new Date();
+  const todayStr = `${todayObj.getFullYear()}-${String(todayObj.getMonth() + 1).padStart(2, '0')}-${String(todayObj.getDate()).padStart(2, '0')}`;
+  const yestObj = new Date(Date.now() - 86400000);
+  const yestStr = `${yestObj.getFullYear()}-${String(yestObj.getMonth() + 1).padStart(2, '0')}-${String(yestObj.getDate()).padStart(2, '0')}`;
+  const sortedHistory = [...history].sort((a, b) => recordTimestamp(b) - recordTimestamp(a));
+  const eqOptions = [...equipments].sort((a, b) => safeSort(a.code, b.code));
+
+  document.getElementById('app').innerHTML = `
+    ${pageHeader('Histórico de uso das PTAs', 'Filtre por dia para consultar quem retirou, utilizou ou devolveu cada equipamento.', 'CONTROLE DE PTAs E PALETEIRAS', `<button class="button button-outline" onclick="exportFilteredEquipmentHistoryCSV()">${icon('download')} Baixar CSV</button><button class="button button-green" onclick="location.hash='#equipamentos'">${icon('lift')} Voltar para PTAs</button>`)}
+    ${equipmentModuleTabs('history')}
+    <section class="control-summary">
+      <span><b id="histTotalCount">${sortedHistory.length}</b> movimentações</span>
+      <span class="summary-amber"><i></i><b id="histWithdrawCount">${sortedHistory.filter(h => h.action === 'withdraw' || h.action === 'transfer').length}</b> retiradas / trocas</span>
+      <span class="summary-green"><i></i><b id="histReturnCount">${sortedHistory.filter(h => h.action === 'return').length}</b> devoluções</span>
+      <div class="summary-actions">
+        <button type="button" onclick="setEquipmentHistoryDay('${todayStr}')">${icon('calendar')} Hoje</button>
+        <button type="button" onclick="setEquipmentHistoryDay('${yestStr}')">${icon('clock')} Ontem</button>
+        <button type="button" onclick="setEquipmentHistoryDay('')">Todos os dias</button>
+      </div>
+    </section>
+    <div class="simple-filters">
+      <label class="search-box">${icon('search')}<input id="historySearch" type="search" placeholder="Buscar pessoa, empresa, patrimônio, local..." oninput="filterEquipmentHistory()"></label>
+      <label class="filter-field"><span>Dia</span><input type="date" id="historyDayFilter" value="${esc(selectedDate)}" onchange="filterEquipmentHistory()"></label>
+      <label class="filter-field"><span>Equipamento</span><select id="historyEqFilter" onchange="filterEquipmentHistory()"><option value="">Todos</option>${eqOptions.map(eq => `<option value="${esc(eq.code.toUpperCase())}">${esc(eq.code)} · ${esc(eq.model || eq.name)}</option>`).join('')}</select></label>
+      <label class="filter-field"><span>Ação</span><select id="historyActionFilter" onchange="filterEquipmentHistory()"><option value="">Todas</option><option value="withdraw">Retirada</option><option value="return">Devolução</option><option value="transfer">Troca de responsável</option><option value="issue">Ocorrência</option></select></label>
+    </div>
+    <article class="panel compact-equipment-panel">
+      <div class="table-wrap equipment-table-scroll">
+        <table class="data-table equipment-control-table">
+          <thead>
+            <tr>
+              <th>Data / Hora</th>
+              <th>Ação</th>
+              <th>Equipamento</th>
+              <th>Quem utilizou / devolveu</th>
+              <th>Empresa</th>
+              <th>Local / Data Hall</th>
+              <th>Atividade / Observação</th>
+            </tr>
+          </thead>
+          <tbody id="equipmentHistoryBody">
+            ${sortedHistory.map(item => {
+              const eq = equipments.find(e => e.id === item.equipmentId || String(e.code || '').toUpperCase() === String(item.equipmentCode || '').toUpperCase());
+              const code = eq?.code || item.equipmentCode || '—';
+              const name = eq?.name || eq?.model || '';
+              const dayKey = equipmentHistoryDateKey(item.date);
+              const meta = equipmentHistoryActionMeta(item.action);
+              const localText = [item.dataHall || item.place || '', item.location || ''].filter(v => v && v !== '—').join(' · ') || '—';
+              const noteText = [item.activity || '', item.notes || ''].filter(Boolean).join(' — ') || '—';
+              const searchBlob = `${code} ${name} ${item.person || ''} ${item.company || ''} ${localText} ${noteText} ${meta.label}`.toLowerCase();
+              return `<tr class="equipment-history-row" data-day="${esc(dayKey)}" data-code="${esc(String(code).toUpperCase())}" data-action="${esc(item.action || '')}" data-search="${esc(searchBlob)}">
+                <td><strong>${fullDate(item.date)}</strong></td>
+                <td><span class="status ${meta.cls}">${meta.label}</span></td>
+                <td><strong>${esc(code)}</strong>${name ? `<small class="table-sub">${esc(name)}</small>` : ''}</td>
+                <td><strong>${esc(item.person || '—')}</strong></td>
+                <td><strong>${esc(item.company || '—')}</strong></td>
+                <td>${esc(localText)}</td>
+                <td>${esc(noteText)}</td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+      <div class="no-filter-results" id="noHistoryResults" style="${sortedHistory.length ? '' : 'display:block;'}">Nenhuma movimentação encontrada para este dia / filtro.</div>
+    </article>`;
+  if (selectedDate) filterEquipmentHistory();
+}
+
+function setEquipmentHistoryDay(day) {
+  const input = document.getElementById('historyDayFilter');
+  if (input) input.value = day;
+  filterEquipmentHistory();
+}
+
+function filterEquipmentHistory() {
+  const search = (document.getElementById('historySearch')?.value || '').toLowerCase().trim();
+  const day = document.getElementById('historyDayFilter')?.value || '';
+  const eqCode = (document.getElementById('historyEqFilter')?.value || '').toUpperCase();
+  const action = document.getElementById('historyActionFilter')?.value || '';
+  let visible = 0;
+  let withdraws = 0;
+  let returns = 0;
+  document.querySelectorAll('.equipment-history-row').forEach(row => {
+    const show = (!search || (row.dataset.search || '').includes(search)) &&
+      (!day || row.dataset.day === day) &&
+      (!eqCode || row.dataset.code === eqCode) &&
+      (!action || row.dataset.action === action);
+    row.style.display = show ? '' : 'none';
+    if (show) {
+      visible++;
+      if (row.dataset.action === 'withdraw' || row.dataset.action === 'transfer') withdraws++;
+      if (row.dataset.action === 'return') returns++;
+    }
+  });
+  const totalEl = document.getElementById('histTotalCount');
+  const wEl = document.getElementById('histWithdrawCount');
+  const rEl = document.getElementById('histReturnCount');
+  if (totalEl) totalEl.textContent = String(visible);
+  if (wEl) wEl.textContent = String(withdraws);
+  if (rEl) rEl.textContent = String(returns);
+  const emptyEl = document.getElementById('noHistoryResults');
+  if (emptyEl) emptyEl.style.display = visible ? 'none' : 'block';
+}
+
+function exportFilteredEquipmentHistoryCSV() {
+  const rows = [['Data/Hora', 'Ação', 'Equipamento', 'Responsável', 'Empresa', 'Local', 'Atividade/Observação']];
+  document.querySelectorAll('.equipment-history-row').forEach(row => {
+    if (row.style.display === 'none') return;
+    const cells = [...row.querySelectorAll('td')].map(td => td.innerText.replace(/\s+/g, ' ').trim());
+    rows.push(cells);
+  });
+  if (rows.length <= 1) return toast('Nenhuma movimentação visível para exportar.', true);
+  const day = document.getElementById('historyDayFilter')?.value || 'todos';
+  const csv = '\uFEFF' + rows.map(r => r.map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(';')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `historico-ptas-${day}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast('Histórico exportado em CSV.');
 }
 
 function renderMovements() {
@@ -8163,21 +8470,55 @@ function modalHead(title, subtitle = '') { return `<div class="modal-head"><div>
 
 function openEquipmentModal(id = null) {
   const eq = id ? equipments.find(e => e.id === id) : null;
-  modal(`<form id="equipmentForm" onsubmit="saveEquipment(event,'${id || ''}')">${modalHead(eq ? 'Editar equipamento' : 'Novo equipamento', eq ? 'Atualize os dados do ativo' : 'Cadastre um ativo e gere seu QR Code')}<div class="modal-body"><div class="form-grid"><div class="field"><label>Tipo de equipamento <em>*</em></label><select name="type" required><option value="">Selecione...</option>${['PTA Tesoura', 'PTA Articulada', 'PTA Mastro', 'Paleteira Elétrica'].map(v => `<option ${eq?.type === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="field"><label>Código de identificação (Patrimônio) <em>*</em></label><input name="code" required placeholder="Ex.: TPTA00674" value="${esc(eq?.code || '')}"></div><div class="field"><label>Nº AF (Afonso França)</label><input name="afNumber" placeholder="Ex.: AF-001" value="${esc(eq?.afNumber || '')}"></div><div class="field full"><label>Nome do equipamento <em>*</em></label><input name="name" required placeholder="Ex.: Plataforma Tesoura 10m" value="${esc(eq?.name || '')}"></div><div class="field"><label>Fabricante <em>*</em></label><input name="brand" required placeholder="Ex.: JLG" value="${esc(eq?.brand || '')}"></div><div class="field"><label>Modelo <em>*</em></label><input name="model" required placeholder="Ex.: 2646ES" value="${esc(eq?.model || '')}"></div><div class="field"><label>Número de série</label><input name="serial" placeholder="Número do fabricante" value="${esc(eq?.serial || '')}"></div><div class="field"><label>Capacidade</label><input name="capacity" placeholder="Ex.: 450 kg" value="${esc(eq?.capacity || '')}"></div><div class="field"><label>Status do equipamento</label><select name="status"><option value="available" ${(!eq || eq.status === 'available') ? 'selected' : ''}>Disponível (Pronto para retirada)</option><option value="in-use" ${eq?.status === 'in-use' ? 'selected' : ''}>Em uso (Operação na obra)</option><option value="maintenance" ${eq?.status === 'maintenance' ? 'selected' : ''}>Indisponível / Manutenção</option></select></div><div class="field"><label>Data da última inspeção</label><input name="inspection" type="date" value="${eq?.inspection || new Date().toISOString().slice(0, 10)}"></div></div></div><div class="modal-foot">${eq ? `<button type="button" class="button button-ghost" style="color:var(--danger,#ef4444);margin-right:auto;" onclick="deleteEquipment('${id}')">${icon('trash')} Excluir equipamento</button>` : ''}<button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button class="button button-green" type="submit">${icon('check')} ${eq ? 'Salvar alterações' : 'Cadastrar equipamento'}</button></div></form>`, 'modal-large');
+  const usageResponsible = eq?.usage?.responsible || eq?.usage?.person || '';
+  const usageCompany = eq?.usage?.company || eq?.contractor || '';
+  const usageDataHall = eq?.usage?.dataHall && eq.usage.dataHall !== '—' ? eq.usage.dataHall : '';
+  const usageLocation = eq?.usage?.location && eq.usage.location !== '—' ? eq.usage.location : '';
+  modal(`<form id="equipmentForm" onsubmit="saveEquipment(event,'${id || ''}')">${modalHead(eq ? 'Editar equipamento' : 'Novo equipamento', eq ? 'Atualize os dados do ativo, empreiteiro e responsável atual' : 'Cadastre um ativo e gere seu QR Code')}<div class="modal-body"><div class="form-grid"><div class="field"><label>Tipo de equipamento <em>*</em></label><select name="type" required><option value="">Selecione...</option>${['PTA Tesoura', 'PTA Articulada', 'PTA Mastro', 'Paleteira Elétrica'].map(v => `<option ${eq?.type === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="field"><label>Código de identificação (Patrimônio) <em>*</em></label><input name="code" required placeholder="Ex.: TPTA00674" value="${esc(eq?.code || '')}"></div><div class="field"><label>Nº AF (Afonso França)</label><input name="afNumber" placeholder="Ex.: 948" value="${esc(eq?.afNumber || '')}"></div><div class="field"><label>Empreiteiro</label><input name="contractor" placeholder="Ex.: LA, SIP, AIRTEC, MBS" value="${esc(eq?.contractor || '')}"></div><div class="field full"><label>Nome do equipamento <em>*</em></label><input name="name" required placeholder="Ex.: Plataforma Tesoura 10m" value="${esc(eq?.name || '')}"></div><div class="field"><label>Fabricante <em>*</em></label><input name="brand" required placeholder="Ex.: Tecnogera" value="${esc(eq?.brand || '')}"></div><div class="field"><label>Modelo <em>*</em></label><input name="model" required placeholder="Ex.: Tesoura 10m 4x2 Li" value="${esc(eq?.model || '')}"></div><div class="field"><label>Número de série</label><input name="serial" placeholder="Número do fabricante" value="${esc(eq?.serial || '')}"></div><div class="field"><label>Capacidade</label><input name="capacity" placeholder="Ex.: 450 kg" value="${esc(eq?.capacity || '')}"></div><div class="field"><label>Status do equipamento</label><select name="status"><option value="available" ${(!eq || eq.status === 'available') ? 'selected' : ''}>Disponível (Pronto para retirada)</option><option value="in-use" ${eq?.status === 'in-use' ? 'selected' : ''}>Em uso (Operação na obra)</option><option value="maintenance" ${eq?.status === 'maintenance' ? 'selected' : ''}>Indisponível / Manutenção</option></select></div><div class="field"><label>Data da última inspeção</label><input name="inspection" type="date" value="${eq?.inspection || new Date().toISOString().slice(0, 10)}"></div><div class="field"><label>Em uso por (Responsável)</label><input name="usageResponsible" placeholder="Nome de quem está usando" value="${esc(usageResponsible)}"></div><div class="field"><label>Empresa em uso</label><input name="usageCompany" placeholder="Ex.: LA, SIP, AIRTEC" value="${esc(usageCompany)}"></div><div class="field"><label>Data Hall (local em uso)</label><input name="usageDataHall" placeholder="Ex.: Data Hall 04" value="${esc(usageDataHall)}"></div><div class="field"><label>Local específico</label><input name="usageLocation" placeholder="Ex.: Corredor A" value="${esc(usageLocation)}"></div></div></div><div class="modal-foot">${eq ? `<button type="button" class="button button-ghost" style="color:var(--danger,#ef4444);margin-right:auto;" onclick="deleteEquipment('${id}')">${icon('trash')} Excluir equipamento</button>` : ''}<button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button class="button button-green" type="submit">${icon('check')} ${eq ? 'Salvar alterações' : 'Cadastrar equipamento'}</button></div></form>`, 'modal-large');
 }
 async function saveEquipment(event, id) {
-  event.preventDefault(); const data = Object.fromEntries(new FormData(event.target));
+  event.preventDefault(); const raw = Object.fromEntries(new FormData(event.target));
+  const { usageResponsible, usageCompany, usageDataHall, usageLocation, ...data } = raw;
   if (equipments.some(e => e.code.toLowerCase() === data.code.toLowerCase() && e.id !== id)) return toast('Este código já está cadastrado.', true);
+  const cleanResponsible = String(usageResponsible || '').trim();
+  const cleanCompany = String(usageCompany || '').trim();
+  const cleanHall = String(usageDataHall || '').trim();
+  const cleanLoc = String(usageLocation || '').trim();
+  const cleanContractor = String(data.contractor || '').trim();
+  data.contractor = cleanContractor;
   if (id) {
     const index = equipments.findIndex(e => e.id === id);
-    const prevStatus = equipments[index].status;
+    const existing = equipments[index];
+    const prevStatus = existing.status;
     const newStatus = data.status || prevStatus;
-    // Se o gestor alterou de 'in-use' para outro status manualmente, remove o uso ativo
-    const updatedUsage = (newStatus !== 'in-use') ? null : (equipments[index].usage || { responsible: currentUser?.name || 'Gestor', company: currentUser?.company || 'Obra', dataHall: 'Pátio', location: 'Base', startedAt: new Date().toISOString() });
-    equipments[index] = { ...equipments[index], ...data, status: newStatus, usage: updatedUsage };
+    let updatedUsage = null;
+    if (newStatus === 'in-use') {
+      const prevUsage = existing.usage || {};
+      const finalResponsible = cleanResponsible || prevUsage.responsible || prevUsage.person || cleanContractor || currentUser?.name || 'Gestor';
+      const finalCompany = cleanCompany || cleanContractor || prevUsage.company || currentUser?.company || '';
+      updatedUsage = {
+        ...prevUsage,
+        responsible: finalResponsible,
+        person: finalResponsible,
+        company: finalCompany,
+        dataHall: cleanHall || prevUsage.dataHall || '—',
+        location: cleanLoc || prevUsage.location || '—',
+        activity: prevUsage.activity || 'Em uso na obra',
+        startedAt: prevUsage.startedAt || new Date().toISOString()
+      };
+    }
+    equipments[index] = { ...existing, ...data, status: newStatus, usage: updatedUsage };
   } else {
     const newId = `${data.type.includes('Paleteira') ? 'pal' : 'pta'}-${Date.now()}`;
-    const initialUsage = data.status === 'in-use' ? { responsible: currentUser?.name || 'Gestor', company: currentUser?.company || 'Obra', dataHall: 'Pátio', location: 'Base', startedAt: new Date().toISOString() } : null;
+    const initialUsage = data.status === 'in-use' ? {
+      responsible: cleanResponsible || cleanContractor || currentUser?.name || 'Gestor',
+      person: cleanResponsible || cleanContractor || currentUser?.name || 'Gestor',
+      company: cleanCompany || cleanContractor || currentUser?.company || 'Obra',
+      dataHall: cleanHall || 'Pátio',
+      location: cleanLoc || 'Base',
+      activity: 'Em uso na obra',
+      startedAt: new Date().toISOString()
+    } : null;
     equipments.unshift({ id: newId, ...data, status: data.status || 'available', usage: initialUsage });
   }
   const changedEquipment = equipments.find(e => e.id === (id || equipments[0]?.id));
@@ -8228,7 +8569,66 @@ function openEquipmentDetails(id) {
     startedAt: '',
     phone: ''
   };
-  modal(`${modalHead(eq.name, `${eq.code} · ${eq.brand} ${eq.model}`)}<div class="modal-body"><div class="equipment-summary"><span class="asset-icon">${equipmentIcon(eq)}</span><div><strong>${esc(eq.name)}</strong><small>Série ${esc(eq.serial)} · Horímetro ${esc(eq.hourmeter ?? '—')} h${eq.battery ? ` · Bateria ${esc(eq.battery)}` : ''}</small></div>${statusBadge(eq.status)}</div>${eq.status === 'in-use' ? `<div class="form-grid"><div class="field"><label>Empresa</label><strong>${esc(usage.company)}</strong></div><div class="field"><label>Responsável</label><strong>${esc(usage.responsible)}</strong></div><div class="field full"><label>Atividade</label><strong>${esc(usage.activity || '—')}</strong></div><div class="field"><label>DH / Local específico</label><strong>${esc(usage.dataHall)} · ${esc(usage.location)}</strong></div><div class="field"><label>Previsão de entrega</label><strong>${fullDate(usage.expectedAt)}</strong></div><div class="field"><label>Retirada em</label><strong>${fullDate(usage.startedAt)}</strong></div><div class="field"><label>Contato</label><strong>${esc(usage.phone)}</strong></div></div>` : `<div class="notice">${icon(eq.status === 'maintenance' ? 'tool' : 'check')} ${eq.status === 'maintenance' ? 'Este equipamento está bloqueado para manutenção. Edite o cadastro para liberá-lo após a inspeção.' : 'Equipamento disponível no Pátio / Base e pronto para retirada.'}</div>`}</div><div class="modal-foot"><button class="button button-outline danger-button" style="color:var(--red);border-color:var(--red-soft);margin-right:auto;" onclick="deleteEquipment('${id}')">${icon('trash')} Excluir PTA</button><button class="button button-ghost" onclick="openEquipmentModal('${id}')">${icon('edit')} Editar</button><button class="button button-outline" onclick="openQRModal('${id}')">${icon('qr')} QR Code</button>${eq.status === 'in-use' ? `<button class="button button-outline" onclick="openDailyInspectionModal('${id}')">${icon('plus')} Inspeção Diária (Novo Dia)</button><button class="button button-green" onclick="openReturnModal('${id}')">${icon('return')} Registrar devolução</button>` : ''}</div>`);
+  modal(`${modalHead(eq.name, `${eq.code} · ${eq.brand} ${eq.model}`)}<div class="modal-body"><div class="equipment-summary"><span class="asset-icon">${equipmentIcon(eq)}</span><div><strong>${esc(eq.name)}</strong><small>Série ${esc(eq.serial)} · Horímetro ${esc(eq.hourmeter ?? '—')} h${eq.battery ? ` · Bateria ${esc(eq.battery)}` : ''}</small></div>${statusBadge(eq.status)}</div>${eq.status === 'in-use' ? `<div class="form-grid"><div class="field"><label>Empresa</label><strong>${esc(usage.company)}</strong></div><div class="field"><label>Responsável</label><strong>${esc(usage.responsible)}</strong></div><div class="field full"><label>Atividade</label><strong>${esc(usage.activity || '—')}</strong></div><div class="field"><label>DH / Local específico</label><strong>${esc(usage.dataHall)} · ${esc(usage.location)}</strong></div><div class="field"><label>Previsão de entrega</label><strong>${fullDate(usage.expectedAt)}</strong></div><div class="field"><label>Retirada em</label><strong>${fullDate(usage.startedAt)}</strong></div><div class="field"><label>Contato</label><strong>${esc(usage.phone)}</strong></div></div>` : `<div class="notice">${icon(eq.status === 'maintenance' ? 'tool' : 'check')} ${eq.status === 'maintenance' ? 'Este equipamento está bloqueado para manutenção. Edite o cadastro para liberá-lo após a inspeção.' : 'Equipamento disponível no Pátio / Base e pronto para retirada.'}</div>`}</div><div class="modal-foot"><button class="button button-outline danger-button" style="color:var(--red);border-color:var(--red-soft);margin-right:auto;" onclick="deleteEquipment('${id}')">${icon('trash')} Excluir PTA</button><button class="button button-ghost" onclick="openEquipmentModal('${id}')">${icon('edit')} Editar</button><button class="button button-outline" onclick="openQRModal('${id}')">${icon('qr')} QR Code</button>${eq.status === 'in-use' ? `<button class="button button-outline" onclick="openChangeResponsibleModal('${id}')">${icon('user')} Alterar responsável</button><button class="button button-green" onclick="openReturnModal('${id}')">${icon('return')} Registrar devolução</button>` : ''}</div>`);
+}
+
+function openChangeResponsibleModal(id) {
+  const eq = equipments.find(e => e.id === id);
+  if (!eq || eq.status !== 'in-use') return toast('Equipamento não está em uso.', true);
+  const usage = eq.usage || {};
+  const currentResponsible = usage.responsible || usage.person || '';
+  const currentCompany = usage.company || eq.contractor || '';
+  const currentHall = usage.dataHall && usage.dataHall !== '—' ? usage.dataHall : '';
+  const currentExpected = usage.expectedAt ? usage.expectedAt.slice(0, 16) : '';
+  modal(`<form onsubmit="submitChangeResponsible(event,'${id}')">${modalHead('Alterar responsável em uso', `${eq.code} · ${eq.name}`)}<div class="modal-body"><div class="form-grid">${workforcePickerHTML({ label: 'Quem está usando (Efetivo)', selectedName: currentResponsible })}<div class="field"><label>Empresa / Empreiteiro (vinculada ao efetivo)</label><input name="company" readonly placeholder="Preenchida automaticamente" value="${esc(currentCompany)}" style="background:#f3f6f4;color:#4a5851;cursor:not-allowed;"></div><div class="field"><label>Data Hall — DH (opcional)</label><select name="dataHall"><option value="">Selecione...</option>${Array.from({ length: 10 }, (_, i) => `<option ${currentHall === `Data Hall ${String(i + 1).padStart(2, '0')}` ? 'selected' : ''}>Data Hall ${String(i + 1).padStart(2, '0')}</option>`).join('')}<option ${currentHall === 'Área externa' ? 'selected' : ''}>Área externa</option><option ${currentHall === 'Casa de máquinas' ? 'selected' : ''}>Casa de máquinas</option><option ${currentHall === 'Almoxarifado' ? 'selected' : ''}>Almoxarifado</option></select></div><div class="field"><label>Local específico (opcional)</label><input name="location" placeholder="Ex.: Corredor B / Sala elétrica" value="${esc(usage.location && usage.location !== '—' ? usage.location : '')}"></div><div class="field"><label>Previsão de devolução (opcional)</label><input type="datetime-local" name="expectedAt" value="${esc(currentExpected)}"></div><div class="field full"><label>Atividade (opcional)</label><input name="activity" placeholder="Ex.: Instalação de dutos" value="${esc(usage.activity || '')}"></div></div><input type="hidden" name="phone" value="${esc(usage.phone || '')}"></div><div class="modal-foot"><button type="button" class="button button-outline" onclick="openReturnModal('${id}')">${icon('return')} Devolver equipamento</button><button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button type="submit" class="button button-green">${icon('check')} Salvar responsável</button></div></form>`, 'modal-large');
+}
+
+async function submitChangeResponsible(event, id) {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(event.target));
+  const eq = equipments.find(e => e.id === id);
+  if (!eq) return;
+  const typedName = String(data.responsible || '').trim();
+  const personObj = (workforce || []).find(p => p?.name && normalizeSearchText(p.name) === normalizeSearchText(typedName));
+  if (!personObj) return toast('Selecione um colaborador válido na lista do efetivo.', true);
+  const responsible = personObj.name;
+  const company = String(personObj.company || '').trim();
+  const nowIso = new Date().toISOString();
+  eq.contractor = company;
+  eq.status = 'in-use';
+  eq.usage = {
+    ...(eq.usage || {}),
+    responsible,
+    person: responsible,
+    company,
+    phone: String(data.phone || '').trim(),
+    dataHall: String(data.dataHall || '').trim() || eq.usage?.dataHall || '—',
+    location: String(data.location || '').trim() || eq.usage?.location || '—',
+    activity: String(data.activity || '').trim() || eq.usage?.activity || 'Em uso na obra',
+    expectedAt: String(data.expectedAt || '').trim(),
+    startedAt: eq.usage?.startedAt || nowIso
+  };
+  eq.updatedAt = nowIso;
+  const movement = {
+    id: Date.now(),
+    equipmentId: id,
+    equipmentCode: eq.code,
+    action: 'transfer',
+    person: responsible,
+    company,
+    place: eq.usage.dataHall,
+    date: nowIso,
+    activity: eq.usage.activity,
+    location: eq.usage.location,
+    dataHall: eq.usage.dataHall,
+    inspection: null
+  };
+  history.unshift(movement);
+  const syncPromise = save(id, movement.id);
+  closeModal();
+  render();
+  const result = await syncPromise;
+  toast(result.remote ? `Responsável de ${eq.code} atualizado para ${responsible}.` : `Responsável salvo neste aparelho (sincronização pendente).`, !result.remote);
 }
 
 function openDailyInspectionModal(id) {
@@ -8309,57 +8709,109 @@ function submitDailyInspection(event, id) {
 
 function openCheckoutModal(id) {
   const eq = equipments.find(e => e.id === id); if (!eq) return;
-  const start = nowLocal(); const end = new Date(Date.now() + 8 * 3600000); end.setMinutes(end.getMinutes() - end.getTimezoneOffset());
-  modal(`<form id="checkoutForm" onsubmit="submitCheckout(event,'${id}')">${modalHead('Inspeção e liberação de uso', 'Formulário FV-MAQ-ST obrigatório antes da retirada')}<div class="modal-body">${inspectionFormHTML(eq, 'retirada')}<div class="section-title"><span>${icon('location')}</span><div><h3>Planejamento da utilização</h3><small>Atividade, local e previsão de devolução</small></div></div><div class="form-grid"><div class="field"><label>Telefone do responsável</label><input name="phone" placeholder="(85) 99999-9999"></div><div class="field"><label>Atividade a executar <em>*</em></label><input name="activity" required placeholder="Ex.: Instalação de dutos no teto"></div><div class="field"><label>Data Hall — DH <em>*</em></label><select name="dataHall" required><option value="">Selecione...</option>${Array.from({ length: 10 }, (_, i) => `<option>Data Hall ${String(i + 1).padStart(2, '0')}</option>`).join('')}<option>Área externa</option><option>Casa de máquinas</option><option>Almoxarifado</option></select></div><div class="field"><label>Local específico <em>*</em></label><input name="location" required placeholder="Ex.: Corredor B / Sala elétrica"></div><div class="field"><label>Início previsto <em>*</em></label><input type="datetime-local" name="startedAt" required value="${start}"></div><div class="field"><label>Devolução prevista <em>*</em></label><input type="datetime-local" name="expectedAt" required value="${end.toISOString().slice(0, 16)}"></div></div><label class="terms physical-term"><input type="checkbox" name="physicalCopy" required><span>Confirmo que a via física do formulário PEMT foi preenchida e será arquivada na pasta do colaborador.</span></label><label class="terms"><input type="checkbox" name="terms" required><span>Declaro que realizei pessoalmente esta inspeção, sou autorizado a operar o equipamento e me responsabilizo pelas informações registradas.</span></label></div><div class="modal-foot"><button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button class="button button-green" type="submit">${icon('check')} Concluir e retirar</button></div></form>`, 'modal-inspection');
+  modal(`<form id="checkoutForm" onsubmit="submitCheckout(event,'${id}')">${modalHead('Retirar equipamento', `${eq.code} · ${eq.name}`)}<div class="modal-body"><div class="equipment-summary"><span class="asset-icon">${equipmentIcon(eq)}</span><div><strong>${esc(eq.code)} · ${esc(eq.name)}</strong><small>${esc(eq.model || '')}${eq.afNumber ? ` · AFF ${esc(eq.afNumber)}` : ''}</small></div>${statusBadge(eq.status)}</div><div class="form-grid" style="margin-top:14px;">${workforcePickerHTML({ label: 'Quem está retirando (Efetivo)', selectedName: '' })}<div class="field"><label>Empresa (vinculada ao efetivo)</label><input name="company" readonly placeholder="Preenchida automaticamente" value="" style="background:#f3f6f4;color:#4a5851;cursor:not-allowed;"></div><div class="field"><label>Data Hall — DH (opcional)</label><select name="dataHall"><option value="">Não informado</option>${Array.from({ length: 10 }, (_, i) => `<option>Data Hall ${String(i + 1).padStart(2, '0')}</option>`).join('')}<option>Área externa</option><option>Casa de máquinas</option><option>Almoxarifado</option></select></div><div class="field"><label>Local específico (opcional)</label><input name="location" placeholder="Ex.: Corredor B / Sala elétrica"></div><div class="field"><label>Atividade / Observação (opcional)</label><input name="activity" placeholder="Ex.: Instalação de dutos"></div></div><input type="hidden" name="phone" value=""></div><div class="modal-foot"><button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button class="button button-green" type="submit">${icon('check')} Confirmar retirada</button></div></form>`, 'modal-large');
+  setTimeout(() => document.querySelector('#checkoutForm .wf-picker-input')?.focus(), 60);
 }
 async function submitCheckout(event, id) {
-  event.preventDefault(); const form = event.target; const data = Object.fromEntries(new FormData(form)); const eq = equipments.find(e => e.id === id); const inspection = inspectionFromData(data, 'retirada');
-  if (!data.operatorSign) {
-    toast('Por favor, faça a sua rubrica no campo indicado antes de salvar.', true);
-    openSignatureModal();
-    return;
-  }
-  const hasFailure = inspectionHasFailure(inspection);
-  eq.hourmeter = Number(data.hourmeter);
-  eq.updatedAt = new Date().toISOString();
-  if (new Date(data.expectedAt) <= new Date(data.startedAt)) return toast('A devolução deve ser posterior ao início.', true);
-  if (hasFailure) {
-    eq.status = 'maintenance'; eq.usage = null; const movement = { id: Date.now(), equipmentId: id, action: 'issue', person: data.responsible, company: data.company, place: data.dataHall, date: data.inspectionAt, activity: data.activity, location: data.location, dataHall: data.dataHall, inspection, inspections: [inspection] }; history.unshift(movement); const syncPromise = save(id, movement.id); closeModal(); render(); const result = await syncPromise; return toast(result.remote ? 'Item reprovado e sincronizado. Equipamento bloqueado.' : 'Item reprovado e salvo neste aparelho, mas a sincronização está pendente.', true);
-  }
-  eq.status = 'in-use'; eq.usage = { company: data.company, responsible: data.responsible, phone: data.phone, activity: data.activity, location: data.location, dataHall: data.dataHall, startedAt: data.startedAt, expectedAt: data.expectedAt };
-  const movement = { id: Date.now(), equipmentId: id, action: 'withdraw', person: data.responsible, company: data.company, place: data.dataHall, date: data.startedAt, activity: data.activity, location: data.location, dataHall: data.dataHall, inspection, inspections: [inspection] }; history.unshift(movement); const syncPromise = save(id, movement.id); closeModal(); render(); const result = await syncPromise;
-  toast(result.remote ? `${eq.code} liberado e sincronizado.` : `${eq.code} foi liberado neste aparelho, mas a sincronização está pendente. O QR em outros aparelhos ainda pode mostrar o estado anterior.`, !result.remote);
-}
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(event.target));
+  const eq = equipments.find(e => e.id === id);
+  if (!eq) return;
+  const typedName = String(data.responsible || '').trim();
+  const personObj = (workforce || []).find(p => p?.name && normalizeSearchText(p.name) === normalizeSearchText(typedName));
+  if (!personObj) return toast('Selecione um colaborador válido na lista do efetivo.', true);
+  const responsible = personObj.name;
+  const company = String(personObj.company || '').trim();
+  const phone = String(personObj.phone || data.phone || '').trim();
+  const dataHall = String(data.dataHall || '').trim() || '—';
+  const location = String(data.location || '').trim() || '—';
+  const activity = String(data.activity || '').trim() || 'Retirada via QR Code';
+  const nowIso = new Date().toISOString();
 
-function openReturnModal(id) {
-  const eq = equipments.find(e => e.id === id); if (!eq || !eq.usage) return toast('Equipamento não está em uso.', true);
-  const responsible = eq.usage.responsible || eq.usage.person || '';
-  const currentHall = eq.usage.dataHall || '';
-  const startedAt = eq.usage.startedAt?.slice(0, 16) || '';
-  const expectedAt = eq.usage.expectedAt?.slice(0, 16) || '';
-  modal(`<form onsubmit="submitReturn(event,'${id}')">${modalHead('Inspeção de devolução / baixa', 'Identifique quem está devolvendo e confira todos os dados da utilização')}<div class="modal-body">${inspectionFormHTML(eq, 'devolucao', { company: eq.usage.company, responsible, inspectionAt: nowLocal() })}<div class="section-title"><span>${icon('location')}</span><div><h3>Planejamento da utilização</h3><small>Confira e atualize os dados antes de concluir a devolução</small></div></div><div class="form-grid"><div class="field"><label>Telefone de quem está devolvendo</label><input name="phone" placeholder="(85) 99999-9999" value="${esc(eq.usage.phone || '')}"></div><div class="field"><label>Atividade executada <em>*</em></label><input name="activity" required placeholder="Ex.: Instalação de dutos no teto" value="${esc(eq.usage.activity || '')}"></div><div class="field"><label>Data Hall — DH <em>*</em></label><select name="dataHall" required><option value="">Selecione...</option>${Array.from({ length: 10 }, (_, i) => `<option ${currentHall === `Data Hall ${String(i + 1).padStart(2, '0')}` ? 'selected' : ''}>Data Hall ${String(i + 1).padStart(2, '0')}</option>`).join('')}<option ${currentHall === 'Área externa' ? 'selected' : ''}>Área externa</option><option ${currentHall === 'Casa de máquinas' ? 'selected' : ''}>Casa de máquinas</option><option ${currentHall === 'Almoxarifado' ? 'selected' : ''}>Almoxarifado</option></select></div><div class="field"><label>Local específico <em>*</em></label><input name="location" required placeholder="Ex.: Corredor B / Sala elétrica" value="${esc(eq.usage.location || '')}"></div><div class="field"><label>Início da utilização</label><input type="datetime-local" name="startedAt" value="${esc(startedAt)}" readonly></div><div class="field"><label>Devolução prevista</label><input type="datetime-local" name="expectedAt" value="${esc(expectedAt)}" readonly></div></div><div class="section-title"><span>${icon('return')}</span><div><h3>Dados da devolução</h3><small>Defina o local onde o equipamento será entregue</small></div></div><div class="form-grid"><div class="field"><label>Local de entrega <em>*</em></label><select name="place" required><option>Pátio de Equipamentos</option><option>Almoxarifado</option><option>Base da Manutenção</option></select></div><div class="field"><label>Devolução realizada em</label><input value="${esc(nowLocal())}" readonly></div></div><label class="terms physical-term"><input type="checkbox" name="physicalCopy" required><span>Confirmo que a via física da devolução foi preenchida e será arquivada na pasta do colaborador.</span></label><label class="terms"><input type="checkbox" name="terms" required><span>Confirmo que realizei a inspeção de devolução. Se houver item reprovado, o equipamento será bloqueado automaticamente para manutenção.</span></label></div><div class="modal-foot"><button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button class="button button-green">${icon('return')} Concluir e devolver</button></div></form>`, 'modal-inspection');
-}
-async function submitReturn(event, id) {
-  event.preventDefault(); const data = Object.fromEntries(new FormData(event.target)); const eq = equipments.find(e => e.id === id); if (!eq?.usage) return toast('Esta devolução já foi registrada.', true); const previous = { ...eq.usage }; const inspection = inspectionFromData(data, 'devolucao');
-  if (!data.operatorSign) {
-    toast('Por favor, faça a sua rubrica no campo indicado antes de salvar.', true);
-    openSignatureModal();
-    return;
-  }
-  const hasFailure = inspectionHasFailure(inspection);
-  if (data.startedAt && data.returnedAt && new Date(data.returnedAt) < new Date(data.startedAt)) return toast('A devolu\u00e7\u00e3o realizada n\u00e3o pode ser anterior ao in\u00edcio da utiliza\u00e7\u00e3o.', true);
-  eq.hourmeter = Number(data.hourmeter);
-  eq.status = hasFailure ? 'maintenance' : 'available';
-  eq.usage = null;
-  eq.updatedAt = new Date().toISOString();
-  const movement = { id: Date.now(), equipmentId: id, equipmentCode: eq.code, action: hasFailure ? 'issue' : 'return', person: data.responsible, company: data.company, place: data.place, date: data.returnedAt || data.inspectionAt, notes: data.inspectionNotes, activity: data.activity || previous.activity, location: data.location || previous.location, dataHall: data.dataHall || previous.dataHall, expectedAt: data.expectedAt || previous.expectedAt, inspection, inspections: [inspection] };
+  eq.status = 'in-use';
+  eq.contractor = company;
+  eq.usage = {
+    company,
+    responsible,
+    person: responsible,
+    phone,
+    activity,
+    location,
+    dataHall,
+    startedAt: nowIso,
+    expectedAt: ''
+  };
+  eq.updatedAt = nowIso;
+  const movement = {
+    id: Date.now(),
+    equipmentId: id,
+    equipmentCode: eq.code,
+    action: 'withdraw',
+    person: responsible,
+    company,
+    place: dataHall,
+    date: nowIso,
+    activity,
+    location,
+    dataHall,
+    inspection: null
+  };
   history.unshift(movement);
   const syncPromise = save(id, movement.id);
   closeModal();
   render();
   const result = await syncPromise;
-  if (!result.remote) return toast('Devolução salva neste aparelho, mas a sincronização está pendente. Mantenha a internet ativa e tente atualizar novamente.', true);
-  toast(hasFailure ? 'Devolução sincronizada. Item reprovado: equipamento bloqueado.' : `${eq.code} devolvido por ${data.responsible} e sincronizado.`, hasFailure);
+  toast(result.remote ? `${eq.code} retirado por ${responsible} e sincronizado.` : `${eq.code} retirado neste aparelho (sincronização pendente).`, !result.remote);
+}
+
+function openReturnModal(id) {
+  const eq = equipments.find(e => e.id === id); if (!eq || !eq.usage) return toast('Equipamento não está em uso.', true);
+  const responsible = eq.usage.responsible || eq.usage.person || '';
+  const company = eq.usage.company || eq.contractor || '';
+  modal(`<form onsubmit="submitReturn(event,'${id}')">${modalHead('Registrar devolução', `${eq.code} · ${eq.name}`)}<div class="modal-body"><div class="equipment-summary"><span class="asset-icon">${equipmentIcon(eq)}</span><div><strong>${esc(eq.code)} · ${esc(eq.name)}</strong><small>Em uso por: ${esc(responsible)}${company ? ` (${esc(company)})` : ''}</small></div>${statusBadge(eq.status)}</div><div class="form-grid" style="margin-top:14px;">${workforcePickerHTML({ label: 'Quem está devolvendo (Efetivo)', selectedName: responsible })}<div class="field"><label>Empresa (vinculada ao efetivo)</label><input name="company" readonly placeholder="Preenchida automaticamente" value="${esc(company)}" style="background:#f3f6f4;color:#4a5851;cursor:not-allowed;"></div><div class="field"><label>Local de entrega</label><select name="place"><option>Pátio de Equipamentos</option><option>Almoxarifado</option><option>Base da Manutenção</option></select></div><div class="field full"><label>Observação (opcional)</label><input name="notes" placeholder="Ex.: Equipamento devolvido em perfeito estado"></div></div><input type="hidden" name="phone" value=""></div><div class="modal-foot"><button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button class="button button-green" type="submit">${icon('return')} Confirmar devolução</button></div></form>`, 'modal-large');
+}
+async function submitReturn(event, id) {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(event.target));
+  const eq = equipments.find(e => e.id === id);
+  if (!eq?.usage) return toast('Esta devolução já foi registrada.', true);
+  const previous = { ...eq.usage };
+  const typedName = String(data.responsible || '').trim();
+  const personObj = (workforce || []).find(p => p?.name && normalizeSearchText(p.name) === normalizeSearchText(typedName));
+  const isSameLegacyHolder = typedName && normalizeSearchText(typedName) === normalizeSearchText(previous.responsible || previous.person || '');
+  if (!personObj && !isSameLegacyHolder) return toast('Selecione um colaborador válido na lista do efetivo.', true);
+  const responsible = personObj ? personObj.name : typedName;
+  const company = personObj ? String(personObj.company || '').trim() : String(previous.company || eq.contractor || '').trim();
+  const place = String(data.place || 'Pátio de Equipamentos').trim();
+  const nowIso = new Date().toISOString();
+
+  eq.status = 'available';
+  eq.usage = null;
+  eq.contractor = '';
+  eq.updatedAt = nowIso;
+  const movement = {
+    id: Date.now(),
+    equipmentId: id,
+    equipmentCode: eq.code,
+    action: 'return',
+    person: responsible,
+    company,
+    place,
+    date: nowIso,
+    notes: String(data.notes || '').trim(),
+    activity: previous.activity || '',
+    location: previous.location || '',
+    dataHall: previous.dataHall || '',
+    expectedAt: previous.expectedAt || '',
+    inspection: null
+  };
+  history.unshift(movement);
+  const syncPromise = save(id, movement.id);
+  closeModal();
+  render();
+  const result = await syncPromise;
+  if (!result.remote) return toast('Devolução salva neste aparelho (sincronização pendente).', true);
+  toast(`${eq.code} devolvido por ${responsible} e sincronizado.`);
 }
 
 function openInspectionRecord(historyId) {
@@ -8394,7 +8846,7 @@ async function printAllQRCodes() {
   const label = eq => {
     const contractor = eq.contractor || eq.brand || 'Tecnogera';
     const afVal = eq.afNumber || '—';
-    return `<article class="qr-label"><img src="assets/heating-cooling-logo.jpg" class="qr-brand-logo" alt="Heating Cooling"><div class="qr-box" id="qr-${eq.id}"></div><h3>${esc(eq.name)}</h3><span class="qr-code-label">${esc(eq.code)}</span><p style="margin:4px 0 1px;font-weight:800;color:#206b49;font-size:12px;">Nº AF (Afonso França): ${esc(afVal)}</p><p style="margin:2px 0 1px;font-weight:700;color:#14201b;font-size:11px;">Empreiteiro: ${esc(contractor)}</p><p style="margin:2px 0;font-size:10px;">${esc(eq.brand)} ${esc(eq.model)} · Série ${esc(eq.serial)}</p><p style="margin-top:3px;color:#67736d;font-size:9px;">Obra DataCenter Omnia · Escaneie para checklist</p></article>`;
+    return `<article class="qr-label"><img src="assets/heating-cooling-logo.jpg" class="qr-brand-logo" alt="Heating Cooling"><div class="qr-box" id="qr-${eq.id}"></div><h3>${esc(eq.name)}</h3><span class="qr-code-label">${esc(eq.code)}</span><p style="margin:4px 0 1px;font-weight:800;color:#206b49;font-size:12px;">Nº AF (Afonso França): ${esc(afVal)}</p><p style="margin:2px 0 1px;font-weight:700;color:#14201b;font-size:11px;">Empreiteiro: ${esc(contractor)}</p><p style="margin:2px 0;font-size:10px;">${esc(eq.brand)} ${esc(eq.model)} · Série ${esc(eq.serial)}</p><p style="margin-top:3px;color:#67736d;font-size:9px;">Obra DataCenter Omnia · Escaneie para retirada / devolução</p></article>`;
   };
   modal(`${modalHead('Etiquetas de todos os equipamentos', `${equipments.length} QR Codes · ${pages.length} página(s) para impressão`)}<div class="modal-body qr-pages">${pages.map((page, index) => `<section class="qr-sheet qr-print-page" data-page="${index + 1}">${page.map(label).join('')}</section>`).join('')}</div><div class="modal-foot"><button class="button button-outline" onclick="closeModal()">Fechar</button><button class="button button-dark" onclick="window.print()">${icon('print')} Imprimir todas (${equipments.length})</button></div>`, 'modal-large');
   document.querySelector('.modal-backdrop').classList.add('print-area');
@@ -8570,7 +9022,7 @@ function openPublicEquipmentModal(id) {
   const usageSection = usage
     ? `<section class="public-use-card"><h3>Utilização atual</h3><div class="public-use-grid"><span><small>Responsável</small><strong>${esc(usage.responsible)}</strong><em>${esc(usage.company)}</em></span><span><small>Atividade</small><strong>${esc(usage.activity || '—')}</strong></span><span><small>DH e local</small><strong>${esc(usage.dataHall)} · ${esc(usage.location)}</strong></span><span><small>Previsão de devolução</small><strong>${fullDate(usage.expectedAt)}</strong></span></div></section>`
     : `<div class="public-availability">${icon(statusNotice.icon)}<div><strong>${statusNotice.title}</strong><small>${statusNotice.detail}</small></div></div>`;
-  modal(`${modalHead('Informações do equipamento', 'Acesso público pelo QR Code')}<div class="modal-body"><section class="public-equipment-head"><span>${equipmentIcon(eq)}</span><div><small>${esc(eq.code)} · <strong style="color:#206b49;">Nº AF: ${esc(afVal)}</strong></small><h2>${esc(eq.name)}</h2><p>${esc(eq.model)} · Série ${esc(eq.serial)} · Empreiteiro: <strong>${esc(contractor)}</strong></p></div>${statusBadge(operationalStatus)}</section><div class="public-specs"><span><small>Nº AF (Afonso França)</small><strong style="color:#206b49;">${esc(afVal)}</strong></span><span><small>Empreiteiro</small><strong>${esc(contractor)}</strong></span><span><small>Horímetro</small><strong>${esc(eq.hourmeter ?? '—')} h</strong></span><span><small>Bateria</small><strong>${esc(eq.battery || '—')}</strong></span></div>${usageSection}${latest ? `<button class="public-checklist-link" onclick="openInspectionRecord('${latest.id}')">${icon('file')}<span><strong>Último formulário de verificação</strong><small>${fullDate(latest.inspection.inspectedAt)} · ${latest.inspection.mode === 'devolucao' ? 'Devolução' : 'Retirada'}</small></span>${icon('chevron')}</button>` : ''}</div><div class="modal-foot"><button class="button button-outline" onclick="closeModal()">Fechar</button>${operationalStatus === 'available' ? `<button class="button button-green" onclick="openCheckoutModal('${id}')">${icon('check')} Retirar com checklist</button>` : ''}${operationalStatus === 'in-use' && usage ? `<button class="button button-outline" onclick="openDailyInspectionModal('${id}')">${icon('plus')} Inspeção Diária (Novo Dia)</button><button class="button button-green" onclick="openReturnModal('${id}')">${icon('return')} Registrar devolução</button>` : ''}</div>`, 'modal-large');
+  modal(`${modalHead('Informações do equipamento', 'Acesso público pelo QR Code')}<div class="modal-body"><section class="public-equipment-head"><span>${equipmentIcon(eq)}</span><div><small>${esc(eq.code)} · <strong style="color:#206b49;">Nº AF: ${esc(afVal)}</strong></small><h2>${esc(eq.name)}</h2><p>${esc(eq.model)} · Série ${esc(eq.serial)} · Empreiteiro: <strong>${esc(contractor)}</strong></p></div>${statusBadge(operationalStatus)}</section><div class="public-specs"><span><small>Nº AF (Afonso França)</small><strong style="color:#206b49;">${esc(afVal)}</strong></span><span><small>Empreiteiro</small><strong>${esc(contractor)}</strong></span><span><small>Horímetro</small><strong>${esc(eq.hourmeter ?? '—')} h</strong></span><span><small>Bateria</small><strong>${esc(eq.battery || '—')}</strong></span></div>${usageSection}</div><div class="modal-foot"><button class="button button-outline" onclick="closeModal()">Fechar</button>${operationalStatus === 'available' ? `<button class="button button-green" onclick="openCheckoutModal('${id}')">${icon('check')} Retirar equipamento</button>` : ''}${operationalStatus === 'in-use' && usage ? `<button class="button button-outline" onclick="openChangeResponsibleModal('${id}')">${icon('user')} Alterar responsável</button><button class="button button-green" onclick="openReturnModal('${id}')">${icon('return')} Registrar devolução</button>` : ''}</div>`, 'modal-large');
 }
 
 function exportCSV() {
@@ -8624,7 +9076,13 @@ if (installAppButton) {
   }
 }
 
-if ('serviceWorker' in navigator) {
+const isLocalDevHost = ['localhost', '127.0.0.1'].includes(location.hostname);
+if ('serviceWorker' in navigator && isLocalDevHost) {
+  navigator.serviceWorker.getRegistrations().then(regs => regs.forEach(r => r.unregister())).catch(() => {});
+  if ('caches' in window) {
+    caches.keys().then(keys => keys.filter(k => k.startsWith('datacenter-omnia-')).forEach(k => caches.delete(k))).catch(() => {});
+  }
+} else if ('serviceWorker' in navigator) {
   const hadServiceWorkerController = Boolean(navigator.serviceWorker.controller);
   let reloadingForServiceWorker = false;
   let serviceWorkerRegistration = null;
