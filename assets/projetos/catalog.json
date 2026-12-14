@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-11",
+  "dhs": [
+    {
+      "id": "dh-04",
+      "dhCode": "DH 04",
+      "label": "DH 04 — Setor 04 (Hidráulica Completa)",
+      "manifestUrl": "./assets/projetos/dh-04/manifest.json",
+      "planta3dId": null,
+      "pranchasCount": 6,
+      "cadernosCount": 6
+    },
+    {
+      "id": "dh-07",
+      "dhCode": "DH 07",
+      "label": "DH 07 — DE-TUB-PC13124-0109 rev 1.05 (Maquete 3D)",
+      "manifestUrl": null,
+      "planta3dId": "dh-07",
+      "pranchasCount": 0,
+      "cadernosCount": 0
+    }
+  ]
+}
+

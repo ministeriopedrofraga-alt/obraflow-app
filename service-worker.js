@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'datacenter-omnia-';
-const APP_VERSION = '20261130_checklist_collapse_v64';
+const APP_VERSION = '20261214_planta_pintada_relatorio_v139';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${APP_VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${APP_VERSION}`;
 
@@ -13,6 +13,8 @@ const APP_SHELL = [
   `/cautelas.js?v=${APP_VERSION}`,
   `/radios.js?v=${APP_VERSION}`,
   `/spools.js?v=${APP_VERSION}`,
+  `/planta3d.js?v=${APP_VERSION}`,
+  `/projetos-vistas.js?v=${APP_VERSION}`,
   `/checkin.js?v=${APP_VERSION}`,
   `/qr-scanner.js?v=${APP_VERSION}`,
   `/app.js?v=${APP_VERSION}`,

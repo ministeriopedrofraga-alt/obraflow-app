@@ -4449,6 +4449,9 @@ function render() {
       renderEquipmentHistory();
     } else {
       currentPage = ['dashboard', 'equipamentos', 'romaneios', 'formularios', 'empresas', 'relatorios', 'materiais', 'notas-entrada', 'movimentacoes-materiais', 'usuarios', 'cautelas', 'radios', 'spools', 'checkin'].includes(hash) ? hash : 'equipamentos';
+      if (currentPage !== 'spools' && window.Planta3D && window.Planta3D.isMounted()) {
+        window.Planta3D.unmount();
+      }
       const views = {
         dashboard: renderDashboard,
         equipamentos: renderEquipments,

@@ -1069,6 +1069,9 @@ function checkinToRow(report) {
 async function checkinLoadReports({ force = false } = {}) {
   if (checkinLoadedRemote && !force) return checkinReports;
   checkinReports = checkinLoadLocal();
+  if (checkinReconcileEngineerAliases(checkinReports)) {
+    checkinSaveLocal();
+  }
   if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) {
     checkinLoadedRemote = true;
     return checkinReports;
@@ -1098,6 +1101,7 @@ async function checkinLoadReports({ force = false } = {}) {
       rawRemoteList.push(record);
     });
     const { reports: reconciledRemoteList, removedReportIds } = checkinReconcileCagReports(rawRemoteList);
+    checkinReconcileEngineerAliases(reconciledRemoteList);
     testRowIds.push(...removedReportIds);
     const remote = new Map();
     reconciledRemoteList.forEach(record => {
@@ -1355,6 +1359,127 @@ function checkinAvailableEngineers() {
     ...checkinEngineers(),
     ...(Array.isArray(checkinReports) ? checkinReports.map(report => report.engineer) : [])
   ]);
+}
+
+function checkinEngineerTokens(name) {
+  const stop = new Set(['da', 'de', 'do', 'das', 'dos', 'e']);
+  return checkinNormalizeHeader(name)
+    .split(/\s+/)
+    .filter(token => token && !stop.has(token));
+}
+
+function checkinIsAllCapsName(name) {
+  const str = String(name || '').trim();
+  return Boolean(str) && str === str.toUpperCase() && str !== str.toLowerCase();
+}
+
+function checkinMatchCanonicalEngineer(rawName, canonicalList) {
+  const clean = String(rawName || '').trim();
+  if (!clean || checkinIsGenericEngineerName(clean)) return clean;
+  const norm = checkinNormalizeHeader(clean);
+  const exact = canonicalList.find(item => checkinNormalizeHeader(item) === norm);
+  if (exact) return exact;
+
+  const tokens = checkinEngineerTokens(clean);
+  if (tokens.length < 2) return clean;
+
+  const matches = canonicalList.filter(candidate => {
+    const candTokens = checkinEngineerTokens(candidate);
+    if (candTokens.length < 2 || candTokens[0] !== tokens[0]) return false;
+    const shorter = candTokens.length <= tokens.length ? candTokens : tokens;
+    const longerSet = new Set(candTokens.length <= tokens.length ? tokens : candTokens);
+    return shorter.every(t => longerSet.has(t));
+  });
+  return matches.length === 1 ? matches[0] : clean;
+}
+
+function checkinReconcileEngineerAliases(reports) {
+  if (!Array.isArray(reports) || !reports.length) return false;
+  const canonicalPool = [];
+  const addCandidate = (raw) => {
+    const clean = String(raw || '').trim();
+    if (!clean || checkinIsGenericEngineerName(clean)) return;
+    const resolved = checkinMatchCanonicalEngineer(clean, canonicalPool);
+    if (!canonicalPool.some(item => checkinNormalizeHeader(item) === checkinNormalizeHeader(resolved))) {
+      canonicalPool.push(resolved);
+    }
+  };
+
+  checkinEngineers().forEach(addCandidate);
+
+  const reportNames = reports
+    .flatMap(r => [r?.engineer, r?.hcEngineer])
+    .map(v => String(v || '').trim())
+    .filter(v => v && !checkinIsGenericEngineerName(v))
+    .sort((a, b) => {
+      const capsDiff = Number(checkinIsAllCapsName(a)) - Number(checkinIsAllCapsName(b));
+      if (capsDiff !== 0) return capsDiff;
+      return checkinEngineerTokens(a).length - checkinEngineerTokens(b).length;
+    });
+  reportNames.forEach(addCandidate);
+
+  let changedAny = false;
+  reports.forEach(report => {
+    if (!report) return;
+    const curEng = String(report.engineer || '').trim();
+    if (curEng && !checkinIsGenericEngineerName(curEng)) {
+      const nextEng = checkinMatchCanonicalEngineer(curEng, canonicalPool);
+      if (nextEng && nextEng !== curEng) {
+        report.engineer = nextEng;
+        report._cleanedGarbage = true;
+        changedAny = true;
+      }
+    }
+    const curHc = String(report.hcEngineer || '').trim();
+    if (curHc && !checkinIsGenericEngineerName(curHc)) {
+      const nextHc = checkinMatchCanonicalEngineer(curHc, canonicalPool);
+      if (nextHc && nextHc !== curHc) {
+        report.hcEngineer = nextHc;
+        report._cleanedGarbage = true;
+        changedAny = true;
+      }
+    }
+  });
+  return changedAny;
+}
+
+function checkinResponsibleOptions(currentValue = '') {
+  const fromUsers = checkinEngineers();
+  const fromReports = (Array.isArray(checkinReports)
+    ? checkinReports.flatMap(report => [report?.engineer, report?.hcEngineer])
+    : [])
+    .map(v => String(v || '').trim())
+    .filter(v => v && !checkinIsGenericEngineerName(v))
+    .sort((a, b) => {
+      const capsDiff = Number(checkinIsAllCapsName(a)) - Number(checkinIsAllCapsName(b));
+      if (capsDiff !== 0) return capsDiff;
+      return checkinEngineerTokens(a).length - checkinEngineerTokens(b).length;
+    });
+
+  const canonical = [];
+  const seen = new Map();
+  [...fromUsers, ...fromReports, currentValue].forEach(raw => {
+    const clean = String(raw || '').trim();
+    if (!clean || checkinIsGenericEngineerName(clean)) return;
+    const resolved = checkinMatchCanonicalEngineer(clean, canonical);
+    const key = checkinNormalizeHeader(resolved);
+    if (!key || seen.has(key)) return;
+    seen.set(key, resolved);
+    canonical.push(resolved);
+  });
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+}
+
+function checkinResponsibleSelectOptionsHtml(currentValue = '') {
+  const rawCurrent = checkinIsGenericEngineerName(currentValue) ? '' : String(currentValue || '').trim();
+  const options = checkinResponsibleOptions(rawCurrent);
+  const cleanCurrent = rawCurrent ? checkinMatchCanonicalEngineer(rawCurrent, options) : '';
+  const currentKey = checkinNormalizeHeader(cleanCurrent);
+  return [
+    `<option value="" ${!cleanCurrent ? 'selected' : ''}>Responsável a definir</option>`,
+    ...options.map(name => `<option value="${esc(name)}" ${currentKey && checkinNormalizeHeader(name) === currentKey ? 'selected' : ''}>${esc(name)}</option>`),
+    `<option value="__custom__">+ Outro responsável (digitar)...</option>`
+  ].join('');
 }
 
 const CHECKIN_DEFAULT_SUBAREAS = [
@@ -1663,15 +1788,22 @@ function checkinRenderDailyReport(report, companies = checkinCompanies(), recurr
   const overallStatus = allCheckedOut ? 'Fechado' : checkinCount ? `Iniciado ${checkinCount}/${report.activities.length}` : 'Planejado';
   const uniqueCardDisciplines = checkinUniqueOptions(report.activities.map(a => checkinGetActivityDiscipline(report, a)).filter(Boolean));
   const displayDiscipline = uniqueCardDisciplines.length === 1 ? uniqueCardDisciplines[0] : (report.discipline || 'Geral / várias');
+  const rawResponsible = checkinIsGenericEngineerName(report.hcEngineer)
+    ? (checkinIsGenericEngineerName(report.engineer) ? '' : report.engineer)
+    : report.hcEngineer;
+  const isUndefinedResponsible = checkinIsGenericEngineerName(report.engineer);
+  const responsibleOptionsHtml = checkinResponsibleSelectOptionsHtml(rawResponsible);
 
   return `<article class="checkin-report-card" data-report-card="${esc(report.id)}">
     <header class="checkin-report-head">
-      <div><div class="checkin-report-eyebrow">${esc(report.dh)} · ${esc(displayDiscipline)}</div><h2>${esc(report.engineer)}</h2><p>${esc(report.stage || 'Etapa não informada')}</p></div>
+      <div><div class="checkin-report-eyebrow"><span class="checkin-dh-badge">${esc(report.dh || 'DH não informado')}</span><span class="checkin-disc-badge">${esc(displayDiscipline)}</span></div>${isUndefinedResponsible
+      ? `<div class="checkin-report-resp-picker"><select class="checkin-head-resp-select" aria-label="Selecionar responsável" onchange="checkinOnReportResponsibleChange(this, '${esc(report.id)}')">${responsibleOptionsHtml}</select></div>`
+      : `<h2>${esc(report.engineer)}</h2>`}<p>${esc(report.stage || 'Etapa não informada')}</p></div>
       <span class="checkin-report-state ${allCheckedOut ? 'closed' : checkinCount ? 'running' : ''}">${overallStatus}</span>
     </header>
     <div class="checkin-report-meta">
       <span><small>Empreiteira</small><strong data-meta-contractor="${esc(report.id)}">${esc(checkinReportContractorsDisplay(report))}</strong></span>
-      <span><small>Responsável HC</small><strong>${esc(report.hcEngineer || report.engineer)}</strong></span>
+      <span><small>Responsável HC</small><select class="checkin-meta-input checkin-meta-select ${!rawResponsible ? 'is-undefined' : ''}" aria-label="Responsável HC" onchange="checkinOnReportResponsibleChange(this, '${esc(report.id)}')">${responsibleOptionsHtml}</select></span>
       <span><small>Efetivo total</small><strong data-meta-crew="${esc(report.id)}">${checkinActualCrewTotal(report)} pessoas</strong></span>
       <span><small>Equipamentos (total)</small><strong data-meta-equip="${esc(report.id)}">${checkinActualPtaTotal(report)} PTA · ${checkinActualForkliftTotal(report)} empilhadeira(s)</strong></span>
       <span><small>Supervisor</small><input class="checkin-meta-input" data-report-id="${esc(report.id)}" data-header-field="supervisor" type="text" value="${esc(report.supervisor || '')}" placeholder="Nome do supervisor" onchange="checkinAutoSaveReport('${esc(report.id)}')"></span>
@@ -1680,10 +1812,10 @@ function checkinRenderDailyReport(report, companies = checkinCompanies(), recurr
     <div class="checkin-activity-table-wrap"><table class="checkin-activity-table">
       <thead><tr><th>Item / cronograma</th><th>Local e atividade</th><th>Un.</th><th>Prev. dia</th><th>Exec. dia</th><th>%</th><th>Status</th><th>Cod. problema</th><th>Observacao</th><th>Efetivo / Check-in por tarefa</th>${checkinCanDeletePlanning() ? '<th>Excluir</th>' : ''}</tr></thead>
       <tbody>${report.activities.map(activity => checkinRenderActivityRow(report, activity, companies, recurrenceIndex)).join('')}</tbody>
-      <tfoot><tr><th colspan="3">Total do diário</th><th>${checkinNumber(totalPlanned)} m</th><th>${checkinNumber(totalExecuted)} m</th><th>${totalPlanned ? `${checkinNumber(totalExecuted / totalPlanned * 100, 0)}%` : '—'}</th><th colspan="${checkinCanDeletePlanning() ? 5 : 4}"></th></tr></tfoot>
+      <tfoot><tr><th colspan="3">Total do diário · ${esc(report.dh || 'DH')}</th><th>${checkinNumber(totalPlanned)} m</th><th>${checkinNumber(totalExecuted)} m</th><th>${totalPlanned ? `${checkinNumber(totalExecuted / totalPlanned * 100, 0)}%` : '—'}</th><th colspan="${checkinCanDeletePlanning() ? 5 : 4}"></th></tr></tfoot>
     </table></div>
     <footer class="checkin-report-actions">
-      <span>Entradas registradas: ${checkinCount}/${report.activities.length} · saidas registradas: ${checkoutCount}/${report.activities.length}</span>
+      <span class="checkin-footer-summary"><strong class="checkin-footer-dh">${esc(report.dh || 'DH')}</strong> · Entradas registradas: ${checkinCount}/${report.activities.length} · saídas registradas: ${checkoutCount}/${report.activities.length}</span>
       <div>
         <button class="button button-outline compact" data-extra-button onclick="checkinOpenManualActivity('${esc(report.id)}',true)">Adicionar extra</button>
         <button class="button button-outline compact" onclick="checkinSaveDraft('${esc(report.id)}')">Salvar diário</button>
@@ -1817,8 +1949,10 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
 
   const unitOptions = checkinUniqueOptions([...CHECKIN_UNITS, unit].filter(Boolean));
 
+  const taskDhPill = `<span class="checkin-task-dh-pill">${esc(report.dh || 'DH')}</span>`;
+
   return `<tr class="checkin-activity-row ${rowStateClass}" data-report-id="${esc(report.id)}" data-activity-id="${esc(activity.id)}">
-    <td>${statusPill}${extraPill}${carryoverPill}<strong>${esc(activity.pstItem || (isExtra ? 'EXTRA' : '—'))}</strong><small>${esc(activity.scheduleId || (isExtra ? 'Atividade não programada' : 'Sem ID de cronograma'))}</small></td>
+    <td>${taskDhPill}${statusPill}${extraPill}${carryoverPill}<strong>${esc(activity.pstItem || (isExtra ? 'EXTRA' : '—'))}</strong><small>${esc(activity.scheduleId || (isExtra ? 'Atividade não programada' : 'Sem ID de cronograma'))}</small></td>
     <td>
       <input class="checkin-inline-text strong" type="text" data-activity-field="location" value="${esc(activity.location || '')}" placeholder="Local / sala" onchange="checkinAutoSaveReport('${esc(report.id)}')">
       <textarea class="checkin-inline-textarea" rows="2" data-activity-field="activity" placeholder="Descrição da atividade" oninput="checkinResizeNote(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')">${esc(activity.activity || '')}</textarea>
@@ -1982,6 +2116,34 @@ async function checkinAutoSaveReport(reportId) {
   if (!report) return;
   const carryResult = checkinSyncCarryoverForReport(report);
   await checkinPersistWithCarryover(report, carryResult, { silent: true });
+}
+
+async function checkinOnReportResponsibleChange(selectEl, reportId) {
+  const report = checkinCaptureReport(reportId);
+  if (!report) return;
+  let chosen = String(selectEl?.value || '').trim();
+  if (chosen === '__custom__') {
+    const typed = prompt('Digite o nome do responsável HC:');
+    if (typed === null) {
+      if (!checkinRefreshDailyDom()) renderCheckIn();
+      return;
+    }
+    chosen = String(typed || '').trim();
+    if (!chosen || checkinIsGenericEngineerName(chosen)) {
+      toast('Informe um nome válido para o responsável.');
+      if (!checkinRefreshDailyDom()) renderCheckIn();
+      return;
+    }
+  }
+  const finalName = chosen || 'Responsável a definir';
+  report.engineer = finalName;
+  report.hcEngineer = finalName;
+  const carryResult = checkinSyncCarryoverForReport(report);
+  await checkinPersistWithCarryover(report, carryResult, { silent: true });
+  if (!checkinIsGenericEngineerName(finalName)) {
+    toast(`Responsável atualizado para ${finalName}.`);
+  }
+  if (!checkinRefreshDailyDom()) renderCheckIn();
 }
 
 function checkinRefreshDailyDom() {
@@ -5777,6 +5939,7 @@ window.checkinToggleOther = checkinToggleOther;
 window.checkinToggleExtraReason = checkinToggleExtraReason;
 window.checkinToggleExtraReasonOther = checkinToggleExtraReasonOther;
 window.checkinAutoSaveReport = checkinAutoSaveReport;
+window.checkinOnReportResponsibleChange = checkinOnReportResponsibleChange;
 window.checkinOnExecutedChange = checkinOnExecutedChange;
 window.checkinOnTaskStatusChange = checkinOnTaskStatusChange;
 window.checkinDismissCarryover = checkinDismissCarryover;

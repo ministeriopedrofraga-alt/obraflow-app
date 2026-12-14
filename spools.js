@@ -105,13 +105,15 @@ function normalizeSector(rawSec) {
   if (/cag|chiller|gelada|central.*[aá]gua/.test(s)) return 'cag';
   if (/fw.*a|fan.*wall.*a|cws|aag/.test(s)) return 'fw-a';
   if (/fw.*b|fan.*wall.*b|cwr|rag/.test(s)) return 'fw-b';
+  if (/cobertura/.test(s)) return 'cobertura';
   if (/supercore/.test(s)) return 'supercore';
   if (/rmu/.test(s)) return 'rmus';
   return s;
 }
 
-// Setores Oficiais da Obra Atualizados com Corredor Gerador, Corredor PDU, Salas Elétricas e CAG
+// Setores Oficiais da Obra Atualizados com Cobertura, Corredor Gerador, Corredor PDU, Salas Elétricas e CAG
 const SPOOL_SECTORS = {
+  'cobertura': { id: 'cobertura', name: 'Cobertura', icon: '🏗️', line: 'Cobertura — Tubulações & Suportes Superiores' },
   'fw-a': { id: 'fw-a', name: 'Corredor FW A', icon: '🏢', line: 'Alimentação AAG (Água Gelada CWS)' },
   'fw-b': { id: 'fw-b', name: 'Corredor FW B', icon: '🏢', line: 'Retorno RAG (Água Gelada CWR)' },
   'gerador': { id: 'gerador', name: 'Corredor Gerador', icon: '⚙️', line: 'Tubulações & Resfriamento dos Geradores' },
@@ -714,7 +716,10 @@ function spoolMergeRecordCollections(localItems, remoteItems, { includeLocalOnly
       map.set(key, { ...remoteItem, ...normalized });
     }
   });
-  return spoolApplyTombstones(Array.from(map.values()), deletedRecords);
+  return spoolApplyTombstones(
+    kind === 'support' ? spoolDeduplicateSupports(Array.from(map.values())) : Array.from(map.values()),
+    deletedRecords
+  );
 }
 
 function spoolHasNewerLocalRecords(localItems, remoteItems) {
@@ -764,15 +769,31 @@ function spoolSaveAuxiliary() {
     const previousIsometrics = spoolReadStoredList(SPOOL_ISO_STORE_KEY);
     spoolTrackDeletedRecords('supports', previousSupports, spoolSupportDb);
     spoolTrackDeletedRecords('isometrics', previousIsometrics, spoolIsoDb);
+  } catch (error) {
+    console.warn('Aviso ao rastrear exclusões de suportes:', error);
+  }
+  const writeLocal = () => {
     localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolSupportDb));
     localStorage.setItem(SPOOL_ISO_STORE_KEY, JSON.stringify(spoolIsoDb));
-    const navCount = document.getElementById('navSpoolCount');
-    if (navCount) navCount.textContent = spoolDb.length + spoolSupportDb.length;
-    spoolMarkSyncPending();
-    spoolScheduleRemoteSync();
+  };
+  try {
+    writeLocal();
   } catch (error) {
-    console.error('Erro ao salvar suportes/isométricos:', error);
+    // Se o localStorage estiver cheio (QuotaExceededError), libera caches/backups pesados e regrava!
+    try {
+      localStorage.removeItem(SPOOL_BACKUP_STORE_KEY);
+      localStorage.removeItem('obraflow_spool_geom_cache_v1');
+      localStorage.removeItem('obraflow_spool_geom_cache_v2');
+      localStorage.removeItem(SPOOL_LOG_KEY);
+      writeLocal();
+    } catch (retryErr) {
+      console.error('Erro ao salvar suportes/isométricos no localStorage:', retryErr);
+    }
   }
+  const navCount = document.getElementById('navSpoolCount');
+  if (navCount) navCount.textContent = spoolDb.length + spoolSupportDb.length;
+  spoolMarkSyncPending();
+  spoolScheduleRemoteSync(150);
 }
 
 function spoolGetAllControlItems() {
@@ -2140,9 +2161,17 @@ let spoolSafeTapMode = localStorage.getItem('obraflow_spool_safe_tap') !== 'fals
 let spoolMapCollapsed = localStorage.getItem('obraflow_spool_map_collapsed') === 'true'; // Recolher mapa de spools
 let spoolMultiSelectMode = false;
 let spoolSelectedIds = new Set();
-let spoolControlView = localStorage.getItem('obraflow_spool_control_view') === 'supports' ? 'supports' : 'spools';
+let spoolControlView = ['supports', 'planta3d'].includes(localStorage.getItem('obraflow_spool_control_view')) ? localStorage.getItem('obraflow_spool_control_view') : 'spools';
 let spoolAuxStatusFilter = 'all';
 let spoolAuxSearchTerm = '';
+let spoolAuxTypeFilter = 'all';
+let spoolAuxSourceFilter = 'all';
+let spoolAuxPage = 1;
+let spoolAuxPageSize = 80;
+let spoolAuxSelectedIds = new Set();
+let spoolSupSummaryOpen = localStorage.getItem('obraflow_sup_summary_open') !== 'false';
+let spoolSupSummaryMode = localStorage.getItem('obraflow_sup_summary_mode') === 'matrix' ? 'matrix' : 'sectors';
+let spoolSupSummarySort = localStorage.getItem('obraflow_sup_summary_sort') === 'code' ? 'code' : 'qty';
 let spoolPendingProtectedDelete = null;
 let spoolSortMode = localStorage.getItem('obraflow_spool_sort_mode') || 'tag_asc';
 if (spoolSortMode === 'status_first') {
@@ -2472,18 +2501,28 @@ function spoolRenderKindFilter() {
     <div class="spool-kind-filter" aria-label="Filtrar controle por tipo">
       <div>
         <strong>FILTRAR POR TIPO</strong>
-        <small>Spools e suportes usam os mesmos setores, subáreas e Data Halls.</small>
+        <small>Spools, suportes e planta 3D compartilham os mesmos setores e Data Halls.</small>
       </div>
-      <select id="spoolKindFilterSelect" class="spool-filter-select" onchange="spoolSelectControlView(this.value)">
-        <option value="spools" ${spoolControlView === 'spools' ? 'selected' : ''}>🧵 Spools (${spoolDb.length})</option>
-        <option value="supports" ${spoolControlView === 'supports' ? 'selected' : ''}>🧰 Suportes (${spoolSupportDb.length})</option>
-      </select>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select id="spoolKindFilterSelect" class="spool-filter-select" onchange="spoolSelectControlView(this.value)">
+          <option value="spools" ${spoolControlView === 'spools' ? 'selected' : ''}>🧵 Spools (${spoolDb.length})</option>
+          <option value="supports" ${spoolControlView === 'supports' ? 'selected' : ''}>🧰 Suportes (${spoolSupportDb.length})</option>
+          <option value="planta3d" ${spoolControlView === 'planta3d' ? 'selected' : ''}>📐 Projetos 2D & 3D (Fiel ao Projeto)</option>
+        </select>
+        ${spoolControlView !== 'planta3d'
+          ? `<button type="button" class="button button-dark compact" onclick="spoolSelectControlView('planta3d')" title="Abrir plantas 2D vetoriais fiéis ao projeto com TAGs clicáveis, cadernos e 3D">📐 Projetos 2D / 3D</button>`
+          : `<button type="button" class="button button-outline compact" onclick="spoolSelectControlView('spools')">🧵 Voltar para Lista</button>`}
+      </div>
     </div>
   `;
 }
 
 function spoolSelectControlView(view) {
-  if (!['spools', 'supports'].includes(view)) return;
+  if (!['spools', 'supports', 'planta3d'].includes(view)) return;
+  if (spoolControlView === 'planta3d' && view !== 'planta3d') {
+    if (window.ProjetosVistas) window.ProjetosVistas.unmount();
+    if (window.Planta3D) window.Planta3D.unmount();
+  }
   spoolControlView = view;
   localStorage.setItem('obraflow_spool_control_view', view);
   spoolSelectedIds.clear();
@@ -2503,187 +2542,965 @@ function spoolAssetStatusMeta(status, kind = 'support') {
   return map[status] || map['not-started'];
 }
 
+function spoolSupportBaseCode(number) {
+  return String(number || '').replace(/\s*#\d+$/, '').trim().toUpperCase();
+}
+
+function spoolSupportSourceCode(item) {
+  if (!item) return '';
+  if (item.cadernoCode) return String(item.cadernoCode).trim();
+  const hay = `${item.sectorName || ''} ${item.notes || ''}`;
+  const m = hay.match(/\b((?:DF|DE)-SUP-[A-Z0-9.-]+)\b/i);
+  return m ? m[1].toUpperCase() : '';
+}
+
+function spoolClassifySupportLocation(rawAmbiente = '', docCode = '', fallbackArea = '') {
+  const cleanAmb = String(rawAmbiente || '')
+    .replace(/\s*\((?:DF|DE)-SUP-[^)]+\)\s*/gi, '')
+    .replace(/\b(?:Enviado pelo usu[áa]rio|Projeto de Suportes|Prancha de Suportes|Caderno de Suportes)\b/gi, '')
+    .replace(/^[\s·\-]+|[\s·\-]+$/g, '')
+    .trim();
+  const combined = `${cleanAmb} ${docCode || ''} ${fallbackArea || ''}`.toLowerCase();
+
+  let area = '';
+  let sectorName = '';
+  if (/fan\s*wall.*(?:0?\d)?a\b|\bfw[\s_-]*a\b|11\s*-\s*fan\s*wall\s*0?4a|1151\s*-\s*fanwall/.test(combined)) {
+    area = 'fw-a';
+    sectorName = 'Corredor FW A';
+  } else if (/fan\s*wall.*(?:0?\d)?b\b|\bfw[\s_-]*b\b|12\s*-\s*fan\s*wall\s*0?4b|1152\s*-\s*fanwall|corridor\s*side\s*b/.test(combined)) {
+    area = 'fw-b';
+    sectorName = 'Corredor FW B';
+  } else if (/\bpdu\b/.test(combined)) {
+    area = 'corredor-pdu';
+    sectorName = 'Corredor PDU';
+  } else if (/\brmu\b|trafo/.test(combined)) {
+    area = 'rmus';
+    sectorName = 'Salas RMUs';
+  } else if (/mvsg|\bidf\b|riser|\bsub[\s._-]*[0-9z]|\bsle\b|el[eé]tric/.test(combined)) {
+    area = 'eletricas';
+    sectorName = 'Salas Elétricas';
+  } else if (/cobertura|3\.0\d|anel|shaft/.test(combined)) {
+    area = 'cobertura';
+    sectorName = 'Cobertura';
+  } else if (/supercore/.test(combined)) {
+    area = 'supercore';
+    sectorName = 'SUPERCORE';
+  } else if (/\bcag\b|chiller|gelada/.test(combined)) {
+    area = 'cag';
+    sectorName = 'CAG';
+  } else if (/gerador|0803-1\.0/.test(combined)) {
+    area = 'gerador';
+    sectorName = 'Corredor Gerador';
+  } else if (/0804-1\.0|fan\s*wall/.test(combined)) {
+    area = 'fw-a';
+    sectorName = 'Corredor FW A';
+  } else {
+    area = 'cobertura';
+    sectorName = 'Cobertura';
+  }
+
+  let subArea = cleanAmb;
+  if (!subArea && docCode) {
+    subArea = /3\.0\d/.test(docCode) ? `Cobertura (${docCode})` : `Térreo (${docCode})`;
+  }
+  return { area, sectorName, subArea };
+}
+
+function spoolDeduplicateSupports(list) {
+  const map = new Map();
+  (Array.isArray(list) ? list : []).forEach(item => {
+    if (!item || !item.number) return;
+    const key = `${normalizeDh(item.dh)}|${spoolTextKey(item.number)}`;
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, item);
+      return;
+    }
+    const prevHasStatus = prev.status && prev.status !== 'not-started';
+    const currHasStatus = item.status && item.status !== 'not-started';
+    const prevTs = spoolRecordTimestamp(prev);
+    const currTs = spoolRecordTimestamp(item);
+    const preferCurr = (currHasStatus && !prevHasStatus)
+      || (currHasStatus === prevHasStatus && currTs > prevTs)
+      || (currHasStatus === prevHasStatus && currTs === prevTs && !!item.cadernoCode && !prev.cadernoCode);
+    const winner = preferCurr ? item : prev;
+    const loser = preferCurr ? prev : item;
+    map.set(key, {
+      ...loser,
+      ...winner,
+      diameter: winner.diameter || loser.diameter || '',
+      structure: winner.structure || loser.structure || '',
+      fixation: winner.fixation || loser.fixation || '',
+      heightNote: winner.heightNote || loser.heightNote || '',
+      cadernoCode: winner.cadernoCode || loser.cadernoCode || '',
+      cadernoPage: winner.cadernoPage || loser.cadernoPage || null,
+      subArea: winner.subArea || loser.subArea || ''
+    });
+  });
+  return Array.from(map.values());
+}
+
+function spoolNormalizeSupportsInPlace() {
+  if (!Array.isArray(spoolSupportDb) || !spoolSupportDb.length) return false;
+  let changed = false;
+  const officialIds = new Set(Object.keys(SPOOL_SECTORS));
+  const beforeLen = spoolSupportDb.length;
+  for (const item of spoolSupportDb) {
+    if (!item || !item.number) continue;
+    const srcCode = spoolSupportSourceCode(item);
+    if (srcCode && !item.cadernoCode) {
+      item.cadernoCode = srcCode;
+      changed = true;
+    }
+    const isMisplacedCobertura = item.area === 'supercore'
+      && /cobertura|3\.0\d/i.test(`${srcCode} ${item.subArea || ''} ${item.notes || ''}`)
+      && !/supercore/i.test(`${item.subArea || ''} ${item.notes || ''}`);
+    const needsFix = isMisplacedCobertura
+      || !officialIds.has(item.area)
+      || /enviado pelo usu|projeto de suportes|prancha de suportes|caderno de suportes|\(df-sup|\(de-sup/i.test(String(item.sectorName || ''))
+      || (!item.subArea && (item.sectorName || srcCode));
+    if (needsFix) {
+      const rawAmb = item.subArea || item.sectorName || '';
+      const classified = spoolClassifySupportLocation(rawAmb, srcCode, item.notes || '');
+      if (item.area !== classified.area || item.sectorName !== classified.sectorName || (!item.subArea && classified.subArea)) {
+        item.area = classified.area;
+        item.sectorName = classified.sectorName;
+        if (!item.subArea && classified.subArea) item.subArea = classified.subArea;
+        changed = true;
+      }
+    }
+  }
+  const deduped = spoolDeduplicateSupports(spoolSupportDb);
+  if (deduped.length !== beforeLen) {
+    spoolSupportDb = deduped;
+    changed = true;
+  }
+  if (changed) {
+    try { localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolSupportDb)); } catch (_) { }
+  }
+  return changed;
+}
+
 function spoolRenderAuxiliaryControl(app, kind) {
   const isSupport = kind === 'support';
+  if (isSupport) spoolNormalizeSupportsInPlace();
   const source = isSupport ? spoolSupportDb : spoolIsoDb;
   const singular = isSupport ? 'Suporte' : 'Isométrico';
   const plural = isSupport ? 'Suportes' : 'Isométricos';
-  const operationalItems = spoolGetAllControlItems();
-  const availableSectors = spoolGetAvailableSectors(operationalItems);
+
+  // Opções dinâmicas de filtro extraídas exclusivamente da lista de suportes/isométricos
+  const dhCounts = new Map();
+  source.forEach(item => {
+    const dh = normalizeDh(item.dh);
+    dhCounts.set(dh, (dhCounts.get(dh) || 0) + 1);
+  });
+
+  const byDh = source.filter(item => spoolActiveDh === 'ALL' || normalizeDh(item.dh) === normalizeDh(spoolActiveDh));
+
+  const availableSectors = spoolGetAvailableSectors(byDh);
   if (spoolActiveSector !== 'all' && !availableSectors.some(sector => sector.id === spoolActiveSector)) {
     spoolActiveSector = 'all';
     spoolActiveSubArea = 'all';
-    spoolMultiFilters.sector = [];
-    spoolMultiFilters.subarea = [];
     localStorage.setItem('obraflow_spool_active_sector', 'all');
     localStorage.setItem('obraflow_spool_active_subarea', 'all');
   }
-  const availableSubAreas = spoolGetAvailableSubAreas(operationalItems, spoolActiveSector);
-  const activeSubAreaKey = spoolCanonicalSubArea(spoolActiveSubArea, spoolActiveSector);
-  if (spoolActiveSubArea !== 'all' && !availableSubAreas.some(subArea => subArea.id === activeSubAreaKey)) {
+
+  const byDhSector = byDh.filter(item => spoolActiveSector === 'all' || item.area === spoolActiveSector);
+
+  const subAreaMap = new Map();
+  byDhSector.forEach(item => {
+    const label = String(item.subArea || '').trim();
+    if (!label) return;
+    const key = spoolTextKey(label);
+    if (!subAreaMap.has(key)) subAreaMap.set(key, { id: key, name: label, count: 0 });
+    subAreaMap.get(key).count += 1;
+  });
+  const availableSubAreas = Array.from(subAreaMap.values()).sort((a, b) => spoolCollator.compare(a.name, b.name));
+  const activeSubKey = spoolActiveSubArea === 'all' ? 'all' : spoolTextKey(spoolActiveSubArea);
+  if (activeSubKey !== 'all' && !subAreaMap.has(activeSubKey)) {
     spoolActiveSubArea = 'all';
     localStorage.setItem('obraflow_spool_active_subarea', 'all');
   }
-  const locationItems = source
-    .filter(item => spoolActiveSector === 'all' || item.area === spoolActiveSector)
-    .filter(item => spoolActiveSubArea === 'all' || spoolCanonicalSubArea(item.subArea, item.area) === spoolCanonicalSubArea(spoolActiveSubArea, spoolActiveSector))
-    .filter(item => spoolActiveDh === 'ALL' || normalizeDh(item.dh) === normalizeDh(spoolActiveDh));
+
+  const byLocation = byDhSector.filter(item =>
+    spoolActiveSubArea === 'all' || spoolTextKey(item.subArea) === spoolTextKey(spoolActiveSubArea)
+  );
+
+  const sourceDocMap = new Map();
+  byLocation.forEach(item => {
+    const code = spoolSupportSourceCode(item);
+    if (!code) return;
+    sourceDocMap.set(code, (sourceDocMap.get(code) || 0) + 1);
+  });
+  const availableSources = Array.from(sourceDocMap.entries()).sort((a, b) => spoolCollator.compare(a[0], b[0]));
+  if (spoolAuxSourceFilter !== 'all' && !sourceDocMap.has(spoolAuxSourceFilter)) {
+    spoolAuxSourceFilter = 'all';
+  }
+
+  const bySource = byLocation.filter(item =>
+    spoolAuxSourceFilter === 'all' || spoolSupportSourceCode(item) === spoolAuxSourceFilter
+  );
+
+  const baseCodeMap = new Map();
+  bySource.forEach(item => {
+    const code = spoolSupportBaseCode(item.number);
+    if (!code) return;
+    baseCodeMap.set(code, (baseCodeMap.get(code) || 0) + 1);
+  });
+  const availableTypes = Array.from(baseCodeMap.entries()).sort((a, b) => spoolCollator.compare(a[0], b[0]));
+  if (spoolAuxTypeFilter !== 'all' && !baseCodeMap.has(spoolAuxTypeFilter)) {
+    spoolAuxTypeFilter = 'all';
+  }
+
+  const locationItems = bySource.filter(item =>
+    spoolAuxTypeFilter === 'all' || spoolSupportBaseCode(item.number) === spoolAuxTypeFilter
+  );
+
   const filtered = locationItems
     .filter(item => spoolAuxStatusFilter === 'all' || item.status === spoolAuxStatusFilter)
     .filter(item => {
       const term = spoolAuxSearchTerm.trim().toLowerCase();
       if (!term) return true;
-      return [item.number, item.dh, item.sectorName, item.subArea, item.notes, item.statusReason, item.supportType]
-        .some(value => String(value || '').toLowerCase().includes(term));
+      return [
+        item.number, item.dh, item.sectorName, item.subArea,
+        item.diameter, item.structure, item.fixation, item.cadernoCode,
+        item.notes, item.statusReason, item.supportType
+      ].some(value => String(value || '').toLowerCase().includes(term));
     })
-    .sort((a, b) => String(a.number).localeCompare(String(b.number), 'pt-BR', { numeric: true }));
+    .sort((a, b) => spoolCollator.compare(String(a.number), String(b.number)));
+
   const totals = ['not-started', 'received', 'installed', 'rejected', 'returned']
     .reduce((acc, status) => ({ ...acc, [status]: locationItems.filter(item => item.status === status).length }), {});
+
+  // Limpa seleção de itens que saíram do filtro atual
+  const filteredIdSet = new Set(filtered.map(it => it.id));
+  spoolAuxSelectedIds = new Set(Array.from(spoolAuxSelectedIds).filter(id => filteredIdSet.has(id)));
+
+  // Paginação
+  const pageSize = spoolAuxPageSize === -1 ? Math.max(1, filtered.length) : spoolAuxPageSize;
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  spoolAuxPage = Math.min(Math.max(1, spoolAuxPage), totalPages);
+  const startIdx = (spoolAuxPage - 1) * pageSize;
+  const pageItems = filtered.slice(startIdx, startIdx + pageSize);
+  const allPageSelected = pageItems.length > 0 && pageItems.every(it => spoolAuxSelectedIds.has(it.id));
+  const selectedCount = spoolAuxSelectedIds.size;
+
+  const activeFilterCount = [
+    spoolActiveDh !== 'ALL',
+    spoolActiveSector !== 'all',
+    spoolActiveSubArea !== 'all',
+    spoolAuxSourceFilter !== 'all',
+    spoolAuxTypeFilter !== 'all',
+    spoolAuxStatusFilter !== 'all',
+    !!spoolAuxSearchTerm.trim()
+  ].filter(Boolean).length;
 
   app.innerHTML = `
     ${pageHeader(
     'Controle Operacional de Spools e Suportes',
-    'Um único controle para os mesmos setores, subáreas e Data Halls. Use o filtro de tipo para alternar a lista.',
+    'Filtre por DH, Setor, Ambiente, Código do Suporte ou Caderno e marque individualmente ou em lote.',
     'MÓDULO DE REFRIGERAÇÃO & TUBULAÇÃO',
-    `<span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} Online · ${source.length} ${plural.toLowerCase()}</span>
+    `<span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} ${isSupport && spoolAutoImportingSupports ? '⏳ Lendo cadernos de suportes…' : `Online · ${source.length} ${plural.toLowerCase()}`}</span>
        <button id="spoolForceSyncButton" class="button button-outline" onclick="spoolForceSyncNow()" title="Buscar agora as alterações feitas em outros aparelhos">🔄 Atualizar agora</button>
        <button class="button button-green" onclick="spoolOpenAssetModal('${kind}')">${icon('plus')} Novo ${singular}</button>`
   )}
 
     ${spoolRenderKindFilter()}
 
-    <div class="spool-sector-bar" aria-label="Setores da Obra">
-      <button type="button" class="spool-sector-btn ${spoolActiveSector === 'all' ? 'active' : ''}" onclick="spoolSelectSector('all')">
-        <span>🌐</span><span>Todos os Setores</span><span class="spool-sector-badge">${source.length}</span>
-      </button>
-      ${availableSectors.map(sector => {
-    const count = source.filter(item => item.area === sector.id).length;
-    return `<button type="button" class="spool-sector-btn ${spoolActiveSector === sector.id ? 'active' : ''}" data-sector="${esc(sector.id)}" onclick="spoolSelectSector(this.dataset.sector)">
-          <span>${sector.icon}</span><span>${esc(sector.name)}</span><span class="spool-sector-badge">${count}</span>
-        </button>`;
-  }).join('')}
-    </div>
-
-    ${availableSubAreas.length ? `
-      <div class="spool-subarea-bar" aria-label="Subáreas da Obra">
-        <span class="spool-subarea-label">🗂️ SUBÁREAS:</span>
-        <button type="button" class="spool-subarea-btn ${spoolActiveSubArea === 'all' ? 'active' : ''}" onclick="spoolSelectSubArea('all')">
-          <span>Todas as Subáreas</span>
-          <span class="spool-sector-badge">${source.filter(item => spoolActiveSector === 'all' || item.area === spoolActiveSector).length}</span>
-        </button>
-        ${availableSubAreas.map(sub => {
-    const subItems = source.filter(item =>
-      (spoolActiveSector === 'all' || item.area === spoolActiveSector) &&
-      spoolCanonicalSubArea(item.subArea, item.area) === sub.id
-    );
-    return `<button type="button" class="spool-subarea-btn ${spoolCanonicalSubArea(spoolActiveSubArea, spoolActiveSector) === sub.id ? 'active' : ''}" data-subarea="${esc(sub.id)}" onclick="spoolSelectSubArea(this.dataset.subarea)">
-            <span>📍 ${esc(sub.name)}</span><span class="spool-sector-badge">${subItems.length}</span>
-          </button>`;
-  }).join('')}
-      </div>
-    ` : ''}
-
-    <div class="spool-dh-bar" style="margin-bottom:16px; display:flex; align-items:center; flex-wrap:wrap; gap:6px;">
-      <span style="font-size:11px; font-weight:900; color:#475569; text-transform:uppercase; margin-right:6px;">LOCAL POR DATA HALL:</span>
-      <button type="button" class="spool-dh-pill ${spoolActiveDh === 'ALL' ? 'active' : ''}" onclick="spoolSelectDh('ALL')">
-        Todos os DHs <span class="spool-dh-pill-badge">${source.filter(item => spoolActiveSector === 'all' || item.area === spoolActiveSector).length}</span>
-      </button>
-      ${Array.from({ length: 10 }, (_, index) => {
-    const dh = `DH ${String(index + 1).padStart(2, '0')}`;
-    const count = source.filter(item => (spoolActiveSector === 'all' || item.area === spoolActiveSector) && normalizeDh(item.dh) === dh).length;
-    return `<button type="button" class="spool-dh-pill ${normalizeDh(spoolActiveDh) === dh && spoolActiveDh !== 'ALL' ? 'active' : ''}" onclick="spoolSelectDh('${dh}')">
-          ${dh} <span class="spool-dh-pill-badge">${count}</span>
-        </button>`;
-  }).join('')}
-      ${locationItems.length ? `<button type="button" class="button compact spool-protected-delete-button" onclick="spoolClearSupportsInCurrentLocation()" title="Exige a senha do usuário conectado">
-        ${icon('trash')} Excluir todos deste local (${locationItems.length}) 🔒
-      </button>` : ''}
-    </div>
-
     <div class="spool-aux-kpis">
       ${['not-started', 'received', 'installed', 'rejected', 'returned'].map(status => {
     const meta = spoolAssetStatusMeta(status, kind);
-    return `<button type="button" class="spool-aux-kpi ${spoolAuxStatusFilter === status ? 'active' : ''}" onclick="spoolSetAuxStatusFilter('${status}')" style="--asset-color:${meta.color}; --asset-bg:${meta.bg}; --asset-border:${meta.border};">
+    const isActive = spoolAuxStatusFilter === status;
+    return `<button type="button" class="spool-aux-kpi ${isActive ? 'active' : ''}" onclick="spoolSetAuxStatusFilter('${isActive ? 'all' : status}')" title="Clique para filtrar por ${meta.label}" style="--asset-color:${meta.color}; --asset-bg:${meta.bg}; --asset-border:${meta.border};">
           <span>${meta.icon} ${meta.label}</span><strong>${totals[status]}</strong>
         </button>`;
   }).join('')}
     </div>
 
+    <div class="spool-filters-bar" aria-label="Filtros de ${plural}">
+      <div class="spool-filter-group">
+        <label class="spool-filter-label" for="spoolAuxDhSelect">Data Hall (DH):</label>
+        <select id="spoolAuxDhSelect" class="spool-filter-select" onchange="spoolSetAuxDh(this.value)">
+          <option value="ALL" ${spoolActiveDh === 'ALL' ? 'selected' : ''}>Todos os DHs (${source.length})</option>
+          ${Array.from({ length: 10 }, (_, index) => {
+    const dh = `DH ${String(index + 1).padStart(2, '0')}`;
+    const c = dhCounts.get(dh) || 0;
+    return `<option value="${dh}" ${normalizeDh(spoolActiveDh) === dh && spoolActiveDh !== 'ALL' ? 'selected' : ''}>${dh} (${c})</option>`;
+  }).join('')}
+        </select>
+      </div>
+
+      <div class="spool-filter-group">
+        <label class="spool-filter-label" for="spoolAuxSectorSelect">Setor da Obra:</label>
+        <select id="spoolAuxSectorSelect" class="spool-filter-select" onchange="spoolSetAuxSector(this.value)">
+          <option value="all" ${spoolActiveSector === 'all' ? 'selected' : ''}>Todos os Setores (${byDh.length})</option>
+          ${availableSectors.map(sec => {
+    const c = byDh.filter(it => it.area === sec.id).length;
+    return `<option value="${esc(sec.id)}" ${spoolActiveSector === sec.id ? 'selected' : ''}>${sec.icon} ${esc(sec.name)} (${c})</option>`;
+  }).join('')}
+        </select>
+      </div>
+
+      ${availableSubAreas.length ? `
+        <div class="spool-filter-group">
+          <label class="spool-filter-label" for="spoolAuxSubAreaSelect">Ambiente / Subárea:</label>
+          <select id="spoolAuxSubAreaSelect" class="spool-filter-select" onchange="spoolSetAuxSubArea(this.value)">
+            <option value="all" ${spoolActiveSubArea === 'all' ? 'selected' : ''}>Todos os Ambientes (${byDhSector.length})</option>
+            ${availableSubAreas.map(sub => `<option value="${esc(sub.name)}" ${spoolTextKey(spoolActiveSubArea) === sub.id ? 'selected' : ''}>${esc(sub.name)} (${sub.count})</option>`).join('')}
+          </select>
+        </div>
+      ` : ''}
+
+      ${isSupport && availableTypes.length ? `
+        <div class="spool-filter-group">
+          <label class="spool-filter-label" for="spoolAuxTypeSelect">Código (Tipo):</label>
+          <select id="spoolAuxTypeSelect" class="spool-filter-select" onchange="spoolSetAuxTypeFilter(this.value)">
+            <option value="all" ${spoolAuxTypeFilter === 'all' ? 'selected' : ''}>Todos os Códigos (${availableTypes.length} tipos)</option>
+            ${availableTypes.map(([code, count]) => `<option value="${esc(code)}" ${spoolAuxTypeFilter === code ? 'selected' : ''}>${esc(code)} (${count} un.)</option>`).join('')}
+          </select>
+        </div>
+      ` : ''}
+
+      ${isSupport && availableSources.length ? `
+        <div class="spool-filter-group">
+          <label class="spool-filter-label" for="spoolAuxSourceSelect">Caderno / Prancha:</label>
+          <select id="spoolAuxSourceSelect" class="spool-filter-select" onchange="spoolSetAuxSourceFilter(this.value)">
+            <option value="all" ${spoolAuxSourceFilter === 'all' ? 'selected' : ''}>Todos os Cadernos (${availableSources.length})</option>
+            ${availableSources.map(([code, count]) => `<option value="${esc(code)}" ${spoolAuxSourceFilter === code ? 'selected' : ''}>${esc(code)} (${count})</option>`).join('')}
+          </select>
+        </div>
+      ` : ''}
+
+      <div class="spool-filter-group">
+        <label class="spool-filter-label" for="spoolAuxStatusSelect">Status:</label>
+        <select id="spoolAuxStatusSelect" class="spool-filter-select" onchange="spoolSetAuxStatusFilter(this.value)">
+          <option value="all" ${spoolAuxStatusFilter === 'all' ? 'selected' : ''}>Todos os status (${locationItems.length})</option>
+          ${['not-started', 'received', 'installed', 'rejected', 'returned'].map(status => {
+    const meta = spoolAssetStatusMeta(status, kind);
+    return `<option value="${status}" ${spoolAuxStatusFilter === status ? 'selected' : ''}>${meta.icon} ${meta.label} (${totals[status]})</option>`;
+  }).join('')}
+        </select>
+      </div>
+    </div>
+
+    ${isSupport && byDh.length ? spoolRenderSupportSectorSummary(byDh, availableSectors) : ''}
+
     <section class="panel spool-aux-panel">
       <div class="spool-aux-toolbar">
         <div class="search-box spool-aux-search">
           ${icon('search')}
-          <input id="spoolAuxSearchInput" type="search" value="${esc(spoolAuxSearchTerm)}" placeholder="Buscar número, setor, subárea ou observação..." onkeydown="if(event.key === 'Enter'){ event.preventDefault(); spoolSetAuxSearch(this.value); }">
+          <input id="spoolAuxSearchInput" type="search" value="${esc(spoolAuxSearchTerm)}" placeholder="Buscar ST-0011, ambiente, Ø tubo, Viga U, caderno…" onkeydown="if(event.key === 'Enter'){ event.preventDefault(); spoolSetAuxSearch(this.value); }">
           <button type="button" class="button button-outline compact" onclick="spoolSetAuxSearch(document.getElementById('spoolAuxSearchInput').value)">Buscar</button>
         </div>
-        <select class="spool-filter-select" onchange="spoolSelectDh(this.value)" aria-label="Filtrar por Data Hall">
-          <option value="ALL" ${spoolActiveDh === 'ALL' ? 'selected' : ''}>Todos os DHs</option>
-          ${Array.from({ length: 10 }, (_, index) => {
-    const dh = `DH ${String(index + 1).padStart(2, '0')}`;
-    return `<option value="${dh}" ${normalizeDh(spoolActiveDh) === dh && spoolActiveDh !== 'ALL' ? 'selected' : ''}>${dh}</option>`;
-  }).join('')}
-        </select>
-        <select class="spool-filter-select" onchange="spoolSetAuxStatusFilter(this.value)" aria-label="Filtrar por status">
-          <option value="all" ${spoolAuxStatusFilter === 'all' ? 'selected' : ''}>Todos os status</option>
-          ${['not-started', 'received', 'installed', 'rejected', 'returned'].map(status => {
-    const meta = spoolAssetStatusMeta(status, kind);
-    return `<option value="${status}" ${spoolAuxStatusFilter === status ? 'selected' : ''}>${meta.icon} ${meta.label}</option>`;
-  }).join('')}
-        </select>
-        <button type="button" class="button button-outline" onclick="spoolClearAuxFilters()">Limpar filtros</button>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          ${filtered.length ? `<button type="button" class="button button-outline compact" onclick="spoolAuxSelectAllFiltered()" title="Selecionar todos os itens exibidos pelo filtro atual">☑️ Selecionar filtrados (${filtered.length})</button>` : ''}
+          ${activeFilterCount ? `<button type="button" class="button button-outline compact" onclick="spoolClearAuxFilters()">✕ Limpar filtros (${activeFilterCount})</button>` : ''}
+          ${locationItems.length ? `<button type="button" class="button compact spool-protected-delete-button" onclick="spoolClearSupportsInCurrentLocation()" title="Exige a senha do usuário conectado">
+            ${icon('trash')} Excluir local (${locationItems.length}) 🔒
+          </button>` : ''}
+        </div>
+      </div>
+
+      ${selectedCount > 0 ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 14px;margin:0 0 12px;border-radius:10px;background:#ecfdf5;border:1.5px solid #10b981;">
+          <strong style="color:#065f46;font-size:13px;">☑️ ${selectedCount} ${selectedCount === 1 ? singular.toLowerCase() : plural.toLowerCase()} selecionado(s)</strong>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="button button-green compact" onclick="spoolAuxBulkSetStatus('${kind}','installed')">🟢 Marcar Instalado (${selectedCount})</button>
+            <button type="button" class="button button-outline compact" onclick="spoolAuxBulkSetStatus('${kind}','received')">🟡 Recebido</button>
+            <button type="button" class="button button-outline compact" onclick="spoolAuxBulkSetStatus('${kind}','not-started')">⚪ Pendente</button>
+            <button type="button" class="button button-outline compact" onclick="spoolAuxBulkSetStatus('${kind}','rejected')">🔴 Reprovar</button>
+            <button type="button" class="button button-outline compact" onclick="spoolAuxBulkSetStatus('${kind}','returned')">↩️ Devolver</button>
+            <button type="button" class="button button-outline compact" onclick="spoolAuxClearSelection()">✕ Desmarcar</button>
+          </div>
+        </div>
+      ` : ''}
+
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px;font-size:12px;color:#475569;font-weight:700;">
+        <span>Exibindo ${filtered.length ? `${startIdx + 1}–${Math.min(startIdx + pageSize, filtered.length)} de ${filtered.length}` : '0'} ${plural.toLowerCase()}</span>
+        ${totalPages > 1 || spoolAuxPageSize === -1 ? `
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" class="button button-outline compact" ${spoolAuxPage <= 1 ? 'disabled' : ''} onclick="spoolSetAuxPage(${spoolAuxPage - 1})">◀ Anterior</button>
+            <span>Pág. ${spoolAuxPage} / ${totalPages}</span>
+            <button type="button" class="button button-outline compact" ${spoolAuxPage >= totalPages ? 'disabled' : ''} onclick="spoolSetAuxPage(${spoolAuxPage + 1})">Próxima ▶</button>
+            <button type="button" class="button button-outline compact" onclick="spoolToggleAuxShowAll()">${spoolAuxPageSize === -1 ? 'Paginar (80)' : `Mostrar todos (${filtered.length})`}</button>
+          </div>
+        ` : ''}
       </div>
 
       <div class="table-wrap">
         <table class="data-table spool-aux-table">
           <thead><tr>
+            <th style="width:34px;text-align:center;"><input type="checkbox" ${allPageSelected ? 'checked' : ''} onchange="spoolAuxTogglePageSelection(this.checked)" title="Selecionar todos desta página" aria-label="Selecionar todos desta página"></th>
             <th>NÚMERO</th>
             ${isSupport ? '<th>TIPO</th>' : ''}
-            <th>DATA HALL</th><th>SETOR / SUBÁREA</th><th>STATUS</th><th>OBSERVAÇÃO</th><th>AÇÕES</th>
+            <th>DATA HALL</th><th>SETOR / AMBIENTE</th><th>STATUS</th><th>FICHA / OBSERVAÇÃO</th><th>MARCAR / AÇÕES</th>
           </tr></thead>
           <tbody>
-            ${filtered.length ? filtered.map(item => {
+            ${pageItems.length ? pageItems.map(item => {
     const meta = spoolAssetStatusMeta(item.status, kind);
-    return `<tr>
-                <td><strong class="spool-asset-number">${esc(item.number)}</strong></td>
+    const isSel = spoolAuxSelectedIds.has(item.id);
+    return `<tr style="${isSel ? 'background:#f0fdf4;' : ''}">
+                <td style="text-align:center;"><input type="checkbox" ${isSel ? 'checked' : ''} onchange="spoolAuxToggleSelect('${item.id}', this.checked)" aria-label="Selecionar ${esc(item.number)}"></td>
+                <td>
+                  <strong class="spool-asset-number">${esc(item.number)}</strong>
+                  ${isSupport && item.diameter ? `<small style="display:block;color:#0f766e;font-weight:700;">Tubo Ø ${esc(item.diameter)}</small>` : ''}
+                </td>
                 ${isSupport ? `<td><span class="spool-support-type ${item.supportType === 'movable' ? 'movable' : 'fixed'}">${item.supportType === 'movable' ? '↔️ Móvel' : '🔒 Fixo'}</span></td>` : ''}
                 <td><span class="spool-dh-inline">${esc(normalizeDh(item.dh))}</span></td>
-                <td><strong>${esc(spoolSectorDisplayName(item))}</strong>${item.subArea ? `<small>${esc(item.subArea)}</small>` : ''}</td>
-                <td><span class="spool-asset-status" style="color:${meta.color};background:${meta.bg};border-color:${meta.border};">${meta.icon} ${meta.label}</span>${item.statusDate ? `<small>${formatSpoolDateDisplay(item.statusDate)} · ${esc(item.statusBy || '')}</small>` : ''}</td>
+                <td><strong>${esc(spoolSectorDisplayName(item))}</strong>${item.subArea ? `<small style="display:block;color:#475569;">${esc(item.subArea)}</small>` : ''}</td>
+                <td><span class="spool-asset-status" style="color:${meta.color};background:${meta.bg};border-color:${meta.border};">${meta.icon} ${meta.label}</span>${item.statusDate ? `<small style="display:block;">${formatSpoolDateDisplay(item.statusDate)} · ${esc(item.statusBy || '')}</small>` : ''}</td>
                 <td>${item.statusReason ? `<strong>${esc(item.statusReason)}</strong>` : ''}${item.notes ? `<small>${esc(item.notes)}</small>` : (!item.statusReason ? '<span style="color:#94a3b8;">—</span>' : '')}</td>
                 <td><div class="spool-asset-actions">
-                  <button type="button" title="Pendente" onclick="spoolSetAssetStatus('${kind}','${item.id}','not-started')">⚪</button>
-                  <button type="button" title="Recebido" onclick="spoolSetAssetStatus('${kind}','${item.id}','received')">🟡</button>
-                  <button type="button" title="${isSupport ? 'Instalado' : 'Liberado'}" onclick="spoolSetAssetStatus('${kind}','${item.id}','installed')">🟢</button>
-                  <button type="button" title="Reprovar com observação" onclick="spoolSetAssetStatus('${kind}','${item.id}','rejected')">🔴</button>
-                  <button type="button" title="Devolver com observação" onclick="spoolSetAssetStatus('${kind}','${item.id}','returned')">↩️</button>
+                  ${isSupport ? `<button type="button" title="Abrir ficha deste suporte no caderno${item.cadernoPage ? ` (Pág. ${item.cadernoPage})` : ''}" onclick="window.ProjetosVistas?.openSupportInCaderno?.('${esc(item.number)}','${esc(normalizeDh(item.dh))}')">📑</button>` : ''}
+                  <button type="button" title="Pendente" style="${item.status === 'not-started' ? 'outline:2px solid #64748b;background:#e2e8f0;' : ''}" onclick="spoolSetAssetStatus('${kind}','${item.id}','not-started')">⚪</button>
+                  <button type="button" title="Recebido" style="${item.status === 'received' ? 'outline:2px solid #d97706;background:#fef3c7;' : ''}" onclick="spoolSetAssetStatus('${kind}','${item.id}','received')">🟡</button>
+                  <button type="button" title="${isSupport ? 'Instalado' : 'Liberado'}" style="${item.status === 'installed' ? 'outline:2px solid #16a34a;background:#dcfce7;' : ''}" onclick="spoolSetAssetStatus('${kind}','${item.id}','installed')">🟢</button>
+                  <button type="button" title="Reprovar com observação" style="${item.status === 'rejected' ? 'outline:2px solid #dc2626;background:#fee2e2;' : ''}" onclick="spoolSetAssetStatus('${kind}','${item.id}','rejected')">🔴</button>
+                  <button type="button" title="Devolver com observação" style="${item.status === 'returned' ? 'outline:2px solid #ea580c;background:#ffedd5;' : ''}" onclick="spoolSetAssetStatus('${kind}','${item.id}','returned')">↩️</button>
                   <button type="button" title="Editar" onclick="spoolOpenAssetModal('${kind}','${item.id}')">✏️</button>
                   <button type="button" title="Excluir" onclick="spoolDeleteAsset('${kind}','${item.id}')">🗑️</button>
                 </div></td>
               </tr>`;
-  }).join('') : `<tr><td colspan="${isSupport ? 7 : 6}" class="spool-aux-empty">Nenhum ${singular.toLowerCase()} encontrado. <button type="button" class="button button-green compact" onclick="spoolOpenAssetModal('${kind}')">Cadastrar agora</button></td></tr>`}
+  }).join('') : `<tr><td colspan="${isSupport ? 8 : 7}" class="spool-aux-empty">${isSupport && spoolAutoImportingSupports ? '⏳ Lendo cadernos e pranchas de suportes do projeto automaticamente…' : `Nenhum ${singular.toLowerCase()} encontrado para este filtro. <button type="button" class="button button-outline compact" onclick="spoolClearAuxFilters()">Limpar filtros</button> <button type="button" class="button button-green compact" onclick="spoolOpenAssetModal('${kind}')">Cadastrar novo</button>`}</td></tr>`}
           </tbody>
         </table>
       </div>
     </section>
   `;
+
+  if (isSupport && !spoolAutoSupportsSynced) {
+    spoolEnsureProjectSupportsLoaded();
+  }
+}
+
+function spoolSetAuxDh(dhName) {
+  spoolActiveDh = dhName || 'ALL';
+  spoolAuxPage = 1;
+  localStorage.setItem('obraflow_spool_active_dh', spoolActiveDh);
+  renderSpools();
+}
+
+function spoolSetAuxSector(sectorId) {
+  spoolActiveSector = sectorId || 'all';
+  spoolActiveSubArea = 'all';
+  spoolAuxPage = 1;
+  localStorage.setItem('obraflow_spool_active_sector', spoolActiveSector);
+  localStorage.setItem('obraflow_spool_active_subarea', 'all');
+  renderSpools();
+}
+
+function spoolSetAuxSubArea(subArea) {
+  spoolActiveSubArea = subArea || 'all';
+  spoolAuxPage = 1;
+  localStorage.setItem('obraflow_spool_active_subarea', spoolActiveSubArea);
+  renderSpools();
+}
+
+function spoolSetAuxTypeFilter(code) {
+  spoolAuxTypeFilter = code || 'all';
+  spoolAuxPage = 1;
+  renderSpools();
+}
+
+function spoolSetAuxSourceFilter(code) {
+  spoolAuxSourceFilter = code || 'all';
+  spoolAuxPage = 1;
+  renderSpools();
+}
+
+function spoolBuildSupportSectorSummary(items, availableSectors) {
+  const sectorOrder = availableSectors && availableSectors.length
+    ? availableSectors
+    : spoolGetAvailableSectors(items);
+  const sectorMap = new Map();
+  sectorOrder.forEach(sec => {
+    sectorMap.set(sec.id, {
+      id: sec.id,
+      name: sec.name,
+      icon: sec.icon || '📍',
+      total: 0,
+      fixed: 0,
+      movable: 0,
+      installed: 0,
+      received: 0,
+      pending: 0,
+      rejected: 0,
+      returned: 0,
+      typeMap: new Map()
+    });
+  });
+
+  const globalTypeMap = new Map();
+  let totalFixed = 0;
+  let totalMovable = 0;
+  let totalInstalled = 0;
+
+  items.forEach(item => {
+    const secId = item.area || 'cobertura';
+    if (!sectorMap.has(secId)) {
+      sectorMap.set(secId, {
+        id: secId,
+        name: spoolSectorDisplayName(item) || secId,
+        icon: '📍',
+        total: 0,
+        fixed: 0,
+        movable: 0,
+        installed: 0,
+        received: 0,
+        pending: 0,
+        rejected: 0,
+        returned: 0,
+        typeMap: new Map()
+      });
+    }
+    const sec = sectorMap.get(secId);
+    const code = spoolSupportBaseCode(item.number) || 'SEM CÓDIGO';
+    const isMovable = item.supportType === 'movable';
+    const st = item.status || 'not-started';
+
+    sec.total += 1;
+    if (isMovable) { sec.movable += 1; totalMovable += 1; }
+    else { sec.fixed += 1; totalFixed += 1; }
+    if (st === 'installed') { sec.installed += 1; totalInstalled += 1; }
+    else if (st === 'received') sec.received += 1;
+    else if (st === 'rejected') sec.rejected += 1;
+    else if (st === 'returned') sec.returned += 1;
+    else sec.pending += 1;
+
+    if (!sec.typeMap.has(code)) {
+      sec.typeMap.set(code, {
+        code, total: 0, fixed: 0, movable: 0,
+        installed: 0, received: 0, pending: 0, rejected: 0, returned: 0
+      });
+    }
+    const stType = sec.typeMap.get(code);
+    stType.total += 1;
+    if (isMovable) stType.movable += 1; else stType.fixed += 1;
+    if (st === 'installed') stType.installed += 1;
+    else if (st === 'received') stType.received += 1;
+    else if (st === 'rejected') stType.rejected += 1;
+    else if (st === 'returned') stType.returned += 1;
+    else stType.pending += 1;
+
+    if (!globalTypeMap.has(code)) {
+      globalTypeMap.set(code, {
+        code, total: 0, fixed: 0, movable: 0, installed: 0, bySector: new Map()
+      });
+    }
+    const gType = globalTypeMap.get(code);
+    gType.total += 1;
+    if (isMovable) gType.movable += 1; else gType.fixed += 1;
+    if (st === 'installed') gType.installed += 1;
+    gType.bySector.set(secId, (gType.bySector.get(secId) || 0) + 1);
+  });
+
+  const sortTypes = (a, b) => {
+    if (spoolSupSummarySort === 'code') return spoolCollator.compare(a.code, b.code);
+    return (b.total - a.total) || spoolCollator.compare(a.code, b.code);
+  };
+
+  const sectors = Array.from(sectorMap.values())
+    .filter(sec => sec.total > 0)
+    .map(sec => ({
+      ...sec,
+      types: Array.from(sec.typeMap.values()).sort(sortTypes)
+    }))
+    .sort((a, b) => (b.total - a.total) || spoolCollator.compare(a.name, b.name));
+
+  const allTypes = Array.from(globalTypeMap.values()).sort(sortTypes);
+
+  return {
+    sectors,
+    allTypes,
+    totals: {
+      total: items.length,
+      distinctTypes: allTypes.length,
+      sectorCount: sectors.length,
+      fixed: totalFixed,
+      movable: totalMovable,
+      installed: totalInstalled
+    }
+  };
+}
+
+function spoolRenderSupportSectorSummary(byDh, availableSectors) {
+  const summary = spoolBuildSupportSectorSummary(byDh, availableSectors);
+  const { sectors, allTypes, totals } = summary;
+  const dhLabel = spoolActiveDh === 'ALL' ? 'Todos os DHs' : normalizeDh(spoolActiveDh);
+  const visibleSectors = spoolActiveSector === 'all'
+    ? sectors
+    : sectors.filter(sec => sec.id === spoolActiveSector);
+
+  const renderSectorCard = (sec, isSingle) => {
+    const isActiveSector = spoolActiveSector === sec.id;
+    const pct = sec.total ? Math.round((sec.installed / sec.total) * 100) : 0;
+    return `
+      <div class="spool-sup-sector-card ${isActiveSector ? 'active' : ''} ${isSingle ? 'single' : ''}">
+        <div class="spool-sup-sector-card-head">
+          <button type="button" class="spool-sup-sector-title-btn" onclick="spoolSetAuxSector('${isActiveSector ? 'all' : esc(sec.id)}')" title="${isActiveSector ? 'Mostrar todos os setores' : `Filtrar tabela por ${esc(sec.name)}`}">
+            <span class="spool-sup-sector-name">${sec.icon} ${esc(sec.name)}</span>
+            <span class="spool-sup-sector-meta">
+              <strong>${sec.total} un.</strong>
+              <span>${sec.types.length} ${sec.types.length === 1 ? 'tipo' : 'tipos'}</span>
+            </span>
+          </button>
+          <div class="spool-sup-sector-substats">
+            <span title="Suportes Fixos">🔒 ${sec.fixed}</span>
+            ${sec.movable > 0 ? `<span title="Suportes Móveis">↔️ ${sec.movable}</span>` : ''}
+            <span title="Instalados neste setor" class="spool-sup-inst-tag">🟢 ${sec.installed}/${sec.total} (${pct}%)</span>
+          </div>
+        </div>
+        <div class="spool-sup-type-list">
+          ${sec.types.map(t => {
+    const isChipActive = spoolActiveSector === sec.id && spoolAuxTypeFilter === t.code;
+    const isCodeActive = spoolActiveSector === 'all' && spoolAuxTypeFilter === t.code;
+    const classLabel = t.fixed && t.movable
+      ? `Fixo: ${t.fixed} · Móvel: ${t.movable}`
+      : (t.movable ? `Móvel (${t.movable})` : `Fixo (${t.fixed})`);
+    const tip = `${t.code} em ${sec.name} — ${t.total} un. (${classLabel}) · Pendente: ${t.pending} · Recebido: ${t.received} · Instalado: ${t.installed}`;
+    return `
+              <button type="button"
+                class="spool-sup-type-chip ${isChipActive || isCodeActive ? 'active' : ''} ${t.movable && !t.fixed ? 'is-movable' : ''}"
+                onclick="spoolSelectAuxSectorAndType('${esc(sec.id)}','${esc(t.code)}')"
+                title="${esc(tip)}">
+                <span class="spool-sup-type-code">${esc(t.code)}</span>
+                ${t.movable > 0 ? `<span class="spool-sup-type-mov" aria-label="Móvel">${t.fixed > 0 ? '🔒↔️' : '↔️'}</span>` : ''}
+                <strong class="spool-sup-type-qty">${t.total}</strong>
+                ${t.installed > 0 ? `<span class="spool-sup-type-done">${t.installed}✓</span>` : ''}
+              </button>
+            `;
+  }).join('')}
+        </div>
+      </div>
+    `;
+  };
+
+  const renderMatrix = () => `
+    <div class="spool-sup-matrix-wrap">
+      <table class="data-table spool-sup-matrix-table">
+        <thead>
+          <tr>
+            <th class="sticky-col">CÓDIGO (TIPO)</th>
+            <th>CLASS.</th>
+            ${sectors.map(sec => `
+              <th class="num-col ${spoolActiveSector === sec.id ? 'active-sec-col' : ''}">
+                <button type="button" class="spool-sup-matrix-th-btn" onclick="spoolSetAuxSector('${spoolActiveSector === sec.id ? 'all' : esc(sec.id)}')" title="Filtrar setor ${esc(sec.name)}">
+                  ${sec.icon} ${esc(sec.name)}
+                </button>
+              </th>
+            `).join('')}
+            <th class="num-col total-col">TOTAL</th>
+            <th class="num-col">INSTAL.</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${allTypes.map(t => {
+    const classBadge = t.fixed && t.movable
+      ? '<span class="spool-sup-class-pill mixed">Fixo/Móvel</span>'
+      : (t.movable
+        ? '<span class="spool-sup-class-pill movable">↔️ Móvel</span>'
+        : '<span class="spool-sup-class-pill fixed">🔒 Fixo</span>');
+    return `
+              <tr class="${spoolAuxTypeFilter === t.code ? 'active-type-row' : ''}">
+                <td class="sticky-col">
+                  <button type="button" class="spool-sup-matrix-code-btn" onclick="spoolSetAuxTypeFilter('${spoolAuxTypeFilter === t.code ? 'all' : esc(t.code)}')" title="Filtrar todos os setores pelo código ${esc(t.code)}">
+                    ${esc(t.code)}
+                  </button>
+                </td>
+                <td>${classBadge}</td>
+                ${sectors.map(sec => {
+      const q = t.bySector.get(sec.id) || 0;
+      const isActiveCell = spoolActiveSector === sec.id && spoolAuxTypeFilter === t.code;
+      return `
+                    <td class="num-col ${spoolActiveSector === sec.id ? 'active-sec-col' : ''}">
+                      ${q > 0
+          ? `<button type="button" class="spool-sup-matrix-cell-btn ${isActiveCell ? 'active' : ''}" onclick="spoolSelectAuxSectorAndType('${esc(sec.id)}','${esc(t.code)}')" title="Ver ${q} un. de ${esc(t.code)} em ${esc(sec.name)}">${q}</button>`
+          : '<span class="spool-sup-matrix-zero">—</span>'}
+                    </td>
+                  `;
+    }).join('')}
+                <td class="num-col total-col"><strong>${t.total}</strong></td>
+                <td class="num-col">${t.installed > 0 ? `<span class="spool-sup-inst-tag">${t.installed}/${t.total}</span>` : `<span class="spool-sup-matrix-zero">0</span>`}</td>
+              </tr>
+            `;
+  }).join('')}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th class="sticky-col">TOTAL POR SETOR (${allTypes.length} tipos)</th>
+            <th>🔒 ${totals.fixed}${totals.movable ? ` · ↔️ ${totals.movable}` : ''}</th>
+            ${sectors.map(sec => `<th class="num-col ${spoolActiveSector === sec.id ? 'active-sec-col' : ''}">${sec.total}</th>`).join('')}
+            <th class="num-col total-col">${totals.total}</th>
+            <th class="num-col">${totals.installed}</th>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  `;
+
+  return `
+    <section class="panel spool-sup-summary-panel" aria-label="Resumo de tipos de suportes por setor">
+      <div class="spool-sup-summary-head">
+        <div class="spool-sup-summary-title-wrap">
+          <div class="spool-sup-summary-title-row">
+            <strong>📊 Tipos de Suportes e Quantidades por Setor</strong>
+            <span class="spool-sup-summary-badge">${esc(dhLabel)} · ${totals.total} suportes · ${totals.sectorCount} ${totals.sectorCount === 1 ? 'setor' : 'setores'} · ${totals.distinctTypes} tipos</span>
+          </div>
+          <div class="spool-sup-summary-pills">
+            <span>🔒 Fixo: <strong>${totals.fixed}</strong></span>
+            <span>↔️ Móvel: <strong>${totals.movable}</strong></span>
+            <span>🟢 Instalados: <strong>${totals.installed}/${totals.total}</strong></span>
+            <span class="spool-sup-summary-hint">Clique em qualquer código ou setor para filtrar a lista abaixo.</span>
+          </div>
+        </div>
+        <div class="spool-sup-summary-controls">
+          <div class="spool-sup-seg" role="group" aria-label="Modo de visualização do resumo">
+            <button type="button" class="${spoolSupSummaryMode === 'sectors' ? 'active' : ''}" onclick="spoolSetSupSummaryMode('sectors')">Por Setor</button>
+            <button type="button" class="${spoolSupSummaryMode === 'matrix' ? 'active' : ''}" onclick="spoolSetSupSummaryMode('matrix')">Tabela Matriz</button>
+          </div>
+          <button type="button" class="button button-outline compact" onclick="spoolToggleSupSummarySort()" title="Alternar ordenação dos códigos">
+            ${spoolSupSummarySort === 'qty' ? '⇅ Maior Qtd' : '⇅ Código A–Z'}
+          </button>
+          <button type="button" class="button button-outline compact" onclick="spoolExportSupportSummaryExcel()" title="Baixar planilha Excel com tipos e quantidades por setor">
+            📥 Excel
+          </button>
+          <button type="button" class="button button-outline compact" onclick="spoolToggleSupSummaryOpen()">
+            ${spoolSupSummaryOpen ? '▾ Recolher' : '▸ Expandir'}
+          </button>
+        </div>
+      </div>
+
+      ${spoolSupSummaryOpen ? `
+        <div class="spool-sup-summary-body">
+          ${spoolSupSummaryMode === 'matrix' ? renderMatrix() : `
+            ${sectors.length > 1 ? `
+              <div class="spool-sup-sector-strip" aria-label="Atalho de setores">
+                <button type="button" class="spool-sup-strip-btn ${spoolActiveSector === 'all' ? 'active' : ''}" onclick="spoolSetAuxSector('all')">
+                  Todos os Setores <strong>${totals.total}</strong>
+                </button>
+                ${sectors.map(sec => `
+                  <button type="button" class="spool-sup-strip-btn ${spoolActiveSector === sec.id ? 'active' : ''}" onclick="spoolSetAuxSector('${esc(sec.id)}')">
+                    ${sec.icon} ${esc(sec.name)} <strong>${sec.total}</strong> <small>(${sec.types.length} tipos)</small>
+                  </button>
+                `).join('')}
+              </div>
+            ` : ''}
+            <div class="spool-sup-sector-grid ${visibleSectors.length === 1 ? 'single-col' : ''}">
+              ${visibleSectors.map(sec => renderSectorCard(sec, visibleSectors.length === 1)).join('')}
+            </div>
+          `}
+        </div>
+      ` : ''}
+    </section>
+  `;
+}
+
+function spoolToggleSupSummaryOpen() {
+  spoolSupSummaryOpen = !spoolSupSummaryOpen;
+  localStorage.setItem('obraflow_sup_summary_open', String(spoolSupSummaryOpen));
+  renderSpools();
+}
+
+function spoolSetSupSummaryMode(mode) {
+  spoolSupSummaryMode = mode === 'matrix' ? 'matrix' : 'sectors';
+  localStorage.setItem('obraflow_sup_summary_mode', spoolSupSummaryMode);
+  if (!spoolSupSummaryOpen) {
+    spoolSupSummaryOpen = true;
+    localStorage.setItem('obraflow_sup_summary_open', 'true');
+  }
+  renderSpools();
+}
+
+function spoolToggleSupSummarySort() {
+  spoolSupSummarySort = spoolSupSummarySort === 'qty' ? 'code' : 'qty';
+  localStorage.setItem('obraflow_sup_summary_sort', spoolSupSummarySort);
+  renderSpools();
+}
+
+function spoolSelectAuxSectorAndType(sectorId, code) {
+  const alreadySelected = spoolActiveSector === sectorId && spoolAuxTypeFilter === code;
+  if (alreadySelected) {
+    spoolAuxTypeFilter = 'all';
+  } else {
+    spoolActiveSector = sectorId || 'all';
+    spoolActiveSubArea = 'all';
+    spoolAuxTypeFilter = code || 'all';
+    localStorage.setItem('obraflow_spool_active_sector', spoolActiveSector);
+    localStorage.setItem('obraflow_spool_active_subarea', 'all');
+  }
+  spoolAuxPage = 1;
+  renderSpools();
+}
+
+function spoolExportSupportSummaryExcel() {
+  const byDh = spoolSupportDb.filter(item => spoolActiveDh === 'ALL' || normalizeDh(item.dh) === normalizeDh(spoolActiveDh));
+  if (!byDh.length) return toast('Não há suportes para exportar neste filtro.', true);
+  const availableSectors = spoolGetAvailableSectors(byDh);
+  const summary = spoolBuildSupportSectorSummary(byDh, availableSectors);
+  const dhSlug = spoolActiveDh === 'ALL' ? 'Todos_DHs' : normalizeDh(spoolActiveDh).replace(/\s+/g, '_');
+
+  const detailRows = [['Setor', 'Código (Tipo)', 'Classificação', 'Total', 'Fixo', 'Móvel', 'Pendente', 'Recebido', 'Instalado', 'Reprovado', 'Devolvido']];
+  summary.sectors.forEach(sec => {
+    sec.types.forEach(t => {
+      const cls = t.fixed && t.movable ? 'Fixo / Móvel' : (t.movable ? 'Móvel' : 'Fixo');
+      detailRows.push([sec.name, t.code, cls, t.total, t.fixed, t.movable, t.pending, t.received, t.installed, t.rejected, t.returned]);
+    });
+  });
+
+  const matrixHeader = ['Código (Tipo)', 'Classificação', ...summary.sectors.map(s => s.name), 'TOTAL', 'Instalados'];
+  const matrixRows = [matrixHeader];
+  summary.allTypes.forEach(t => {
+    const cls = t.fixed && t.movable ? 'Fixo / Móvel' : (t.movable ? 'Móvel' : 'Fixo');
+    matrixRows.push([
+      t.code,
+      cls,
+      ...summary.sectors.map(sec => t.bySector.get(sec.id) || 0),
+      t.total,
+      t.installed
+    ]);
+  });
+  matrixRows.push([
+    'TOTAL POR SETOR',
+    `Fixo: ${summary.totals.fixed} / Móvel: ${summary.totals.movable}`,
+    ...summary.sectors.map(sec => sec.total),
+    summary.totals.total,
+    summary.totals.installed
+  ]);
+
+  if (typeof XLSX !== 'undefined') {
+    const wb = XLSX.utils.book_new();
+    const wsDetail = XLSX.utils.aoa_to_sheet(detailRows);
+    const wsMatrix = XLSX.utils.aoa_to_sheet(matrixRows);
+    XLSX.utils.book_append_sheet(wb, wsDetail, 'Tipos_por_Setor');
+    XLSX.utils.book_append_sheet(wb, wsMatrix, 'Matriz_Setores');
+    XLSX.writeFile(wb, `Suportes_Tipos_por_Setor_${dhSlug}.xlsx`);
+    toast(`📥 Planilha exportada: ${summary.totals.total} suportes em ${summary.totals.sectorCount} setor(es).`);
+  } else {
+    const csv = detailRows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';')).join('\n');
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Suportes_Tipos_por_Setor_${dhSlug}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast('📥 CSV de tipos por setor exportado.');
+  }
+}
+
+function spoolSetAuxPage(page) {
+  spoolAuxPage = Math.max(1, Number(page) || 1);
+  renderSpools();
+}
+
+function spoolToggleAuxShowAll() {
+  spoolAuxPageSize = spoolAuxPageSize === -1 ? 80 : -1;
+  spoolAuxPage = 1;
+  renderSpools();
+}
+
+function spoolAuxToggleSelect(assetId, checked) {
+  if (checked) spoolAuxSelectedIds.add(assetId);
+  else spoolAuxSelectedIds.delete(assetId);
+  renderSpools();
+}
+
+function spoolAuxTogglePageSelection(checked) {
+  const tableChecks = document.querySelectorAll('.spool-aux-table tbody input[type="checkbox"]');
+  tableChecks.forEach(cb => {
+    const fn = cb.getAttribute('onchange') || '';
+    const m = fn.match(/spoolAuxToggleSelect\('([^']+)'/);
+    if (!m) return;
+    if (checked) spoolAuxSelectedIds.add(m[1]);
+    else spoolAuxSelectedIds.delete(m[1]);
+  });
+  renderSpools();
+}
+
+function spoolAuxSelectAllFiltered() {
+  const source = spoolControlView === 'supports' ? spoolSupportDb : spoolIsoDb;
+  const term = spoolAuxSearchTerm.trim().toLowerCase();
+  source
+    .filter(item => spoolActiveDh === 'ALL' || normalizeDh(item.dh) === normalizeDh(spoolActiveDh))
+    .filter(item => spoolActiveSector === 'all' || item.area === spoolActiveSector)
+    .filter(item => spoolActiveSubArea === 'all' || spoolTextKey(item.subArea) === spoolTextKey(spoolActiveSubArea))
+    .filter(item => spoolAuxSourceFilter === 'all' || spoolSupportSourceCode(item) === spoolAuxSourceFilter)
+    .filter(item => spoolAuxTypeFilter === 'all' || spoolSupportBaseCode(item.number) === spoolAuxTypeFilter)
+    .filter(item => spoolAuxStatusFilter === 'all' || item.status === spoolAuxStatusFilter)
+    .filter(item => !term || [item.number, item.dh, item.sectorName, item.subArea, item.diameter, item.structure, item.fixation, item.cadernoCode, item.notes, item.statusReason, item.supportType].some(v => String(v || '').toLowerCase().includes(term)))
+    .forEach(item => spoolAuxSelectedIds.add(item.id));
+  renderSpools();
+}
+
+function spoolAuxClearSelection() {
+  spoolAuxSelectedIds.clear();
+  renderSpools();
+}
+
+function spoolAuxBulkSetStatus(kind, status) {
+  const ids = Array.from(spoolAuxSelectedIds);
+  if (!ids.length) return;
+  const source = kind === 'support' ? spoolSupportDb : spoolIsoDb;
+  let reason = '';
+  if (status === 'rejected' || status === 'returned') {
+    const label = status === 'rejected' ? 'reprovação' : 'devolução';
+    const input = prompt(`Informe o motivo da ${label} para ${ids.length} item(ns):`, '');
+    if (input === null) return;
+    reason = input.trim();
+  }
+  const now = new Date().toISOString();
+  const today = getLocalDateStr();
+  const userName = window.currentUser?.name || 'Operador';
+  let count = 0;
+  source.forEach(item => {
+    if (!spoolAuxSelectedIds.has(item.id)) return;
+    item.status = status;
+    item.statusDate = status === 'not-started' ? '' : today;
+    item.statusBy = status === 'not-started' ? '' : userName;
+    item.statusReason = (status === 'rejected' || status === 'returned') ? reason : '';
+    if (status === 'installed') {
+      item.installedDate = today;
+      item.installedAt = now;
+      item.installedBy = userName;
+    } else if (status === 'received') {
+      item.receivedDate = today;
+      item.receivedAt = now;
+      item.receivedBy = userName;
+    }
+    item.updatedAt = now;
+    count++;
+  });
+  spoolAuxSelectedIds.clear();
+  if (count > 0) {
+    spoolSaveAuxiliary();
+    renderSpools();
+    const meta = spoolAssetStatusMeta(status, kind);
+    toast(`${meta.icon} ${count} ${kind === 'support' ? 'suporte(s)' : 'item(ns)'} marcado(s) como ${meta.label}!`);
+  }
 }
 
 function spoolSetAuxSearch(value) {
   spoolAuxSearchTerm = String(value || '').trim();
+  spoolAuxPage = 1;
   renderSpools();
 }
 
 function spoolSetAuxStatusFilter(status) {
   spoolAuxStatusFilter = status || 'all';
+  spoolAuxPage = 1;
   renderSpools();
 }
 
 function spoolClearAuxFilters() {
   spoolAuxSearchTerm = '';
   spoolAuxStatusFilter = 'all';
+  spoolAuxTypeFilter = 'all';
+  spoolAuxSourceFilter = 'all';
   spoolActiveSector = 'all';
   spoolActiveSubArea = 'all';
   spoolActiveDh = 'ALL';
+  spoolAuxPage = 1;
+  spoolAuxSelectedIds.clear();
   localStorage.setItem('obraflow_spool_active_sector', 'all');
   localStorage.setItem('obraflow_spool_active_subarea', 'all');
   localStorage.setItem('obraflow_spool_active_dh', 'ALL');
@@ -2873,9 +3690,6 @@ async function spoolValidateProtectedDeletePassword(password) {
   const informedPassword = String(password || '').trim();
   if (!informedPassword) return false;
 
-  // Mantém compatibilidade com os PINs mestres já aceitos no login do sistema.
-  if (informedPassword === '1234' || informedPassword === '0000') return true;
-
   const activeUser = typeof currentUser !== 'undefined' ? currentUser : null;
   const approvals = typeof userApprovals !== 'undefined' && Array.isArray(userApprovals) ? userApprovals : [];
   const activeEmail = String(activeUser?.email || '').trim().toLowerCase();
@@ -2889,10 +3703,15 @@ async function spoolValidateProtectedDeletePassword(password) {
   if (activeEmail && client?.auth?.signInWithPassword) {
     try {
       const { error } = await client.auth.signInWithPassword({ email: activeEmail, password: informedPassword });
-      return !error;
+      if (!error) return true;
     } catch (error) {
       console.warn('Não foi possível validar a senha para exclusão protegida:', error);
     }
+  }
+
+  // Fallback apenas se o usuário não tiver senha cadastrada no perfil/Supabase
+  if (!approval?.password && !activeEmail && (informedPassword === '1234' || informedPassword === '0000')) {
+    return true;
   }
   return false;
 }
@@ -2931,23 +3750,28 @@ async function spoolConfirmProtectedDelete(event) {
 
 function spoolClearSupportsInCurrentLocation() {
   const items = spoolSupportDb.filter(item =>
+    (spoolActiveDh === 'ALL' || normalizeDh(item.dh) === normalizeDh(spoolActiveDh)) &&
     (spoolActiveSector === 'all' || item.area === spoolActiveSector) &&
-    (spoolActiveSubArea === 'all' || spoolCanonicalSubArea(item.subArea, item.area) === spoolCanonicalSubArea(spoolActiveSubArea, spoolActiveSector)) &&
-    (spoolActiveDh === 'ALL' || normalizeDh(item.dh) === normalizeDh(spoolActiveDh))
+    (spoolActiveSubArea === 'all' || spoolTextKey(item.subArea) === spoolTextKey(spoolActiveSubArea)) &&
+    (spoolAuxSourceFilter === 'all' || spoolSupportSourceCode(item) === spoolAuxSourceFilter) &&
+    (spoolAuxTypeFilter === 'all' || spoolSupportBaseCode(item.number) === spoolAuxTypeFilter)
   );
-  if (!items.length) return toast('Não há suportes neste local para excluir.', true);
+  if (!items.length) return toast('Não há suportes neste recorte para excluir.', true);
 
   const ids = new Set(items.map(item => item.id));
-  const sectorLabel = spoolActiveSector === 'all' ? 'todos os setores' : spoolGetSectorMeta(spoolActiveSector, spoolGetAllControlItems()).name;
-  const subAreaLabel = spoolActiveSubArea === 'all' ? '' : `, subárea ${spoolActiveSubArea}`;
+  const sectorLabel = spoolActiveSector === 'all' ? 'todos os setores' : spoolGetSectorMeta(spoolActiveSector, spoolSupportDb).name;
+  const subAreaLabel = spoolActiveSubArea === 'all' ? '' : `, ambiente ${spoolActiveSubArea}`;
+  const typeLabel = spoolAuxTypeFilter === 'all' ? '' : `, código ${spoolAuxTypeFilter}`;
+  const srcLabel = spoolAuxSourceFilter === 'all' ? '' : `, caderno ${spoolAuxSourceFilter}`;
   const dhLabel = spoolActiveDh === 'ALL' ? 'todos os Data Halls' : spoolActiveDh;
   spoolRequestProtectedDelete({
-    title: 'Excluir todos os suportes deste local?',
-    description: `Serão excluídos ${items.length} suporte(s) de ${sectorLabel}${subAreaLabel}, ${dhLabel}. Esta ação será sincronizada com os outros aparelhos.`,
+    title: 'Excluir todos os suportes deste filtro?',
+    description: `Serão excluídos ${items.length} suporte(s) de ${sectorLabel}${subAreaLabel}${typeLabel}${srcLabel}, ${dhLabel}. Esta ação exige sua senha e será sincronizada com os outros aparelhos.`,
     count: items.length,
     itemLabel: items.length === 1 ? 'suporte' : 'suportes',
     action: () => {
       spoolSupportDb = spoolSupportDb.filter(item => !ids.has(item.id));
+      spoolAuxSelectedIds.clear();
       spoolSaveAuxiliary();
       renderSpools();
       toast(`🗑️ ${items.length} suporte(s) excluído(s) com senha confirmada.`);
@@ -2987,6 +3811,39 @@ function spoolRenderTagSearchFeedback(filteredSpools = []) {
 function renderSpools() {
   const app = document.getElementById('app');
   if (!app) return;
+
+  if (spoolControlView === 'planta3d') {
+    const navCount = document.getElementById('navSpoolCount');
+    if (navCount) navCount.textContent = spoolDb.length + spoolSupportDb.length;
+    if (window.ProjetosVistas && window.ProjetosVistas.isMounted()) {
+      const topSpoolBtn = document.getElementById('pvTopSpoolBtn');
+      const topSupBtn = document.getElementById('pvTopSupBtn');
+      if (topSpoolBtn) topSpoolBtn.textContent = `← Lista de Spools (${spoolDb.length})`;
+      if (topSupBtn) topSupBtn.textContent = `🧰 Suportes (${spoolSupportDb.length})`;
+      window.ProjetosVistas.refreshSpools();
+      return;
+    }
+    app.innerHTML = `
+      <div class="p3d-page-strip">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <button id="pvTopSpoolBtn" type="button" class="button button-outline compact" onclick="spoolSelectControlView('spools')">← Lista de Spools (${spoolDb.length})</button>
+          <button id="pvTopSupBtn" type="button" class="button button-outline compact" onclick="spoolSelectControlView('supports')">🧰 Suportes (${spoolSupportDb.length})</button>
+          <strong style="font-size:15px;color:#0f172a;">📐 Projetos Hidráulicos · Vista 2D Fiel ao Projeto & Cadernos</strong>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} Online (${spoolDb.length} spools)</span>
+          <button id="spoolForceSyncButton" class="button button-outline compact" onclick="spoolForceSyncNow()" title="Sincronizar spools com Supabase">🔄 Atualizar</button>
+        </div>
+      </div>
+      <div id="planta3dHost"></div>
+    `;
+    if (window.ProjetosVistas) {
+      window.ProjetosVistas.mount(document.getElementById('planta3dHost'));
+    } else if (window.Planta3D) {
+      window.Planta3D.mount(document.getElementById('planta3dHost'));
+    }
+    return;
+  }
 
   if (spoolControlView === 'supports') {
     spoolRenderAuxiliaryControl(app, 'support');
@@ -3411,6 +4268,9 @@ function renderSpools() {
 
   hydrateIcons(app);
   spoolUpdateSelection();
+  if (!spoolAutoSpoolsSynced) {
+    spoolEnsureProjectSpoolsLoaded();
+  }
 }
 
 function spoolRenderSectorMap(items, sectors) {
@@ -4363,9 +5223,14 @@ function spoolOpenQuickActionModal(spoolId) {
 
       <!-- RODAPÉ COM DETALHES -->
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; border-top:1px solid #e2e8f0; padding-top:12px;">
-        <button type="button" class="button button-outline compact" onclick="closeModal(); spoolOpenTrackingModal('${spool.id}');" style="font-weight:700; color:#0f172a; font-size:12px;">
-          📅 Editar Datas & Sequência Completa
-        </button>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="button button-dark compact" onclick="closeModal(); window.Planta3D && window.Planta3D.openAndFocus('spool', '${spool.id}');" style="font-weight:700; font-size:12px;">
+            🧊 ${window.Planta3D && window.Planta3D.hasLink('spool', spool.id) ? 'Localizar no 3D' : 'Vincular no 3D'}
+          </button>
+          <button type="button" class="button button-outline compact" onclick="closeModal(); spoolOpenTrackingModal('${spool.id}');" style="font-weight:700; color:#0f172a; font-size:12px;">
+            📅 Editar Datas & Sequência
+          </button>
+        </div>
         <button type="button" class="button compact" style="background:#dc2626; color:#ffffff; font-weight:700; font-size:12px; border:none;" onclick="closeModal(); spoolDeleteItem('${spool.id}');">
           🗑️ Excluir
         </button>
@@ -8240,4 +9105,76 @@ window.spoolConfirmProtectedDelete = spoolConfirmProtectedDelete;
 window.spoolCancelProtectedDelete = spoolCancelProtectedDelete;
 window.spoolSetSortMode = spoolSetSortMode;
 window.spoolSetCustomPageSize = spoolSetCustomPageSize;
+let spoolAutoSupportsSynced = false;
+let spoolAutoImportingSupports = false;
+let spoolAutoSpoolsSynced = false;
+let spoolAutoImportingSpools = false;
+
+async function spoolEnsureProjectSpoolsLoaded() {
+  if (spoolAutoImportingSpools || spoolAutoSpoolsSynced) return;
+  if (!window.ProjetosVistas || typeof window.ProjetosVistas.importAllProjectSpools !== 'function') return;
+  spoolAutoImportingSpools = true;
+  try {
+    const res = await window.ProjetosVistas.importAllProjectSpools(msg => {
+      const b = document.getElementById('spoolSyncBadge');
+      if (b && msg) b.textContent = `⏳ ${msg.slice(0, 48)}`;
+    }, { onlyNew: true });
+    spoolAutoSpoolsSynced = true;
+    spoolAutoImportingSpools = false;
+    if (res && (res.added > 0 || res.updated > 0)) {
+      if (window.location.hash === '#spools' && spoolControlView === 'spools') {
+        renderSpools();
+      }
+      const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
+      toast(`✅ ${res.added} spool(s) cadastrado(s) automaticamente dos projetos${keptMsg}!`);
+    } else if (window.location.hash === '#spools' && spoolControlView === 'spools') {
+      const b = document.getElementById('spoolSyncBadge');
+      if (b && b.textContent.startsWith('⏳')) renderSpools();
+    }
+  } catch (err) {
+    console.warn('Auto-leitura de spools dos projetos falhou:', err);
+    spoolAutoImportingSpools = false;
+  }
+}
+
+async function spoolEnsureProjectSupportsLoaded() {
+  if (spoolAutoImportingSupports || spoolAutoSupportsSynced) return;
+  if (!window.ProjetosVistas || typeof window.ProjetosVistas.importAllProjectSupports !== 'function') return;
+  spoolAutoImportingSupports = true;
+  const badge = document.getElementById('spoolSyncBadge');
+  if (badge) badge.textContent = '⏳ Lendo cadernos de suportes…';
+  try {
+    const res = await window.ProjetosVistas.importAllProjectSupports(msg => {
+      const b = document.getElementById('spoolSyncBadge');
+      if (b && msg) b.textContent = `⏳ ${msg.slice(0, 48)}`;
+    });
+    spoolAutoSupportsSynced = true;
+    spoolAutoImportingSupports = false;
+    if (window.location.hash === '#spools' || spoolControlView === 'supports') {
+      renderSpools();
+    }
+    if (res && res.added > 0) {
+      toast(`✅ ${res.added} suportes (${res.totalTypes} tipos) cadastrados automaticamente dos cadernos/projetos!`);
+    }
+  } catch (err) {
+    console.warn('Auto-leitura de suportes dos projetos falhou:', err);
+    spoolAutoImportingSupports = false;
+  }
+}
+
+window.spoolClassifySupportLocation = spoolClassifySupportLocation;
+window.spoolSetAuxDh = spoolSetAuxDh;
+window.spoolSetAuxSector = spoolSetAuxSector;
+window.spoolSetAuxSubArea = spoolSetAuxSubArea;
+window.spoolSetAuxTypeFilter = spoolSetAuxTypeFilter;
+window.spoolSetAuxSourceFilter = spoolSetAuxSourceFilter;
+window.spoolSetAuxPage = spoolSetAuxPage;
+window.spoolToggleAuxShowAll = spoolToggleAuxShowAll;
+window.spoolAuxToggleSelect = spoolAuxToggleSelect;
+window.spoolAuxTogglePageSelection = spoolAuxTogglePageSelection;
+window.spoolAuxSelectAllFiltered = spoolAuxSelectAllFiltered;
+window.spoolAuxClearSelection = spoolAuxClearSelection;
+window.spoolAuxBulkSetStatus = spoolAuxBulkSetStatus;
+window.spoolEnsureProjectSupportsLoaded = spoolEnsureProjectSupportsLoaded;
+window.spoolEnsureProjectSpoolsLoaded = spoolEnsureProjectSpoolsLoaded;
 window.spoolToggleShowAllPages = spoolToggleShowAllPages;

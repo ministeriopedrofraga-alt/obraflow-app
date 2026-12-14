@@ -1,0 +1,5566 @@
+/* ==========================================================================
+   Projetos & Vistas Interativas — Pranchas (Cortes/Fechamentos/TAGs),
+   Cadernos de Fabricação e Maquete 3D integrados ao Controle de Spools
+   ========================================================================== */
+(function () {
+  'use strict';
+
+  const CATALOG_URL = './assets/projetos/catalog.json';
+  const PDFJS_CDN = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js';
+  const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+  const MARKUPS_STORE_KEY = 'obraflow_prancha_markups_v1';
+  const MARKUPS_META_KEY = 'prancha_2d_markups_v1';
+
+  const STATUS_META = {
+    'not-started': { label: 'Pendente', icon: '⚪', css: '#64748b', bg: '#f1f5f9', border: '#94a3b8', stroke: '#94a3b8' },
+    received: { label: 'Recebido', icon: '🟡', css: '#b45309', bg: '#fef3c7', border: '#f59e0b', stroke: '#f59e0b' },
+    installed: { label: 'Instalado', icon: '🟢', css: '#15803d', bg: '#dcfce7', border: '#16a34a', stroke: '#22c55e' },
+    'installed-today': { label: 'Instalado Hoje', icon: '🔵', css: '#1d4ed8', bg: '#dbeafe', border: '#2563eb', stroke: '#2563eb' },
+    rejected: { label: 'Reprovado', icon: '🔴', css: '#b91c1c', bg: '#fee2e2', border: '#ef4444', stroke: '#ef4444' },
+    returned: { label: 'Devolvido', icon: '↩️', css: '#c2410c', bg: '#ffedd5', border: '#f97316', stroke: '#f97316' },
+    unregistered: { label: 'Sem cadastro', icon: '⬜', css: '#475569', bg: '#f8fafc', border: '#94a3b8', stroke: '#94a3b8' }
+  };
+
+  /* ================= Estado do Módulo ================= */
+  let rootContainer = null;
+  let catalog = null;
+  let manifests = new Map(); // dhId -> manifest JSON
+  let customDocs = []; // PDFs avulsos carregados pelo usuário na sessão
+  let activeDhId = localStorage.getItem('obraflow_proj_dh_v1') || 'dh-04';
+  let activeMode = 'pranchas'; // Abre sempre na Vista 2D fiel ao projeto por padrão
+  let activePranchaId = null;
+  let activeCadernoId = null;
+  let isFullscreen = false;
+  let sideCollapsed = localStorage.getItem('obraflow_proj_side_collapsed_v1') === 'true';
+  let barsCollapsed = false;
+
+  // Estado da Prancha (PDF vetorial + hotspots)
+  let pranchaPdfDoc = null;
+  let pranchaPdfPage = null;
+  let pranchaBaseScale = 1;
+  let pranchaPageNum = 1;
+  let pranchaNumPages = 1;
+  let pranchaBaseW = 1000;
+  let pranchaBaseH = 700;
+  let pranchaZoom = 1;
+  let pranchaPanX = 0;
+  let pranchaPanY = 0;
+  let pranchaTags = []; // [{ tag, xPct, yPct, wPct, hPct, raw }]
+  let pranchaTextItems = []; // [{ str, xPct, yPct }]
+  let pranchaShowHotspots = true;
+  let pranchaTagStyle = 'clean'; // 'clean' (realce exato sem sobreposição) | 'pill' (etiqueta compacta)
+  let pranchaMarkMode = false;
+  let pranchaTool = 'pan'; // 'pan' | 'mark' | 'pipe' | 'region'
+  let pranchaMarkStatus = 'installed-today';
+  let pranchaPipeThickness = 1.4; // Espessura no viewBox da prancha (1.4 = fino/2", 2.8 = médio 4-6", 4.8 = grosso 8-14")
+  let pranchaSelectedTag = null;
+  let pranchaSelectedMarkupId = null;
+  let pranchaTagSearch = '';
+  let pranchaStatusFilter = 'all';
+  let pranchaKindFilter = 'all'; // 'all' | 'straight' | 'derivation' | 'spools' | 'cavalete'
+  let pranchaActiveVistaId = 'geral';
+  let hiResTimer = null;
+  let hiResRenderTask = null;
+  let hiResToken = 0;
+
+  // Marcações de tubos (<=2" ou vinculados a TAG) e regiões de cavaletes salvas (Local + Supabase)
+  let markupsMap = {}; // id -> markupObj (manuais / salvos)
+  let autoTracedByTag = new Map(); // pranchaKey::tag -> markupObj automático gerado ao abrir a prancha
+  let markupsSyncTimer = null;
+  let markupsLoadedRemote = false;
+  let draftShape = null; // desenho em andamento no SVG
+
+  // Estado do Caderno de Fabricação
+  let cadernoPdfDoc = null;
+  let cadernoPageNum = 1;
+  let cadernoNumPages = 1;
+  let cadernoZoom = 1.15;
+  let cadernoPageTags = [];
+  let cadernoTagIndexCache = new Map(); // fileKey -> Map(tag -> pageNum)
+  let supportInfoCache = new Map(); // baseCode (ex: ST-0011) -> { code, cadernoId, cadernoCode, page, numPages, diameter, structure, fixation, environments, totalQty, heightNote }
+  let supportCadernoIndexedKeys = new Set(); // fileKeys já indexados por completo
+  let supportLookupInFlight = new Map(); // baseCode -> Promise
+  let cadernoIndexing = false;
+
+  // Controle de carregamento
+  let pdfjsPromise = null;
+  let pranchaRenderToken = 0;
+  let cadernoRenderToken = 0;
+  let keyHandler = null;
+
+  /* ================= Utilitários ================= */
+  function escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function safeLocalSet(key, value) {
+    try { localStorage.setItem(key, value); } catch (_) { }
+  }
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function normalizeTag(raw) {
+    return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+  }
+
+  function todayLocalStr() {
+    if (typeof getLocalDateStr === 'function') return getLocalDateStr();
+    const d = new Date();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${m}-${day}`;
+  }
+
+  function yesterdayLocalStr() {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${m}-${day}`;
+  }
+
+  function extractDateYmd(raw) {
+    if (!raw) return '';
+    const s = String(raw).trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function isSpoolInstalledToday(sp) {
+    if (!sp || sp.status !== 'installed') return false;
+    const today = todayLocalStr();
+    const dt = extractDateYmd(sp.installedDate || sp.statusDate || sp.completedDate || sp.updatedAt);
+    return dt === today;
+  }
+
+  function getVisualStatusKey(sp) {
+    if (!sp) return 'unregistered';
+    if (sp.status === 'installed') return isSpoolInstalledToday(sp) ? 'installed-today' : 'installed';
+    return sp.status || 'not-started';
+  }
+
+  /* ================= Persistência de Marcações 2D (Tubos & Cavaletes) ================= */
+  function loadMarkupsLocal() {
+    try {
+      const raw = localStorage.getItem(MARKUPS_STORE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      markupsMap = parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      markupsMap = {};
+    }
+  }
+
+  function saveMarkupsLocal() {
+    try {
+      localStorage.setItem(MARKUPS_STORE_KEY, JSON.stringify(markupsMap));
+    } catch (e) {
+      console.warn('ProjetosVistas: falha ao salvar marcações localmente', e);
+    }
+  }
+
+  function mergeMarkups(localObj, remoteObj) {
+    const merged = Object.assign({}, remoteObj || {});
+    Object.entries(localObj || {}).forEach(([k, v]) => {
+      if (!v) return;
+      const r = merged[k];
+      if (!r || String(v.updatedAt || '') >= String(r.updatedAt || '')) {
+        merged[k] = v;
+      }
+    });
+    return merged;
+  }
+
+  async function pullMarkupsRemote() {
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return;
+    try {
+      const rows = await supabaseRestRequest(`app_metadata?key=eq.${MARKUPS_META_KEY}&select=value`, {
+        method: 'GET',
+        queueOffline: false,
+        timeoutMs: 12000
+      });
+      const remoteVal = Array.isArray(rows) && rows[0]?.value?.markups ? rows[0].value.markups : null;
+      if (remoteVal && typeof remoteVal === 'object') {
+        markupsMap = mergeMarkups(markupsMap, remoteVal);
+        saveMarkupsLocal();
+        markupsLoadedRemote = true;
+        renderPranchaMarkups();
+      }
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao buscar marcações remotas:', e);
+    }
+  }
+
+  function scheduleMarkupsSync() {
+    saveMarkupsLocal();
+    if (markupsSyncTimer) clearTimeout(markupsSyncTimer);
+    markupsSyncTimer = setTimeout(async () => {
+      markupsSyncTimer = null;
+      if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return;
+      try {
+        const rows = await supabaseRestRequest(`app_metadata?key=eq.${MARKUPS_META_KEY}&select=value`, {
+          method: 'GET',
+          queueOffline: false,
+          timeoutMs: 12000
+        });
+        const remoteVal = Array.isArray(rows) && rows[0]?.value?.markups ? rows[0].value.markups : {};
+        markupsMap = mergeMarkups(markupsMap, remoteVal);
+        saveMarkupsLocal();
+        await supabaseRestRequest('app_metadata?on_conflict=key', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates' },
+          body: JSON.stringify({
+            key: MARKUPS_META_KEY,
+            value: {
+              version: 1,
+              updatedAt: new Date().toISOString(),
+              updatedBy: window.currentUser?.name || 'Operador',
+              markups: markupsMap
+            }
+          }),
+          queueOffline: false,
+          timeoutMs: 15000
+        });
+      } catch (e) {
+        console.warn('ProjetosVistas: falha ao sincronizar marcações no Supabase:', e);
+      }
+    }, 900);
+  }
+
+  loadMarkupsLocal();
+
+  /* ================= Persistência Local de PDFs Enviados (IndexedDB) ================= */
+  const CUSTOM_PDF_DB = 'obraflow_custom_pdfs_v1';
+  const CUSTOM_PDF_STORE = 'pdfs';
+
+  function openCustomPdfDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') { resolve(null); return; }
+      const req = indexedDB.open(CUSTOM_PDF_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(CUSTOM_PDF_STORE)) {
+          db.createObjectStore(CUSTOM_PDF_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function loadCustomDocsFromIdb() {
+    try {
+      const db = await openCustomPdfDb();
+      if (!db) return;
+      const rows = await new Promise((resolve, reject) => {
+        const tx = db.transaction(CUSTOM_PDF_STORE, 'readonly');
+        const req = tx.objectStore(CUSTOM_PDF_STORE).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+      const existingIds = new Set(customDocs.map(d => d.id));
+      for (const r of rows) {
+        if (!r || !r.id || existingIds.has(r.id)) continue;
+        const nm = String(r.code || r.file || '');
+        // Auto-classifica DF-SUP (Desenho de Fabricação = Caderno de Suportes) e DE-SUP (Desenho Executivo = Prancha de Suportes)
+        if (/DF[\s_-]*SUP/i.test(nm) && r.kind !== 'caderno-suporte') {
+          r.kind = 'caderno-suporte';
+          r.area = 'Caderno de Suportes';
+          saveCustomDocToIdb(r);
+        } else if (r.kind === 'prancha' && /suport|sup[-_ ]|fixa[cç]|hanger|apoio/i.test(nm)) {
+          r.kind = (r.pages > 1) ? 'caderno-suporte' : 'suporte';
+          r.area = r.kind === 'caderno-suporte' ? 'Caderno de Suportes' : 'Prancha de Suportes';
+          saveCustomDocToIdb(r);
+        }
+        customDocs.push(r);
+        if (r.dhId && r.dhCode) ensureDhInCatalog(r.dhId, r.dhCode);
+      }
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao ler PDFs salvos no navegador:', e);
+    }
+  }
+
+  async function saveCustomDocToIdb(docObj) {
+    try {
+      const db = await openCustomPdfDb();
+      if (!db) return;
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(CUSTOM_PDF_STORE, 'readwrite');
+        tx.objectStore(CUSTOM_PDF_STORE).put(docObj);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao salvar PDF no IndexedDB:', e);
+    }
+  }
+
+  async function deleteCustomDocFromIdb(docId) {
+    try {
+      const db = await openCustomPdfDb();
+      if (!db) return;
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(CUSTOM_PDF_STORE, 'readwrite');
+        tx.objectStore(CUSTOM_PDF_STORE).delete(docId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao excluir PDF do IndexedDB:', e);
+    }
+  }
+
+  function detectDhFromFilename(fileName) {
+    const s = String(fileName || '');
+    let m = s.match(/\bDH[\s_-]*0?(\d{1,2})\b/i);
+    if (!m) m = s.match(/-[123]\.0?(\d{1,2})(?:[\s_(.-]|$)/);
+    if (m) {
+      const num = parseInt(m[1], 10);
+      if (num >= 1 && num <= 20) {
+        const pad = String(num).padStart(2, '0');
+        return { id: `dh-${pad}`, dhCode: `DH ${pad}` };
+      }
+    }
+    return { id: activeDhId || 'dh-04', dhCode: getActiveDhCode() };
+  }
+
+  function parseUserDhInput(raw) {
+    const m = String(raw || '').match(/(\d{1,2})/);
+    if (!m) return null;
+    const num = parseInt(m[1], 10);
+    if (num < 1 || num > 30) return null;
+    const pad = String(num).padStart(2, '0');
+    return { id: `dh-${pad}`, dhCode: `DH ${pad}` };
+  }
+
+  function ensureDhInCatalog(dhId, dhCode) {
+    if (!catalog) catalog = { version: 1, dhs: [] };
+    if (!Array.isArray(catalog.dhs)) catalog.dhs = [];
+    if (catalog.dhs.some(d => d.id === dhId)) return;
+    catalog.dhs.push({
+      id: dhId,
+      dhCode,
+      label: `${dhCode} — Projetos Enviados`,
+      manifestUrl: null,
+      planta3dId: null,
+      pranchasCount: 0,
+      cadernosCount: 0
+    });
+    catalog.dhs.sort((a, b) => a.id.localeCompare(b.id, 'pt-BR', { numeric: true }));
+    const sel = $('pvDhSelect');
+    if (sel) {
+      sel.innerHTML = catalog.dhs.map(d =>
+        `<option value="${escHtml(d.id)}" ${d.id === activeDhId ? 'selected' : ''}>🏗️ ${escHtml(d.label)}</option>`
+      ).join('');
+    }
+  }
+
+  function matchesStatusFilter(stKey) {
+    if (pranchaStatusFilter === 'all') return true;
+    if (pranchaStatusFilter === 'installed') return stKey === 'installed' || stKey === 'installed-today';
+    return stKey === pranchaStatusFilter;
+  }
+
+  function matchesKindFilter(m) {
+    if (pranchaKindFilter === 'all') return true;
+    if (!m) return false;
+    if (pranchaKindFilter === 'cavalete') return m.kind === 'region';
+    if (pranchaKindFilter === 'spools') return !!m.linkedTag || !!m.isAutoTraced;
+    if (pranchaKindFilter === 'straight') {
+      if (m.linkedTag) return tagMatchesKindFilter(m.linkedTag);
+      return m.kind === 'pipe' && !m.hasTee && (!Array.isArray(m.points) || m.points.length <= 2);
+    }
+    if (pranchaKindFilter === 'derivation') {
+      if (m.linkedTag) return tagMatchesKindFilter(m.linkedTag);
+      return m.kind === 'pipe' && (!!m.hasTee || (Array.isArray(m.points) && m.points.length > 2) || !m.linkedTag);
+    }
+    return true;
+  }
+
+  const GEOM_CACHE_KEY = 'obraflow_spool_geom_cache_v4';
+  let cadernoGeomCache = {}; // tag -> 'straight' | 'derivation' (lido do BOM do Caderno de Fabricação)
+  let cadernoGeomScannedFiles = new Set();
+  try {
+    const rawGeom = localStorage.getItem(GEOM_CACHE_KEY);
+    if (rawGeom) cadernoGeomCache = JSON.parse(rawGeom) || {};
+  } catch (_) { cadernoGeomCache = {}; }
+
+  function saveGeomCache() {
+    try { localStorage.setItem(GEOM_CACHE_KEY, JSON.stringify(cadernoGeomCache)); } catch (_) { }
+  }
+
+  function parseDiameterInches(raw) {
+    if (!raw) return null;
+    const s = String(raw).toUpperCase().replace(',', '.');
+    const dn = s.match(/DN\s*(\d{2,3})/);
+    if (dn) {
+      const mm = parseInt(dn[1], 10);
+      return mm / 25.4;
+    }
+    const frac = s.match(/(\d+)[\s.\-]*1\/2/);
+    if (frac) return parseInt(frac[1], 10) + 0.5;
+    const num = s.match(/(\d+(?:\.\d+)?)/);
+    return num ? parseFloat(num[1]) : null;
+  }
+
+  async function scanCadernoForSpoolTypes(cad) {
+    if (!cad || isAnySupportMode()) return;
+    const fKey = cad.id + '::' + cad.file;
+    if (cadernoGeomScannedFiles.has(fKey)) return;
+    cadernoGeomScannedFiles.add(fKey);
+    try {
+      const pdfjs = await ensurePdfJs();
+      const src = cad.arrayBuffer ? { data: cad.arrayBuffer.slice(0) } : cad.file;
+      setBusy(`Lendo Retos (Anel) × Derivações/Fechamentos no caderno ${cad.code}…`);
+      const doc = await pdfjs.getDocument(src).promise;
+      // Conexões que caracterizam curva/redução/fechamento (NÃO inclui TEE MEC ou MEIA LUVA acoplados em tubos retos do anel)
+      const fittingDerivRe = /\b(CURVA|ELBOW|JOELHO|REDU[CÇ][AÃ]O|REDUCER|WELDOLET|SOCKOLET|DERIVA[CÇ][AÃ]O|LATERAL|RAMAL|FECHAMENTO|CAVALETE|T[EÊ]\s+(?:DE\s+)?(?:REDU|IGUAL|SOLD|90|RANH)|TEE\s+(?:RED|EQUAL|90|WELD))\b/i;
+      let count = 0;
+      for (let p = 1; p <= doc.numPages; p++) {
+        const page = await doc.getPage(p);
+        const tc = await page.getTextContent();
+        const text = (tc.items || []).map(i => i.str).join(' ').replace(/\s+/g, ' ');
+        const spMatch = text.match(/SPOOL\s*No\.?\s*:?\s*(\d{4})/i);
+        let tags = spMatch ? [spMatch[1]] : Array.from(new Set((text.match(/\b\d{4}\b/g) || []).filter(t => {
+          const n = parseInt(t, 10);
+          return !(n >= 2020 && n <= 2035) && t !== '9900' && t !== '3931';
+        })));
+        // Só classifica páginas de ficha individual (ignora capa e índice geral com > 6 TAGs)
+        if (!tags.length || tags.length > 6) continue;
+        // Separa tabela de TUBOS da tabela de CONEXÕES para ler o diâmetro do tubo principal sem confundir com saídas/bocais
+        const [tubSec = '', conSec = ''] = text.split(/CONEX[ÕO]ES/i);
+        const tubDiamMatch = tubSec.match(/(?:PONTA\s*RETA|SCH\s*\d+|TUBO[^"]*?|Ø)\s*(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)|(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)\s*(?:SCH|A53|API|CARBONO|PONTA)|DN\s*(\d{2,3})/i);
+        const mainDiamIn = tubDiamMatch
+          ? (tubDiamMatch[3] ? parseInt(tubDiamMatch[3], 10) / 25.4 : parseDiameterInches(tubDiamMatch[1] || tubDiamMatch[2]))
+          : null;
+        const typMatch = text.match(/T[ÍI]PICOS\s*=\s*(\d+)/i);
+        const isTypicalMulti = typMatch ? parseInt(typMatch[1], 10) >= 3 : false;
+        const isSmallBranch = mainDiamIn !== null && mainDiamIn <= 4.1; // <= 4" (2", 2 1/2", 3", 4") -> ramal/fechamento de máquina
+        const hasCurveOrRed = fittingDerivRe.test(conSec || text);
+        const kind = (isTypicalMulti || isSmallBranch || hasCurveOrRed) ? 'derivation' : 'straight';
+        for (const t of tags) {
+          cadernoGeomCache[normalizeTag(t)] = kind;
+          count++;
+        }
+      }
+      saveGeomCache();
+      try { await doc.destroy(); } catch (_) { }
+      setStatusMsg(`Caderno ${cad.code} analisado (${count} spools classificados entre Retos do Anel e Derivações/Fechamentos).`);
+      renderPranchaHotspots();
+      renderPranchaMarkups();
+      renderPranchaTagsPanel();
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao ler tipos no caderno:', e);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function ensurePranchaCadernosScanned() {
+    if (isAnySupportMode()) return;
+    if (pranchaKindFilter !== 'straight' && pranchaKindFilter !== 'derivation') return;
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const cadList = getCadernosList();
+    const toScan = [];
+    const seen = new Set();
+    const pushCad = (cad) => {
+      if (!cad || seen.has(cad.id)) return;
+      seen.add(cad.id);
+      toScan.push(cad);
+    };
+    if (curPrancha?.cadernoId) {
+      pushCad(cadList.find(c => c.id === curPrancha.cadernoId));
+    }
+    for (const t of pranchaTags) {
+      pushCad(findCadernoForTag(t.tag));
+    }
+    if (!toScan.length && cadList[0]) pushCad(cadList[0]);
+    for (const cad of toScan) {
+      await scanCadernoForSpoolTypes(cad);
+    }
+  }
+
+  function getSpoolGeomKind(tag) {
+    const tk = normalizeTag(tag);
+    const sp = findSpoolByTag(tag);
+    // 1) Se o usuário marcou explicitamente como Derivação ('branch') no Controle de Spools -> respeita!
+    if (sp && sp.type === 'branch') return 'derivation';
+    // 2) BOM (Lista de Materiais) do Caderno de Fabricação -> fonte exata de engenharia!
+    //    (Tem prioridade sobre sp.type === 'straight', pois o Controle de Spools define type='straight' por padrão em todos os spools.)
+    if (cadernoGeomCache[tk]) return cadernoGeomCache[tk];
+    // 3) Se o diâmetro cadastrado é <= 4" (fechamento de máquina / ramal de Fan Wall ou CRAH) -> derivação!
+    const diamIn = parseDiameterInches(sp?.diameter);
+    if (diamIn !== null && diamIn <= 4.1) return 'derivation';
+    // 4) Se a mesma TAG repete >= 3 vezes na mesma prancha (padrão de fechamento típico de Fan Wall / CRAH) -> derivação!
+    const occCount = pranchaTags.filter(t => normalizeTag(t.tag) === tk).length;
+    if (occCount >= 3) return 'derivation';
+    // 5) Fallback: descrição/notas (não usa sp.area para não confundir corredor de Fan Wall com derivação)
+    const txt = `${sp?.part || ''} ${sp?.notes || ''}`;
+    if (/deriv|curva|fechamento|ramal|drop/i.test(txt)) return 'derivation';
+    return 'straight';
+  }
+
+  function tagMatchesKindFilter(tag) {
+    if (pranchaKindFilter === 'all' || pranchaKindFilter === 'spools') return true;
+    if (pranchaKindFilter === 'cavalete') return false;
+    const geom = getSpoolGeomKind(tag);
+    return pranchaKindFilter === 'derivation' ? (geom === 'derivation') : (geom === 'straight');
+  }
+
+  function isSupportMode() {
+    return activeMode === 'suportes';
+  }
+
+  function isSupportCadernoMode() {
+    return activeMode === 'cadernos-suporte';
+  }
+
+  function isAnySupportMode() {
+    return activeMode === 'suportes' || activeMode === 'cadernos-suporte';
+  }
+
+  function isSheet2dMode() {
+    return activeMode === 'pranchas' || activeMode === 'suportes';
+  }
+
+  function isCadernoMode() {
+    return activeMode === 'cadernos' || activeMode === 'cadernos-suporte';
+  }
+
+  function getActivePranchaKey() {
+    return `${isSupportMode() ? 'sup::' : ''}${activeDhId}::${activePranchaId || 'none'}::p${pranchaPageNum}`;
+  }
+
+  function getActivePranchaMarkups() {
+    const key = getActivePranchaKey();
+    return Object.values(markupsMap).filter(m => m && !m.deleted && m.pranchaKey === key);
+  }
+
+  function getMarkupVisualStatusKey(m) {
+    if (!m) return 'not-started';
+    if (m.linkedTag) {
+      const sp = findSpoolByTag(m.linkedTag);
+      if (sp) return getVisualStatusKey(sp);
+    }
+    if (m.status === 'installed') {
+      const dt = extractDateYmd(m.statusDate || m.updatedAt);
+      return dt === todayLocalStr() ? 'installed-today' : 'installed';
+    }
+    return m.status || 'not-started';
+  }
+
+  function getSpoolsList() {
+    if (isAnySupportMode()) {
+      return typeof spoolSupportDb !== 'undefined' && Array.isArray(spoolSupportDb) ? spoolSupportDb : [];
+    }
+    return typeof spoolDb !== 'undefined' && Array.isArray(spoolDb) ? spoolDb : [];
+  }
+
+  function getActiveDhEntry() {
+    if (!catalog || !Array.isArray(catalog.dhs)) return null;
+    return catalog.dhs.find(d => d.id === activeDhId) || catalog.dhs[0] || null;
+  }
+
+  function getActiveDhCode() {
+    const entry = getActiveDhEntry();
+    return entry?.dhCode || 'DH 04';
+  }
+
+  function getActiveManifest() {
+    return manifests.get(activeDhId) || null;
+  }
+
+  function getPranchasList() {
+    const m = getActiveManifest();
+    const base = Array.isArray(m?.pranchas) ? m.pranchas : [];
+    const custom = customDocs.filter(d => d.kind === 'prancha' && d.dhId === activeDhId);
+    return [...base, ...custom];
+  }
+
+  function getSuportesList() {
+    const m = getActiveManifest();
+    const base = Array.isArray(m?.suportes) ? m.suportes : [];
+    const custom = customDocs.filter(d => d.kind === 'suporte' && d.dhId === activeDhId);
+    return [...base, ...custom];
+  }
+
+  function getActiveSheetList() {
+    return isSupportMode() ? getSuportesList() : getPranchasList();
+  }
+
+  function stripCopySuffix(code) {
+    return String(code || '').trim().replace(/(?:_|\s)*\(\d+\)\s*$/g, '').toUpperCase();
+  }
+
+  function getCadernosList() {
+    const m = getActiveManifest();
+    if (isAnySupportMode()) {
+      const base = Array.isArray(m?.cadernosSuporte) ? m.cadernosSuporte : [];
+      const baseCodes = new Set(base.map(c => stripCopySuffix(c.code)));
+      let custom = customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId);
+      if (!custom.length && !base.length) {
+        custom = customDocs.filter(d => d.kind === 'caderno-suporte');
+      }
+      custom = custom.filter(d => !baseCodes.has(stripCopySuffix(d.code)));
+      return [...base, ...custom];
+    }
+    const base = Array.isArray(m?.cadernos) ? m.cadernos : [];
+    const baseCodes = new Set(base.map(c => stripCopySuffix(c.code)));
+    const custom = customDocs.filter(d => d.kind === 'caderno' && d.dhId === activeDhId && !baseCodes.has(stripCopySuffix(d.code)));
+    return [...base, ...custom];
+  }
+
+  function findSpoolByTag(tag, dhCode = getActiveDhCode()) {
+    const norm = normalizeTag(tag);
+    if (!norm) return null;
+    const list = getSpoolsList();
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    // Busca exata ou sufixo (ex: "SP-1205" casa com "1205" ou "1205" exato)
+    const exact = list.filter(it => {
+      const n = normalizeTag(it.number);
+      return n === norm || n.endsWith('-' + norm) || n.endsWith('/' + norm) || n === ('SP' + norm);
+    });
+    if (!exact.length) return null;
+    const sameDh = exact.find(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
+    return sameDh || exact[0];
+  }
+
+  function ensureSpoolForTag(tag, areaName = '', dhCode = getActiveDhCode()) {
+    let existing = findSpoolByTag(tag, dhCode);
+    if (existing) return existing;
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+
+    if (isAnySupportMode()) {
+      if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) return null;
+      const newSup = {
+        id: 'support-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+        kind: 'support',
+        number: String(tag).trim(),
+        dh: dhNorm,
+        area: typeof normalizeSector === 'function' ? normalizeSector(areaName || 'Suportes') : (areaName || 'Suportes'),
+        sectorName: areaName || 'Projeto de Suportes',
+        supportType: 'fixed',
+        status: 'not-started',
+        notes: `Cadastrado via Prancha de Suportes (${dhNorm})`,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      spoolSupportDb.push(newSup);
+      if (typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+      return newSup;
+    }
+
+    if (typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return null;
+    const newItem = {
+      id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+      number: String(tag).trim(),
+      part: '',
+      dh: dhNorm,
+      area: areaName || 'Projeto Hidráulico',
+      sectorName: areaName || 'Projeto Hidráulico',
+      diameter: '',
+      lengthMeters: null,
+      status: 'not-started',
+      notes: `Cadastrado via Prancha (${dhNorm})`,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    spoolDb.push(newItem);
+    if (typeof spoolSaveAll === 'function') spoolSaveAll(spoolDb);
+    return newItem;
+  }
+
+  function applyStatusToTag(tag, newStatus, areaName = '') {
+    const item = ensureSpoolForTag(tag, areaName);
+    if (!item) {
+      if (typeof toast === 'function') toast('Não foi possível acessar o controle.', true);
+      return;
+    }
+    const isPrevInstalled = newStatus === 'installed-prev';
+    const isTodayInstalled = newStatus === 'installed-today';
+    const dbStatus = (isPrevInstalled || isTodayInstalled) ? 'installed' : newStatus;
+    const targetDate = isPrevInstalled ? yesterdayLocalStr() : todayLocalStr();
+
+    if (isAnySupportMode()) {
+      const now = new Date().toISOString();
+      item.status = dbStatus;
+      item.updatedAt = now;
+      if (dbStatus === 'installed') {
+        item.installedDate = targetDate;
+        item.installedAt = now;
+        item.statusDate = targetDate;
+      } else if (dbStatus === 'received') {
+        item.receivedDate = todayLocalStr();
+        item.receivedAt = now;
+        item.installedDate = '';
+      } else if (dbStatus === 'not-started') {
+        item.installedDate = '';
+        item.receivedDate = '';
+      }
+      if (typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+      if (typeof renderSpools === 'function') renderSpools();
+      refreshSpoolVisuals();
+      return;
+    }
+
+    if (newStatus === 'rejected') {
+      if (typeof spoolPromptRejectItem === 'function') spoolPromptRejectItem(item.id);
+      return;
+    }
+    if (newStatus === 'returned') {
+      if (typeof spoolPromptReturnItem === 'function') spoolPromptReturnItem(item.id);
+      return;
+    }
+
+    if (typeof spoolSetItemStatus === 'function') {
+      spoolSetItemStatus(item.id, dbStatus);
+    } else {
+      item.status = dbStatus;
+      item.updatedAt = new Date().toISOString();
+    }
+    if (dbStatus === 'installed') {
+      const liveItem = (typeof spoolDb !== 'undefined' && Array.isArray(spoolDb))
+        ? (spoolDb.find(s => s.id === item.id) || item)
+        : item;
+      liveItem.installedDate = targetDate;
+      liveItem.statusDate = targetDate;
+      if (isPrevInstalled && liveItem.receivedDate === todayLocalStr()) {
+        liveItem.receivedDate = targetDate;
+      }
+      if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb);
+      if (typeof renderSpools === 'function') renderSpools();
+    }
+    // Se já houver marcação manual de tubo vinculada a esta TAG, sincroniza o status dela (sem traçar tubos automaticamente)
+    if (activeMode === 'pranchas') {
+      const key = getActivePranchaKey();
+      const tk = normalizeTag(tag);
+      let changed = false;
+      Object.values(markupsMap).forEach(m => {
+        if (m && !m.deleted && m.pranchaKey === key && m.kind === 'pipe' && normalizeTag(m.linkedTag) === tk) {
+          if (dbStatus === 'not-started') {
+            m.deleted = true;
+          } else {
+            m.status = dbStatus;
+            m.statusDate = targetDate;
+          }
+          m.updatedAt = new Date().toISOString();
+          changed = true;
+        }
+      });
+      if (changed) scheduleMarkupsSync();
+    }
+    refreshSpoolVisuals();
+  }
+
+  function extractDocGroupKey(code) {
+    // Extrai chave compartilhada entre prancha DE-SUP-PC13124-0803-3.04 e caderno DF-SUP-PC13124-0803-3.04
+    const m = String(code || '').toUpperCase().match(/(\d{4}-\d\.\d{2})/);
+    return m ? m[1] : '';
+  }
+
+  function getAllSupportCadernosPrioritized(preferredPrancha = null) {
+    const all = [];
+    const seen = new Set();
+    const pushUnique = (c, dhIdFallback = activeDhId) => {
+      if (!c || !c.id || seen.has(c.id)) return;
+      seen.add(c.id);
+      all.push({ ...c, dhId: c.dhId || dhIdFallback });
+    };
+
+    const curManifest = getActiveManifest();
+    (Array.isArray(curManifest?.cadernosSuporte) ? curManifest.cadernosSuporte : []).forEach(c => pushUnique(c, activeDhId));
+    for (const [dhId, m] of manifests.entries()) {
+      if (dhId === activeDhId) continue;
+      (Array.isArray(m?.cadernosSuporte) ? m.cadernosSuporte : []).forEach(c => pushUnique(c, dhId));
+    }
+    const baseCodes = new Set(all.map(c => stripCopySuffix(c.code)));
+    customDocs
+      .filter(d => d.kind === 'caderno-suporte')
+      .forEach(c => {
+        if (!baseCodes.has(stripCopySuffix(c.code))) pushUnique(c, c.dhId || activeDhId);
+      });
+
+    const prefKey = extractDocGroupKey(preferredPrancha?.code || '');
+    const prefDh = preferredPrancha?.dhId || activeDhId;
+    return all.sort((a, b) => {
+      const aMatch = prefKey && extractDocGroupKey(a.code) === prefKey ? 2 : 0;
+      const bMatch = prefKey && extractDocGroupKey(b.code) === prefKey ? 2 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      const aDh = a.dhId === prefDh ? 1 : 0;
+      const bDh = b.dhId === prefDh ? 1 : 0;
+      return bDh - aDh;
+    });
+  }
+
+  function findCadernoForTag(tag) {
+    const cadernos = getCadernosList();
+    if (isAnySupportMode()) {
+      const baseCode = normalizeSupportCode(String(tag || '').replace(/\s*#\d+$/, ''));
+      const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId) || null;
+      const prioritized = getAllSupportCadernosPrioritized(curPrancha);
+      if (!prioritized.length) return cadernos[0] || null;
+      const cached = supportInfoCache.get(baseCode);
+      if (cached?.cadernoId) {
+        const exact = prioritized.find(c => c.id === cached.cadernoId);
+        if (exact) return exact;
+      }
+      return prioritized[0];
+    }
+    if (!cadernos.length) return null;
+    const num = parseInt(String(tag).replace(/\D/g, ''), 10);
+    if (Number.isFinite(num)) {
+      const match = cadernos.find(c =>
+        Array.isArray(c.tagRanges) && c.tagRanges.some(([min, max]) => num >= min && num <= max)
+      );
+      if (match) return match;
+    }
+    const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+    if (curPrancha?.cadernoId) {
+      return cadernos.find(c => c.id === curPrancha.cadernoId) || cadernos[0];
+    }
+    return cadernos[0];
+  }
+
+  function findPranchaForTag(tag) {
+    const num = parseInt(String(tag).replace(/\D/g, ''), 10);
+    const pranchas = getPranchasList();
+    if (!pranchas.length) return null;
+    if (Number.isFinite(num)) {
+      const match = pranchas.find(p =>
+        Array.isArray(p.tagRanges) && p.tagRanges.some(([min, max]) => num >= min && num <= max)
+      );
+      if (match) return match;
+    }
+    const curCad = getCadernosList().find(c => c.id === activeCadernoId);
+    if (curCad?.pranchaId) {
+      return pranchas.find(p => p.id === curCad.pranchaId) || pranchas[0];
+    }
+    return pranchas[0];
+  }
+
+  /* ================= Carregamento de pdf.js e Catálogo ================= */
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('Falha ao carregar biblioteca PDF: ' + src));
+      document.head.appendChild(s);
+    });
+  }
+
+  async function ensurePdfJs() {
+    if (window.pdfjsLib) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+      return window.pdfjsLib;
+    }
+    if (!pdfjsPromise) {
+      pdfjsPromise = loadScript(PDFJS_CDN).then(() => {
+        if (!window.pdfjsLib) throw new Error('pdf.js indisponível');
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+        return window.pdfjsLib;
+      });
+    }
+    try {
+      return await pdfjsPromise;
+    } catch (e) {
+      pdfjsPromise = null;
+      throw e;
+    }
+  }
+
+  async function ensureCatalog() {
+    if (catalog) return catalog;
+    try {
+      const r = await fetch(CATALOG_URL, { cache: 'no-cache' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      catalog = await r.json();
+    } catch (e) {
+      console.warn('ProjetosVistas: falha ao carregar catalog.json', e);
+      catalog = {
+        version: 1,
+        dhs: [
+          { id: 'dh-04', dhCode: 'DH 04', label: 'DH 04 — Setor 04', manifestUrl: './assets/projetos/dh-04/manifest.json', planta3dId: null },
+          { id: 'dh-07', dhCode: 'DH 07', label: 'DH 07 — Maquete 3D', manifestUrl: null, planta3dId: 'dh-07' }
+        ]
+      };
+    }
+    return catalog;
+  }
+
+  async function ensureManifest(dhId) {
+    if (manifests.has(dhId)) return manifests.get(dhId);
+    const entry = catalog?.dhs?.find(d => d.id === dhId);
+    if (!entry || !entry.manifestUrl) return null;
+    try {
+      const r = await fetch(entry.manifestUrl, { cache: 'no-cache' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      manifests.set(dhId, data);
+      return data;
+    } catch (e) {
+      console.warn('ProjetosVistas: falha ao carregar manifesto de', dhId, e);
+      return null;
+    }
+  }
+
+  function setBusy(text) {
+    const el = $('pvBusy');
+    if (!el) return;
+    el.hidden = !text;
+    const lbl = $('pvBusyTxt');
+    if (lbl && text) lbl.textContent = text;
+  }
+
+  function setStatusMsg(text) {
+    const el = $('pvMsg');
+    if (el) el.textContent = text || '';
+  }
+
+  /* ================= Motor de Prancha Vetorial + Hotspots de TAG ================= */
+  async function loadPrancha(pranchaId, autoFocusTag = null) {
+    const list = getActiveSheetList();
+    const prancha = list.find(p => p.id === pranchaId) || list[0];
+    if (!prancha) {
+      renderEmptyPranchaState();
+      return;
+    }
+    activePranchaId = prancha.id;
+    pranchaSelectedTag = null;
+    pranchaActiveVistaId = 'geral';
+    renderPranchaSidebarList();
+    renderVistasBar(prancha);
+
+    const token = ++pranchaRenderToken;
+    setBusy(`Carregando prancha ${prancha.code}…`);
+    setStatusMsg(`Abrindo ${prancha.code} (${prancha.pavimento})…`);
+
+    try {
+      const pdfjs = await ensurePdfJs();
+      const src = prancha.arrayBuffer ? { data: prancha.arrayBuffer.slice(0) } : prancha.file;
+      const doc = await pdfjs.getDocument(src).promise;
+      if (token !== pranchaRenderToken) return;
+
+      pranchaPdfDoc = doc;
+      pranchaNumPages = doc.numPages;
+      pranchaPageNum = 1;
+
+      // Se um PDF de suporte enviado tem mais de 1 página, ele é um Caderno de Suportes -> move automaticamente para 📋 Cadernos Suportes!
+      if (isSupportMode() && pranchaNumPages > 1 && String(prancha.id || '').startsWith('custom-')) {
+        prancha.kind = 'caderno-suporte';
+        prancha.pages = pranchaNumPages;
+        prancha.area = 'Caderno de Suportes';
+        await saveCustomDocToIdb(prancha);
+        updateManagePdfsBadge();
+        activeMode = 'cadernos-suporte';
+        activeCadernoId = prancha.id;
+        safeLocalSet('obraflow_proj_mode_v1', activeMode);
+        renderShellBody(true);
+        await loadCaderno(prancha.id);
+        if (typeof toast === 'function') toast(`"${prancha.code}" (${pranchaNumPages} pág.) movido automaticamente para 📋 Cadernos Suportes!`);
+        return;
+      }
+
+
+      // Se um PDF de suporte enviado tem mais de 1 página, ele é um Caderno de Suportes -> move automaticamente para 📋 Cadernos Suportes!
+      if (isSupportMode() && pranchaNumPages > 1 && String(prancha.id || '').startsWith('custom-')) {
+        prancha.kind = 'caderno-suporte';
+        prancha.pages = pranchaNumPages;
+        prancha.area = 'Caderno de Suportes';
+        await saveCustomDocToIdb(prancha);
+        updateManagePdfsBadge();
+        activeMode = 'cadernos-suporte';
+        activeCadernoId = prancha.id;
+        safeLocalSet('obraflow_proj_mode_v1', activeMode);
+        renderShellBody(true);
+        await loadCaderno(prancha.id);
+        if (typeof toast === 'function') toast(`"${prancha.code}" (${pranchaNumPages} pág.) movido automaticamente para 📋 Cadernos Suportes!`);
+        return;
+      }
+
+      await renderPranchaPage(prancha, token);
+
+      if (autoFocusTag) {
+        focusTagOnPrancha(autoFocusTag);
+      }
+    } catch (e) {
+      console.error('ProjetosVistas: erro ao abrir prancha', e);
+      setStatusMsg('⚠ Erro ao abrir prancha PDF: ' + (e.message || e));
+    } finally {
+      if (token === pranchaRenderToken) setBusy('');
+    }
+  }
+
+  async function renderPranchaPage(prancha, token) {
+    if (!pranchaPdfDoc) return;
+    const canvas = $('pvCanvas');
+    const stage = $('pvStage');
+    const viewportEl = $('pvViewport');
+    if (!canvas || !stage || !viewportEl) return;
+
+    const page = await pranchaPdfDoc.getPage(pranchaPageNum);
+    if (token !== pranchaRenderToken) return;
+    pranchaPdfPage = page;
+    cachedCanvasPixels = null;
+
+    // Renderiza base nítida (3200px) para detecção precisa de flanges/acoplamentos e pan/zoom 60fps
+    const vp1 = page.getViewport({ scale: 1 });
+    const targetMaxPx = 3200;
+    const renderScale = targetMaxPx / Math.max(vp1.width, vp1.height);
+    pranchaBaseScale = renderScale;
+    const vp = page.getViewport({ scale: renderScale });
+
+    canvas.width = Math.round(vp.width);
+    canvas.height = Math.round(vp.height);
+    pranchaBaseW = canvas.width;
+    pranchaBaseH = canvas.height;
+    stage.style.width = pranchaBaseW + 'px';
+    stage.style.height = pranchaBaseH + 'px';
+    const hw = $('pvHotspotsWrap');
+    if (hw) {
+      hw.style.width = pranchaBaseW + 'px';
+      hw.style.height = pranchaBaseH + 'px';
+    }
+
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    if (token !== pranchaRenderToken) return;
+
+    // Extrai todos os textos vetoriais da prancha e identifica TAGs de spool automaticamente
+    const textContent = await page.getTextContent();
+    if (token !== pranchaRenderToken) return;
+
+    extractTagsAndHeadingsFromText(textContent, vp, prancha);
+    renderPranchaHotspots();
+    renderPranchaMarkups();
+    renderPranchaTagsPanel();
+    ensurePranchaCadernosScanned();
+    fitPranchaToViewport();
+
+    setStatusMsg(`${prancha.code} · ${pranchaTags.length} TAGs · 🔵 Azul = Instalado Hoje · 🟢 Verde = Instalado Anterior · Use 🖍️ Marcar Tubo ou ⬜ Cavalete para pintar trechos.`);
+  }
+
+  function clearHiResOverlay() {
+    if (hiResTimer) { clearTimeout(hiResTimer); hiResTimer = null; }
+    if (hiResRenderTask) {
+      try { hiResRenderTask.cancel(); } catch (_) { }
+      hiResRenderTask = null;
+    }
+    const hi = $('pvHiResCanvas');
+    if (hi) hi.style.opacity = '0';
+  }
+
+  function scheduleHiResViewportRender() {
+    clearHiResOverlay();
+    if (!pranchaPdfPage || !isSheet2dMode()) return;
+    // Só precisa do overlay HD quando o zoom ultrapassa a resolução do canvas base
+    if (pranchaZoom <= 0.95) return;
+    hiResTimer = setTimeout(() => {
+      hiResTimer = null;
+      renderHiResViewportTile();
+    }, 150);
+  }
+
+  async function renderHiResViewportTile() {
+    const vpEl = $('pvViewport');
+    const hi = $('pvHiResCanvas');
+    if (!vpEl || !hi || !pranchaPdfPage) return;
+
+    const myToken = ++hiResToken;
+    const vw = Math.max(100, vpEl.clientWidth);
+    const vh = Math.max(100, vpEl.clientHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Escala vetorial real do PDF na tela atual
+    const effectiveScale = pranchaBaseScale * pranchaZoom * dpr;
+    const vp = pranchaPdfPage.getViewport({ scale: effectiveScale });
+
+    hi.width = Math.round(vw * dpr);
+    hi.height = Math.round(vh * dpr);
+    hi.style.width = vw + 'px';
+    hi.style.height = vh + 'px';
+
+    const ctx = hi.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(0, 0, hi.width, hi.height);
+
+    // Fundo branco apenas na área da folha
+    const sheetX = pranchaPanX * dpr;
+    const sheetY = pranchaPanY * dpr;
+    const sheetW = pranchaBaseW * pranchaZoom * dpr;
+    const sheetH = pranchaBaseH * pranchaZoom * dpr;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(sheetX, sheetY, sheetW, sheetH);
+
+    try {
+      hiResRenderTask = pranchaPdfPage.render({
+        canvasContext: ctx,
+        viewport: vp,
+        transform: [1, 0, 0, 1, sheetX, sheetY]
+      });
+      await hiResRenderTask.promise;
+      hiResRenderTask = null;
+      if (myToken === hiResToken) {
+        hi.style.opacity = '1';
+      }
+    } catch (e) {
+      if (e?.name !== 'RenderingCancelledException') {
+        console.warn('ProjetosVistas: hi-res render aviso:', e);
+      }
+    }
+  }
+
+  const SUPPORT_TAG_RE = /\b(?:ST|SUP|SM|SF|SG|SA|SH|SP)-?\d{2,5}[A-Z]?\b/gi;
+
+  function normalizeSupportCode(raw) {
+    const up = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+    const m = up.match(/^([A-Z]{2,3})-?(\d{2,5}[A-Z]?)$/);
+    return m ? `${m[1]}-${m[2]}` : up;
+  }
+
+  function extractTagsAndHeadingsFromText(textContent, vp, prancha) {
+    pranchaTags = [];
+    pranchaTextItems = [];
+    const seenPositions = [];
+    const supportMode = isSupportMode();
+
+    const ranges = Array.isArray(prancha?.tagRanges) ? prancha.tagRanges : null;
+    const isLikelySpoolTag = (txt) => {
+      if (!/^\d{4}$/.test(txt)) return false;
+      const n = parseInt(txt, 10);
+      // Ignora anos comuns de legenda (2020..2030) e escalas/cotas improváveis quando fora das faixas
+      if (n >= 2020 && n <= 2035) return false;
+      if (ranges && ranges.length) {
+        return ranges.some(([min, max]) => n >= min && n <= max);
+      }
+      return n >= 100 && n <= 9999;
+    };
+
+    for (const item of textContent.items || []) {
+      const raw = String(item.str || '').trim();
+      if (!raw) continue;
+      // Converte coordenada PDF para caixa exata no viewport (suporta texto horizontal 0° e vertical ±90° "em pé"!)
+      const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
+      const runLen = Math.hypot(tx[0], tx[1]) || 1;
+      const ascLen = Math.hypot(tx[2], tx[3]) || runLen;
+      const bx = tx[0] / runLen, by = tx[1] / runLen;
+      const ax = tx[2] / ascLen, ay = tx[3] / ascLen;
+      const fontH = ascLen;
+      const wPx = Math.max(fontH * 1.6, (item.width || 10) * (vp.scale || 1));
+      const isVertical = Math.abs(by) > Math.abs(bx);
+
+      const x0 = tx[4], y0 = tx[5];
+      const x1 = x0 + bx * wPx, y1 = y0 + by * wPx;
+      const x2 = x0 + ax * fontH, y2 = y0 + ay * fontH;
+      const x3 = x1 + ax * fontH, y3 = y1 + ay * fontH;
+      const minX = Math.min(x0, x1, x2, x3), maxX = Math.max(x0, x1, x2, x3);
+      const minY = Math.min(y0, y1, y2, y3), maxY = Math.max(y0, y1, y2, y3);
+
+      const xPct = ((minX + maxX) * 0.5) / vp.width;
+      const yPct = ((minY + maxY) * 0.5) / vp.height;
+      const wPct = Math.max(0.004, Math.min(0.08, ((maxX - minX) * 1.15) / vp.width));
+      const hPct = Math.max(0.004, Math.min(0.08, ((maxY - minY) * 1.15) / vp.height));
+
+      if (xPct < 0 || xPct > 1 || yPct < 0 || yPct > 1) continue;
+
+      // Ignora a região do carimbo (canto inferior direito x > 0.80 e y > 0.84)
+      if (xPct > 0.80 && yPct > 0.84) continue;
+
+      // Guarda títulos de vistas para busca inteligente de Cortes/Shafts/Fechamentos (fora do carimbo)
+      if (raw.length >= 3 && /(CORTE|SHAFT|BY\s*PASS|FAN\s*WALL|CRAH|CDU|PLANTA|FECHAMENTO|CORREDOR|SUPER\s*CORE|CAG|ANEL)/i.test(raw)) {
+        pranchaTextItems.push({ str: raw.toUpperCase(), xPct, yPct });
+      }
+
+      if (supportMode) {
+        // Modo Suportes: detecta códigos como ST-0011, ST-0138, ST-0025, SUP-001 (horizontal ou vertical!)
+        const matches = raw.match(SUPPORT_TAG_RE);
+        if (!matches || !matches.length) continue;
+        matches.forEach((m, idx) => {
+          const code = normalizeSupportCode(m);
+          const segW = isVertical ? wPct : (wPct / Math.max(1, matches.length));
+          const segH = isVertical ? (hPct / Math.max(1, matches.length)) : hPct;
+          const tokXPct = (!isVertical && matches.length > 1) ? Math.min(0.99, xPct - wPct * 0.5 + segW * (idx + 0.5)) : xPct;
+          const tokYPct = (isVertical && matches.length > 1) ? Math.min(0.99, yPct - hPct * 0.5 + segH * (idx + 0.5)) : yPct;
+          const dup = seenPositions.some(p => p.baseTag === code && Math.hypot(p.xPct - tokXPct, p.yPct - tokYPct) < 0.006);
+          if (dup) return;
+          seenPositions.push({ baseTag: code, xPct: tokXPct, yPct: tokYPct });
+          pranchaTags.push({
+            tag: code,
+            baseTag: code,
+            xPct: tokXPct,
+            yPct: tokYPct,
+            wPct: Math.max(0.004, segW),
+            hPct: Math.max(0.004, segH),
+            raw
+          });
+        });
+        continue;
+      }
+
+      // Modo Tubos/Spools: detecta TAGs de 4 dígitos (ignorando cotas com vírgula/ponto como 5,183 ou 1.900)
+      const tokens = raw.split(/\s+/);
+      tokens.forEach((tok, idx) => {
+        if (/[.,]/.test(tok)) return;
+        const clean = tok.replace(/[^0-9]/g, '');
+        if (!isLikelySpoolTag(clean)) return;
+        const tokW = wPct / Math.max(1, tokens.length);
+        const tokXPct = tokens.length > 1 ? Math.min(0.99, xPct - wPct * 0.5 + tokW * (idx + 0.5)) : xPct;
+        // Deduplica etiquetas muito próximas com o mesmo número
+        const dup = seenPositions.some(p => p.tag === clean && Math.hypot(p.xPct - tokXPct, p.yPct - yPct) < 0.008);
+        if (dup) return;
+        seenPositions.push({ tag: clean, xPct: tokXPct, yPct });
+        pranchaTags.push({
+          tag: clean,
+          baseTag: clean,
+          xPct: tokXPct,
+          yPct,
+          wPct: Math.max(0.006, tokW),
+          hPct,
+          raw
+        });
+      });
+    }
+
+    // Em Pranchas de Suportes, o mesmo tipo (ex.: ST-0012) repete várias vezes -> numera cada suporte individualmente (#1, #2, #3...)
+    // para que você consiga marcar CADA suporte individualmente na prancha!
+    if (supportMode && pranchaTags.length) {
+      const counts = new Map();
+      pranchaTags.forEach(t => counts.set(t.baseTag, (counts.get(t.baseTag) || 0) + 1));
+      // Ordena da esquerda para direita / cima para baixo para numeração estável
+      pranchaTags.sort((a, b) => (Math.round(a.yPct * 40) - Math.round(b.yPct * 40)) || (a.xPct - b.xPct));
+      const running = new Map();
+      pranchaTags.forEach(t => {
+        if ((counts.get(t.baseTag) || 0) > 1) {
+          const seq = (running.get(t.baseTag) || 0) + 1;
+          running.set(t.baseTag, seq);
+          t.tag = `${t.baseTag} #${seq}`;
+        }
+      });
+    }
+  }
+
+  function renderPranchaHotspots() {
+    const layer = $('pvHotspots');
+    if (!layer) return;
+    if (!pranchaShowHotspots) {
+      layer.innerHTML = '';
+      return;
+    }
+
+    const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+    const areaName = curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '';
+
+    const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all';
+    layer.className = 'pv-hotspots mode-' + pranchaTagStyle + (hasFilter ? ' has-filter' : '');
+    layer.innerHTML = pranchaTags.map((t, idx) => {
+      const sp = findSpoolByTag(t.tag);
+      const stKey = getVisualStatusKey(sp);
+      const visible = !hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(t.tag));
+      if (!visible) {
+        // Oculta visualmente o quadradinho/TAG desenhado no PDF para itens fora do filtro ativo
+        const maskW = Math.min(0.11, (t.wPct || 0.012) * 1.45);
+        const maskH = Math.min(0.11, (t.hPct || 0.009) * 1.80);
+        const maskStyle = `left:${(t.xPct * 100).toFixed(3)}%;top:${(t.yPct * 100).toFixed(3)}%;width:${(maskW * 100).toFixed(3)}%;height:${(maskH * 100).toFixed(3)}%;`;
+        return `<span class="pv-hotspot-mask" aria-hidden="true" style="${maskStyle}"></span>`;
+      }
+      const st = STATUS_META[stKey] || STATUS_META['not-started'];
+      const isSelected = pranchaSelectedTag === t.tag;
+      const boxStyle = pranchaTagStyle === 'clean'
+        ? `left:${(t.xPct * 100).toFixed(3)}%;top:${(t.yPct * 100).toFixed(3)}%;width:${((t.wPct || 0.012) * 100).toFixed(3)}%;height:${((t.hPct || 0.009) * 100).toFixed(3)}%;--pv-c:${st.css};--pv-bg:${st.bg};--pv-bd:${st.border};`
+        : `left:${(t.xPct * 100).toFixed(3)}%;top:${(t.yPct * 100).toFixed(3)}%;--pv-c:${st.css};--pv-bg:${st.bg};--pv-bd:${st.border};`;
+      const innerTxt = pranchaTagStyle === 'clean' ? '' : escHtml(t.tag);
+      return `<button type="button" class="pv-hotspot ${pranchaTagStyle === 'clean' ? 'is-clean' : 'is-pill'} ${hasFilter ? 'is-filter-match' : ''} ${isSelected ? 'is-selected' : ''} st-${stKey}" data-pv-tag="${escHtml(t.tag)}" data-pv-idx="${idx}" style="${boxStyle}" title="TAG ${escHtml(t.tag)} · ${st.label}">${innerTxt}</button>`;
+    }).join('');
+
+    layer.querySelectorAll('.pv-hotspot').forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const tag = btn.dataset.pvTag;
+        onPranchaTagClick(tag, areaName);
+      };
+    });
+  }
+
+  function onPranchaTagClick(tag, areaName = '') {
+    pranchaSelectedTag = tag;
+    if (pranchaMarkMode) {
+      applyStatusToTag(tag, pranchaMarkStatus, areaName);
+      const stKey = pranchaMarkStatus === 'installed-prev' ? 'installed' : pranchaMarkStatus;
+      const st = STATUS_META[stKey] || STATUS_META['not-started'];
+      setStatusMsg(`TAG ${tag} marcada como ${st.icon} ${pranchaMarkStatus === 'installed-prev' ? 'Instalado (Anterior)' : st.label}.`);
+      showTagInspectorCard(tag, areaName);
+      return;
+    }
+    renderPranchaHotspots();
+    renderPranchaTagsPanel();
+    showTagInspectorCard(tag, areaName);
+  }
+
+  function renderSupportTechHtml(info, sp) {
+    const diameter = info?.diameter || sp?.diameter || '';
+    const structure = Array.isArray(info?.structure) && info.structure.length
+      ? info.structure.join(', ')
+      : (sp?.structure || '');
+    const fixation = Array.isArray(info?.fixation) && info.fixation.length
+      ? info.fixation.join(', ')
+      : (sp?.fixation || '');
+    const envs = Array.isArray(info?.environments) && info.environments.length
+      ? info.environments.map(e => `${e.ambiente} (${e.qty})`).join(' · ')
+      : '';
+    const cadLabel = info?.cadernoCode
+      ? `${info.cadernoCode} · Pág. ${info.page}${info.numPages ? `/${info.numPages}` : ''}`
+      : (sp?.cadernoCode ? `${sp.cadernoCode}${sp.cadernoPage ? ` · Pág. ${sp.cadernoPage}` : ''}` : '');
+    const heightNote = info?.heightNote || sp?.heightNote || '';
+
+    if (!diameter && !structure && !fixation && !envs && !cadLabel && !heightNote) {
+      return '';
+    }
+    return `
+      <div class="pv-sup-tech-title">📋 Informações do Caderno</div>
+      <dl class="pv-card-dl pv-sup-tech-dl">
+        ${cadLabel ? `<dt>Caderno</dt><dd>${escHtml(cadLabel)}</dd>` : ''}
+        ${diameter ? `<dt>Tubo (Ø)</dt><dd>${escHtml(diameter)}</dd>` : ''}
+        ${structure ? `<dt>Estrutura</dt><dd>${escHtml(structure)}</dd>` : ''}
+        ${fixation ? `<dt>Fixação</dt><dd>${escHtml(fixation)}</dd>` : ''}
+        ${envs ? `<dt>Qtd. Projeto</dt><dd>${escHtml(envs)}${info?.totalQty ? ` (Total: ${info.totalQty})` : ''}</dd>` : ''}
+        ${heightNote ? `<dt>Altura / Nota</dt><dd>${escHtml(heightNote)}</dd>` : ''}
+      </dl>
+    `;
+  }
+
+  function showTagInspectorCard(tag, areaName = '') {
+    const card = $('pvTagCard');
+    if (!card) return;
+    const sp = findSpoolByTag(tag);
+    const stKey = getVisualStatusKey(sp);
+    const st = STATUS_META[stKey] || STATUS_META['not-started'];
+    const dhCode = getActiveDhCode();
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const caderno = findCadernoForTag(tag);
+    const isSup = isSupportMode();
+    const baseCode = normalizeSupportCode(String(tag).replace(/\s*#\d+$/, ''));
+    const sameTypeItems = isSup
+      ? pranchaTags.filter(t => normalizeSupportCode(t.baseTag || String(t.tag).replace(/\s*#\d+$/, '')) === baseCode)
+      : [];
+    const sameTypeCount = sameTypeItems.length;
+    const sameTypeInstalled = isSup
+      ? sameTypeItems.filter(t => {
+        const rec = findSpoolByTag(t.tag);
+        return rec && rec.status === 'installed';
+      }).length
+      : 0;
+    const cachedSupInfo = isSup ? supportInfoCache.get(baseCode) : null;
+    const techHtml = isSup ? renderSupportTechHtml(cachedSupInfo, sp) : '';
+    const hasSupportCadernos = isSup && getAllSupportCadernosPrioritized(curPrancha).length > 0;
+    const targetPage = cachedSupInfo?.page || sp?.cadernoPage || null;
+    const len = !isSup && sp && typeof spoolLengthMeters === 'function' ? spoolLengthMeters(sp) : (sp?.lengthMeters || null);
+    const sector = sp && typeof spoolSectorDisplayName === 'function'
+      ? spoolSectorDisplayName(sp)
+      : (sp?.sectorName || sp?.area || areaName || curPrancha?.area || '—');
+
+    card.innerHTML = `
+      <div class="pv-card-head">
+        <div>
+          <span class="pv-st-badge" style="background:${st.bg};color:${st.css};border-color:${st.border};">${st.icon} ${st.label}</span>
+          <h3>${isSup ? '🔩 Suporte' : '🧵 Spool TAG'} ${escHtml(tag)}</h3>
+        </div>
+        <button type="button" class="pv-card-x" id="pvTagCardClose" aria-label="Fechar">×</button>
+      </div>
+      <dl class="pv-card-dl">
+        <dt>DH</dt><dd>${escHtml(dhCode)}</dd>
+        ${isSup ? `<dt>Tipo no Caderno</dt><dd><b>${escHtml(baseCode)}</b> (${sameTypeCount} un. na prancha · ${sameTypeInstalled} inst.)</dd>` : ''}
+        ${isSup && sp?.supportType ? `<dt>Fixação Tipo</dt><dd>${sp.supportType === 'movable' ? '↔️ Móvel' : '🔒 Fixo'}</dd>` : ''}
+        <dt>Área / Setor</dt><dd>${escHtml(sector)}</dd>
+        ${!isSup && sp?.diameter ? `<dt>Diâmetro</dt><dd>${escHtml(sp.diameter)}</dd>` : ''}
+        ${len ? `<dt>Comprimento</dt><dd>${Number(len).toFixed(2)} m</dd>` : ''}
+        ${curPrancha ? `<dt>Prancha</dt><dd>${escHtml(curPrancha.code)}</dd>` : ''}
+        ${sp?.statusDate ? `<dt>Atualizado</dt><dd>${escHtml(sp.statusDate)}${sp.statusBy ? ` · ${escHtml(sp.statusBy)}` : ''}</dd>` : ''}
+        ${sp?.notes ? `<dt>Obs.</dt><dd>${escHtml(sp.notes)}</dd>` : ''}
+      </dl>
+      ${isSup ? `
+        <div id="pvSupportTechInfo" class="pv-sup-tech-box">
+          ${techHtml || (hasSupportCadernos ? `<div class="pv-sup-tech-loading">⏳ Lendo ficha técnica de ${escHtml(baseCode)} no caderno…</div>` : `<div class="pv-sup-tech-loading">Suba o caderno DF-SUP para ver a ficha técnica automática.</div>`)}
+        </div>
+      ` : ''}
+      <div class="pv-st-grid">
+        <button type="button" class="pv-st-btn ${stKey === 'installed-today' ? 'active-green' : ''}" data-pv-st="installed-today">🔵 Inst. Hoje</button>
+        <button type="button" class="pv-st-btn ${stKey === 'installed' ? 'active-green' : ''}" data-pv-st="installed-prev">🟢 Inst. Anterior</button>
+        <button type="button" class="pv-st-btn ${sp?.status === 'received' ? 'active-amber' : ''}" data-pv-st="received">🟡 Recebido</button>
+        <button type="button" class="pv-st-btn ${sp?.status === 'rejected' ? 'active-red' : ''}" data-pv-st="rejected">🔴 Reprovar</button>
+        <button type="button" class="pv-st-btn ${sp?.status === 'returned' ? 'active-orange' : ''}" data-pv-st="returned">↩️ Devolver</button>
+        <button type="button" class="pv-st-btn ${sp?.status === 'not-started' ? 'active-gray' : ''}" data-pv-st="not-started">⚪ Pendente</button>
+      </div>
+      <div class="pv-card-actions">
+        ${(caderno || hasSupportCadernos) ? `<button type="button" class="pv-btn primary" id="pvOpenCadernoForTag">📑 Abrir Ficha no Caderno${targetPage ? ` (Pág. ${targetPage})` : ''}</button>` : ''}
+        ${sp ? `<button type="button" class="pv-btn" id="pvOpenSpoolModal">📝 Ficha / Obs</button>`
+        : `<button type="button" class="pv-btn" id="pvRegisterTag">➕ Cadastrar no Controle</button>`}
+      </div>
+    `;
+    card.hidden = false;
+
+    if (isSup && !cachedSupInfo && hasSupportCadernos) {
+      lookupSupportInfoInCadernos(baseCode, { silent: true }).then(info => {
+        if (pranchaSelectedTag !== tag || card.hidden) return;
+        const box = $('pvSupportTechInfo');
+        const btn = $('pvOpenCadernoForTag');
+        if (info) {
+          if (box) box.innerHTML = renderSupportTechHtml(info, sp) || `<div class="pv-sup-tech-loading">Localizado em ${escHtml(info.cadernoCode)} · Pág. ${info.page}.</div>`;
+          if (btn && info.page) {
+            btn.textContent = `📑 Abrir Ficha no Caderno (Pág. ${info.page})`;
+            btn.onclick = () => openCadernoAtTag(info.cadernoId, tag);
+          }
+        } else if (box && !techHtml) {
+          box.innerHTML = `<div class="pv-sup-tech-loading">Ficha de ${escHtml(baseCode)} não encontrada nos cadernos carregados.</div>`;
+        }
+      }).catch(() => { });
+    }
+
+    $('pvTagCardClose').onclick = () => {
+      card.hidden = true;
+      pranchaSelectedTag = null;
+      renderPranchaHotspots();
+    };
+    card.querySelectorAll('[data-pv-st]').forEach(btn => {
+      btn.onclick = () => {
+        applyStatusToTag(tag, btn.dataset.pvSt, areaName || curPrancha?.area || '');
+        showTagInspectorCard(tag, areaName);
+      };
+    });
+    const openCadBtn = $('pvOpenCadernoForTag');
+    if (openCadBtn && (caderno || hasSupportCadernos)) {
+      openCadBtn.onclick = () => openCadernoAtTag(cachedSupInfo?.cadernoId || caderno?.id || null, tag);
+    }
+    const openModalBtn = $('pvOpenSpoolModal');
+    if (openModalBtn && sp) {
+      openModalBtn.onclick = () => {
+        if (isSup) {
+          const curNotes = sp.notes || '';
+          const newNotes = prompt(`Observação / Ficha do Suporte ${tag} (${dhCode}):`, curNotes);
+          if (newNotes === null) return;
+          sp.notes = newNotes.trim();
+          sp.updatedAt = new Date().toISOString();
+          if (typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+          if (typeof renderSpools === 'function') renderSpools();
+          showTagInspectorCard(tag, areaName);
+          if (typeof toast === 'function') toast(`Ficha do suporte ${tag} atualizada!`);
+          return;
+        }
+        if (typeof spoolOpenQuickActionModal === 'function') spoolOpenQuickActionModal(sp.id);
+      };
+    }
+    const regBtn = $('pvRegisterTag');
+    if (regBtn) {
+      regBtn.onclick = () => {
+        ensureSpoolForTag(tag, areaName || curPrancha?.area || '');
+        refreshSpoolVisuals();
+        showTagInspectorCard(tag, areaName);
+        setStatusMsg(`TAG ${tag} cadastrada no Controle de Spools (${dhCode}).`);
+      };
+    }
+  }
+
+  /* ================= Pan, Zoom e Salto para Vistas / Cortes ================= */
+  function applyPranchaTransform() {
+    const stage = $('pvStage');
+    if (!stage) return;
+    const tf = `translate(${pranchaPanX}px, ${pranchaPanY}px) scale(${pranchaZoom})`;
+    stage.style.transform = tf;
+    // Mantém etiquetas compactas (modo pill) sem ficarem gigantes no zoom alto
+    const invScale = Math.max(0.22, Math.min(1.15, 0.72 / Math.max(pranchaZoom, 0.55)));
+    stage.style.setProperty('--pv-inv-scale', invScale.toFixed(3));
+    const hw = $('pvHotspotsWrap');
+    if (hw) {
+      hw.style.transform = tf;
+      hw.style.setProperty('--pv-inv-scale', invScale.toFixed(3));
+    }
+    const zLbl = $('pvZoomLbl');
+    if (zLbl) zLbl.textContent = Math.round(pranchaZoom * 100) + '%';
+    updateMarkupPopoverPosition();
+    scheduleHiResViewportRender();
+  }
+
+  function fitPranchaToViewport() {
+    const vp = $('pvViewport');
+    if (!vp || !pranchaBaseW || !pranchaBaseH) return;
+    const vw = Math.max(vp.clientWidth, 200);
+    const vh = Math.max(vp.clientHeight, 200);
+    const z = Math.min((vw - 24) / pranchaBaseW, (vh - 24) / pranchaBaseH);
+    pranchaZoom = Math.max(0.12, Math.min(3, z));
+    pranchaPanX = (vw - pranchaBaseW * pranchaZoom) / 2;
+    pranchaPanY = (vh - pranchaBaseH * pranchaZoom) / 2;
+    applyPranchaTransform();
+  }
+
+  function zoomToRegionPct(xPct, yPct, wPct, hPct) {
+    const vp = $('pvViewport');
+    if (!vp || !pranchaBaseW || !pranchaBaseH) return;
+    const vw = Math.max(vp.clientWidth, 200);
+    const vh = Math.max(vp.clientHeight, 200);
+    const regW = Math.max(0.06, wPct) * pranchaBaseW;
+    const regH = Math.max(0.06, hPct) * pranchaBaseH;
+    const z = Math.min((vw - 28) / regW, (vh - 28) / regH);
+    pranchaZoom = Math.max(0.18, Math.min(6.5, z));
+    const cx = (xPct + wPct / 2) * pranchaBaseW;
+    const cy = (yPct + hPct / 2) * pranchaBaseH;
+    pranchaPanX = vw / 2 - cx * pranchaZoom;
+    pranchaPanY = vh / 2 - cy * pranchaZoom;
+    applyPranchaTransform();
+  }
+
+  function jumpToVista(vista) {
+    if (!vista) return;
+    pranchaActiveVistaId = vista.id;
+    document.querySelectorAll('[data-pv-vista]').forEach(b => b.classList.toggle('on', b.dataset.pvVista === vista.id));
+    if (vista.id === 'geral' || !vista.box) {
+      fitPranchaToViewport();
+      setStatusMsg('Prancha completa enquadrada.');
+      return;
+    }
+    // Usa as coordenadas calibradas da vista diretamente (evita saltos errados para textos do carimbo ou planta geral)
+    if (Array.isArray(vista.box) && vista.box.length === 4) {
+      const [bx, by, bw, bh] = vista.box;
+      zoomToRegionPct(bx, by, bw, bh);
+      setStatusMsg(`Vista focada: ${vista.label}.`);
+      return;
+    }
+    // Fallback por busca textual apenas se a vista não tiver box definido
+    if (vista.search && pranchaTextItems.length) {
+      const needle = vista.search.toUpperCase();
+      const found = pranchaTextItems.find(it => it.str.includes(needle));
+      if (found) {
+        const bw = 0.32;
+        const bh = 0.32;
+        const bx = Math.max(0, Math.min(1 - bw, found.xPct - bw * 0.45));
+        const by = Math.max(0, Math.min(1 - bh, found.yPct - bh * 0.45));
+        zoomToRegionPct(bx, by, bw, bh);
+        setStatusMsg(`Vista focada: ${vista.label}.`);
+        return;
+      }
+    }
+    fitPranchaToViewport();
+  }
+
+  function focusTagOnPrancha(tag) {
+    const norm = normalizeTag(tag);
+    const found = pranchaTags.find(t => normalizeTag(t.tag) === norm);
+    if (!found) {
+      setStatusMsg(`TAG ${tag} não encontrada nesta prancha.`);
+      return;
+    }
+    pranchaSelectedTag = found.tag;
+    zoomToRegionPct(Math.max(0, found.xPct - 0.08), Math.max(0, found.yPct - 0.08), 0.16, 0.16);
+    renderPranchaHotspots();
+    renderPranchaTagsPanel();
+    const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+    showTagInspectorCard(found.tag, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
+  }
+
+  /* ================= Detector Automático de Tubo de Spool (entre válvulas/flanges/tês) ================= */
+  let cachedCanvasPixels = null; // { pranchaKey, w, h, data }
+
+  function getPranchaCanvasPixels() {
+    const key = getActivePranchaKey();
+    if (cachedCanvasPixels && cachedCanvasPixels.pranchaKey === key) return cachedCanvasPixels;
+    const canvas = $('pvCanvas');
+    if (!canvas || !canvas.width || !canvas.height) return null;
+    try {
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      cachedCanvasPixels = { pranchaKey: key, w: canvas.width, h: canvas.height, data: imgData.data };
+      return cachedCanvasPixels;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function classifyPipePixel(data, w, h, x, y) {
+    const ix = Math.round(x), iy = Math.round(y);
+    if (ix < 0 || iy < 0 || ix >= w || iy >= h) return 'empty';
+    const idx = (iy * w + ix) * 4;
+    const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx - mn;
+    // Preto / cinza escuro = linha de acoplamento, flange, borda de tubo ou linha de chamada
+    if (mx < 95) return 'dark';
+    // Branco / cinza claro = fundo
+    if (sat < 38) return 'empty';
+    // Amarelo / dourado = válvula no desenho!
+    if (r > 180 && g > 150 && b < 110) return 'valve';
+    // Azul/Violeta (AAG), Magenta/Rosa (RAG), Vermelho (cavalete) = interior do tubo!
+    if (b > 130 && b > g + 25) return 'pipe-blue';
+    if (r > 160 && b > 120 && g < 110) return 'pipe-magenta';
+    if (r > 180 && g < 90 && b < 90) return 'pipe-red';
+    return 'pipe-other';
+  }
+
+  function isPipeColor(cls) {
+    return cls === 'pipe-blue' || cls === 'pipe-magenta' || cls === 'pipe-red' || cls === 'pipe-other';
+  }
+
+  function measurePipeAtPoint(px, py) {
+    const buf = getPranchaCanvasPixels();
+    if (!buf) return null;
+    const { w, h, data } = buf;
+
+    const sampleAt = (sx, sy) => {
+      const baseCls = classifyPipePixel(data, w, h, sx, sy);
+      if (!isPipeColor(baseCls)) return null;
+      const walkAxis = (dx, dy) => {
+        let steps = 0;
+        while (steps < 28) {
+          const c1 = classifyPipePixel(data, w, h, sx + dx * (steps + 1), sy + dy * (steps + 1));
+          if (c1 === baseCls) { steps++; continue; }
+          // Atravessa linha de centro tracejada interna do tubo (1-2 px escura/cinza com mesma cor logo depois)
+          if (c1 === 'dark' || c1 === 'empty') {
+            const c2 = classifyPipePixel(data, w, h, sx + dx * (steps + 2), sy + dy * (steps + 2));
+            if (c2 === baseCls) { steps += 2; continue; }
+            const c3 = classifyPipePixel(data, w, h, sx + dx * (steps + 3), sy + dy * (steps + 3));
+            if ((c2 === 'dark' || c2 === 'empty') && c3 === baseCls) { steps += 3; continue; }
+          }
+          break;
+        }
+        return steps;
+      };
+      const up = walkAxis(0, -1);
+      const down = walkAxis(0, 1);
+      const left = walkAxis(-1, 0);
+      const right = walkAxis(1, 0);
+      const vSpan = up + down + 1;
+      const hSpan = left + right + 1;
+      const isHoriz = hSpan >= vSpan;
+      const thickness = Math.max(1.4, Math.min(8.5, (isHoriz ? vSpan : hSpan)));
+      const cx = isHoriz ? (sx + 0.5) : (sx + (right - left) / 2 + 0.5);
+      const cy = isHoriz ? (sy + (down - up) / 2 + 0.5) : (sy + 0.5);
+      return {
+        isHoriz,
+        thickness,
+        cx,
+        cy,
+        baseCls,
+        halfSpan: Math.max(1, Math.floor((isHoriz ? vSpan : hSpan) / 2)),
+        majorSpan: Math.max(hSpan, vSpan),
+        minorSpan: Math.min(hSpan, vSpan)
+      };
+    };
+
+    // Testa pequenos desvios para escapar da linha de chamada da TAG E de derivações/tês logo ao lado!
+    // Entre amostras longas (majorSpan >= 8), prefere a de MENOR minorSpan (espessura real do tubo, sem inflar em tês!)
+    const offsets = [[0, 0], [3, 0], [-3, 0], [6, 0], [-6, 0], [0, 3], [0, -3], [0, 6], [0, -6]];
+    let best = null;
+    for (const [ox, oy] of offsets) {
+      const res = sampleAt(px + ox, py + oy);
+      if (!res) continue;
+      if (!best) { best = res; continue; }
+      const resLong = res.majorSpan >= 8;
+      const bestLong = best.majorSpan >= 8;
+      if (resLong && !bestLong) { best = res; continue; }
+      if (resLong && bestLong) {
+        if (res.minorSpan < best.minorSpan || (res.minorSpan === best.minorSpan && res.majorSpan > best.majorSpan)) {
+          best = res;
+        }
+      } else if (!bestLong && res.majorSpan > best.majorSpan) {
+        best = res;
+      }
+    }
+    return best;
+  }
+
+  function traceSpoolBoundsFromPoint(px, py, sourceTagObj = null) {
+    const buf = getPranchaCanvasPixels();
+    if (!buf) return null;
+    const info = measurePipeAtPoint(px, py);
+    if (!info) return null;
+    const { w, h, data } = buf;
+    const { isHoriz, thickness, cx, cy, baseCls, halfSpan } = info;
+    const maxWalk = Math.round(Math.max(w, h) * 0.16); // limite de segurança por spool
+
+    const isJointAt = (posAlong) => {
+      let darkCount = 0, pipeCount = 0, valveCount = 0;
+      const sampleR = Math.max(1, halfSpan);
+      for (let off = -sampleR; off <= sampleR; off++) {
+        const sx = isHoriz ? posAlong : (cx + off);
+        const sy = isHoriz ? (cy + off) : posAlong;
+        const c = classifyPipePixel(data, w, h, sx, sy);
+        if (c === baseCls) pipeCount++;
+        else if (c === 'dark') darkCount++;
+        else if (c === 'valve') valveCount++;
+      }
+      // Válvula amarela ou linha escura atravessando o tubo (acoplamento/flange/tê) ou fim do tubo
+      if (valveCount > 0) return true;
+      if (pipeCount === 0) return true;
+      if (darkCount >= Math.max(2, sampleR)) return true;
+      // Verifica "orelha" do acoplamento ranhurado / flange logo fora da borda do tubo (+2..+4 px)
+      const outer1 = classifyPipePixel(data, w, h, isHoriz ? posAlong : cx + sampleR + 3, isHoriz ? cy + sampleR + 3 : posAlong);
+      const outer2 = classifyPipePixel(data, w, h, isHoriz ? posAlong : cx - sampleR - 3, isHoriz ? cy - sampleR - 3 : posAlong);
+      if ((outer1 === 'dark' || outer1 === 'valve') && (outer2 === 'dark' || outer2 === 'valve') && darkCount >= 1) return true;
+      return false;
+    };
+
+    const startPos = isHoriz ? Math.round(cx) : Math.round(cy);
+    const sampleR = Math.max(1, halfSpan);
+
+    // Encontra a borda externa exata do tubo (atravessa linha de centro e inclui o contorno preto de 1-2 px, inclusive tubos 12"-16")
+    const findPipeOuterEdge = (sign) => {
+      let edge = 0;
+      for (let off = 1; off <= 16; off++) {
+        const sx = Math.round(isHoriz ? startPos : (cx + sign * off));
+        const sy = Math.round(isHoriz ? (cy + sign * off) : startPos);
+        const c = classifyPipePixel(data, w, h, sx, sy);
+        if (c === baseCls || c === 'dark') {
+          edge = off;
+          continue;
+        }
+        // Se for 1 px cinza claro da linha de centro interna e o tubo continuar logo após, continua!
+        const sx2 = Math.round(isHoriz ? startPos : (cx + sign * (off + 1)));
+        const sy2 = Math.round(isHoriz ? (cy + sign * (off + 1)) : startPos);
+        if (classifyPipePixel(data, w, h, sx2, sy2) === baseCls) {
+          edge = off + 1;
+          continue;
+        }
+        break;
+      }
+      return Math.max(sampleR, edge);
+    };
+    const edgePos = findPipeOuterEdge(1);
+    const edgeNeg = findPipeOuterEdge(-1);
+    const trueThickness = Math.max(1.4, Math.min(14, (edgePos + edgeNeg) - 1));
+    const trueCenterCross = (isHoriz ? cy : cx) + (edgePos - edgeNeg) / 2;
+
+    const isNonWhite = (x, y) => {
+      const ix = Math.round(x), iy = Math.round(y);
+      if (ix < 0 || iy < 0 || ix >= w || iy >= h) return false;
+      const idx = (iy * w + ix) * 4;
+      return Math.min(data[idx], data[idx + 1], data[idx + 2]) < 242;
+    };
+
+    const isEarPixel = (posAlong, off) => {
+      const sx = Math.round(isHoriz ? posAlong : (cx + off));
+      const sy = Math.round(isHoriz ? (cy + off) : posAlong);
+      if (sx < 0 || sy < 0 || sx >= w || sy >= h) return '';
+      const cls = classifyPipePixel(data, w, h, sx, sy);
+      if (cls === baseCls) return 'pipe';
+      const idx = (sy * w + sx) * 4;
+      const mx = Math.max(data[idx], data[idx + 1], data[idx + 2]);
+      // Orelha de acoplamento/flange (inclui anti-aliasing suave < 222; linhas de eixo são descartadas pelo farBusy em 4..6 px!)
+      if (mx < 222) return 'dark';
+      return '';
+    };
+
+    const getDarknessAt = (posAlong, off) => {
+      const sx = Math.round(isHoriz ? posAlong : (cx + off));
+      const sy = Math.round(isHoriz ? (cy + off) : posAlong);
+      if (sx < 0 || sy < 0 || sx >= w || sy >= h) return 0;
+      const idx = (sy * w + sx) * 4;
+      return 255 - Math.min(data[idx], data[idx + 1], data[idx + 2]);
+    };
+
+    const getPxClass = (posAlong, off) => {
+      const sx = isHoriz ? posAlong : (cx + off);
+      const sy = isHoriz ? (cy + off) : posAlong;
+      return classifyPipePixel(data, w, h, sx, sy);
+    };
+
+    const checkNonWhite = (posAlong, off) => {
+      const sx = isHoriz ? posAlong : (cx + off);
+      const sy = isHoriz ? (cy + off) : posAlong;
+      return isNonWhite(sx, sy);
+    };
+
+    // Classifica o que existe na seção transversal posAlong:
+    // 'pipe' | 'valve' | 'end' | 'coupling' | 'tee' | 'thin' | 'solid-dark'
+    const inspectSlice = (posAlong) => {
+      let darkCount = 0, pipeCount = 0, valveCount = 0;
+      for (let off = -sampleR; off <= sampleR; off++) {
+        const c = getPxClass(posAlong, off);
+        if (c === baseCls) pipeCount++;
+        else if (c === 'dark') darkCount++;
+        else if (c === 'valve') valveCount++;
+      }
+      // 1) Válvula amarela PRINCIPAL no tubo (atravessa toda a bitola do tubo; ignora purgador/vent pequeno no meio de tubos grandes!)
+      const isFullValve = (valveCount >= Math.max(2, Math.round(sampleR * 1.1))) || (valveCount > 0 && pipeCount <= 1);
+      if (isFullValve) return 'valve';
+      if (valveCount > 0 && (getPxClass(posAlong, edgePos + 1) === 'valve' || getPxClass(posAlong, -(edgeNeg + 1)) === 'valve')) {
+        return 'valve';
+      }
+
+      // 2) Fim do tubo / curva (sem cor do tubo nem contorno escuro)
+      if (pipeCount === 0 && darkCount === 0) return 'end';
+
+      // 3) Derivação (tê mecânico): tubo da mesma cor saindo perpendicularmente (+5..+10 px fora da borda) -> ATRAVESSAR!
+      let teeOut = false;
+      for (let e = 5; e <= 10; e++) {
+        if (getPxClass(posAlong, edgePos + e) === baseCls || getPxClass(posAlong, -(edgeNeg + e)) === baseCls) {
+          teeOut = true;
+          break;
+        }
+      }
+      if (teeOut) return 'tee';
+
+      // 4) Acoplamento ranhurado / flange:
+      //    - Pico LOCAL simétrico fora da borda nos dois lados (mais escuro que o tubo reto ±4 px ao lado, evitando falso positivo de anti-aliasing da borda!)
+      //    - Fundo BRANCO logo após a orelha em +(edgePos+4..6) e -(edgeNeg+4..6) -> descarta linhas de eixo!
+      const earDarkPos = Math.max(getDarknessAt(posAlong, edgePos + 1), getDarknessAt(posAlong, edgePos + 2));
+      const earDarkNeg = Math.max(getDarknessAt(posAlong, -(edgeNeg + 1)), getDarknessAt(posAlong, -(edgeNeg + 2)));
+      const basePos = Math.min(
+        Math.max(getDarknessAt(posAlong - 4, edgePos + 1), getDarknessAt(posAlong - 4, edgePos + 2)),
+        Math.max(getDarknessAt(posAlong + 4, edgePos + 1), getDarknessAt(posAlong + 4, edgePos + 2))
+      );
+      const baseNeg = Math.min(
+        Math.max(getDarknessAt(posAlong - 4, -(edgeNeg + 1)), getDarknessAt(posAlong - 4, -(edgeNeg + 2))),
+        Math.max(getDarknessAt(posAlong + 4, -(edgeNeg + 1)), getDarknessAt(posAlong + 4, -(edgeNeg + 2)))
+      );
+      const earPos = (earDarkPos - basePos) >= 35;
+      const earNeg = (earDarkNeg - baseNeg) >= 35;
+      if (earPos && earNeg) {
+        let farPosBusy = false, farNegBusy = false;
+        for (let e = 4; e <= 6; e++) {
+          if (checkNonWhite(posAlong, edgePos + e)) farPosBusy = true;
+          if (checkNonWhite(posAlong, -(edgeNeg + e))) farNegBusy = true;
+        }
+        if (!farPosBusy && !farNegBusy) {
+          return 'coupling';
+        }
+        // Continua riscado em 4..6 px -> linha de eixo cinza/escura passando por cima do tubo -> ATRAVESSAR!
+        return pipeCount > 0 ? 'pipe' : 'thin';
+      }
+
+      // 5) Obstáculo sólido sem cor do tubo vs linha fina sobre o tubo
+      if (pipeCount === 0) return 'solid-dark';
+      return 'pipe';
+    };
+
+    let crossedTee = false;
+    const walkDir = (dir) => {
+      let limit = startPos;
+      let emptyRun = 0;
+      let darkRun = 0;
+      for (let step = 1; step <= maxWalk; step++) {
+        const p = startPos + dir * step;
+        const kind = inspectSlice(p);
+        if (kind === 'valve') break;
+        if (kind === 'end') {
+          emptyRun++;
+          if (emptyRun >= 3) break;
+          continue;
+        }
+        emptyRun = 0;
+        if (kind === 'tee') {
+          // Atravessa derivação / tê mecânico (o spool continua de válvula a válvula ou válvula a acoplamento!)
+          crossedTee = true;
+          darkRun = 0;
+          limit = p;
+          continue;
+        }
+        if (kind === 'coupling') {
+          // O TAG do spool fica sempre no meio: ignora os primeiros 10 px (linha de chamada do próprio TAG!)
+          if (step <= 10) { limit = p; continue; }
+          // Verifica se logo antes ou logo depois (-10..+10 px) há derivação (tê mecânico) -> se houver, atravessa!
+          let isTeeNear = false;
+          for (let look = -10; look <= 10; look++) {
+            if (look === 0) continue;
+            if (inspectSlice(p + look) === 'tee') { isTeeNear = true; break; }
+          }
+          if (isTeeNear) { crossedTee = true; limit = p; continue; }
+          // Acoplamento ranhurado / flange real de emenda de spool -> PARA AQUI!
+          break;
+        }
+        if (kind === 'solid-dark' || kind === 'thin') {
+          // Só interrompe se o tubo realmente sumiu por >= 5 px seguidos
+          darkRun++;
+          if (darkRun >= 5) break;
+          limit = p;
+          continue;
+        }
+        darkRun = 0;
+        limit = p;
+      }
+      return limit;
+    };
+
+    let pMin = walkDir(-1);
+    let pMax = walkDir(1);
+
+    // Garantia adicional: um spool NUNCA pode invadir outra TAG alinhada na MESMA linha/tubo!
+    // Só divide quando existe de fato um acoplamento/válvula real (score >= 24) entre as duas TAGs da mesma fileira.
+    const clampAgainstNeighborTags = (curMin, curMax) => {
+      const pipeCrossPos = isHoriz ? cy : cx;
+      const srcCross = sourceTagObj ? Math.round((isHoriz ? sourceTagObj.yPct * h : sourceTagObj.xPct * w)) : null;
+      const maxCrossDist = Math.round(Math.max(w, h) * 0.045);
+      const findBestJointBetween = (a, b) => {
+        const lo = Math.min(a, b) + 4;
+        const hi = Math.max(a, b) - 4;
+        if (hi <= lo) return null;
+        let bestP = null, bestScore = 0;
+        for (let p = lo; p <= hi; p++) {
+          let score = 0;
+          const k = inspectSlice(p);
+          if (k === 'valve') score += 200;
+          else if (k === 'coupling') score += 140;
+          // Pontua orelhas externas (mesmo anti-aliased)
+          const dPos = Math.max(getDarknessAt(p, edgePos + 1), getDarknessAt(p, edgePos + 2));
+          const dNeg = Math.max(getDarknessAt(p, -(edgeNeg + 1)), getDarknessAt(p, -(edgeNeg + 2)));
+          if (dPos >= 18 && dNeg >= 18) score += Math.min(dPos, dNeg);
+          // Pontua costura vertical INTERNA de acoplamento rente à borda do tubo (como no corte do 2003!)
+          let innerDarkSum = 0, innerCnt = 0;
+          for (let off = -sampleR; off <= sampleR; off++) {
+            innerDarkSum += getDarknessAt(p, off);
+            innerCnt++;
+          }
+          const avgInnerDark = innerCnt ? innerDarkSum / innerCnt : 0;
+          const isGrid = checkNonWhite(p, edgePos + 5) && checkNonWhite(p, -(edgeNeg + 5));
+          if (!isGrid && avgInnerDark >= 28) score += avgInnerDark * 1.4;
+          // Descarta linhas de eixo (que continuam riscadas em 5 px fora do tubo)
+          if (isGrid) score -= 140;
+          if (score > bestScore) { bestScore = score; bestP = p; }
+        }
+        return bestScore >= 32 ? bestP : null;
+      };
+
+      for (const other of pranchaTags) {
+        const ox = Math.round(other.xPct * w);
+        const oy = Math.round(other.yPct * h);
+        const otherAlong = isHoriz ? ox : oy;
+        const otherCross = isHoriz ? oy : ox;
+        if (Math.abs(otherAlong - startPos) < 12) continue;
+        if (Math.abs(otherCross - pipeCrossPos) > maxCrossDist) continue;
+        // Ignora TAGs de outros tubos/ramais que estejam em outra fileira (ex.: TAG de dreno 2" abaixo do tronco)
+        if (srcCross !== null && Math.abs(otherCross - srcCross) > 22) continue;
+        if (otherAlong > startPos && otherAlong < curMax) {
+          const splitP = findBestJointBetween(startPos, otherAlong);
+          if (splitP !== null) curMax = splitP;
+        } else if (otherAlong < startPos && otherAlong > curMin) {
+          const splitP = findBestJointBetween(otherAlong, startPos);
+          if (splitP !== null) curMin = splitP;
+        }
+      }
+      return [curMin, curMax];
+    };
+    [pMin, pMax] = clampAgainstNeighborTags(pMin, pMax);
+
+    if (pMax - pMin < 6) return null;
+    if (isHoriz) {
+      return {
+        points: [[pMin / w, trueCenterCross / h], [pMax / w, trueCenterCross / h]],
+        thickness: trueThickness,
+        hasTee: crossedTee
+      };
+    }
+    return {
+      points: [[trueCenterCross / w, pMin / h], [trueCenterCross / w, pMax / h]],
+      thickness: trueThickness,
+      hasTee: crossedTee
+    };
+  }
+
+  function traceTagPipeGeometry(tagObj) {
+    const buf = getPranchaCanvasPixels();
+    if (!buf || !tagObj) return null;
+    const { w, h, data } = buf;
+    const tx = Math.round(tagObj.xPct * w);
+    const ty = Math.round(tagObj.yPct * h);
+    const boxHalfW = Math.max(8, Math.round((tagObj.wPct || 0.012) * w * 0.55));
+    const boxHalfH = Math.max(6, Math.round((tagObj.hPct || 0.009) * h * 0.6));
+    const maxSearch = Math.round(Math.max(w, h) * 0.075);
+
+    const isDarkLinePx = (x, y) => {
+      const ix = Math.round(x), iy = Math.round(y);
+      if (ix < 0 || iy < 0 || ix >= w || iy >= h) return false;
+      const idx = (iy * w + ix) * 4;
+      const mx = Math.max(data[idx], data[idx + 1], data[idx + 2]);
+      const sat = mx - Math.min(data[idx], data[idx + 1], data[idx + 2]);
+      return mx < 165 && sat < 40;
+    };
+
+    // 1) Detecta em qual direção sai a linha preta de chamada da TAG (4 cardeais + 4 diagonais, como 1212 e 1250!)
+    const leaderDirs = [
+      { dx: 0, dy: 1, start: boxHalfH + 3, norm: 1 },
+      { dx: 0, dy: -1, start: boxHalfH + 3, norm: 1 },
+      { dx: -1, dy: 0, start: boxHalfW + 3, norm: 1 },
+      { dx: 1, dy: 0, start: boxHalfW + 3, norm: 1 },
+      { dx: -1, dy: 1, start: Math.round(Math.hypot(boxHalfW, boxHalfH)) + 2, norm: 1.414 },
+      { dx: 1, dy: 1, start: Math.round(Math.hypot(boxHalfW, boxHalfH)) + 2, norm: 1.414 },
+      { dx: -1, dy: -1, start: Math.round(Math.hypot(boxHalfW, boxHalfH)) + 2, norm: 1.414 },
+      { dx: 1, dy: -1, start: Math.round(Math.hypot(boxHalfW, boxHalfH)) + 2, norm: 1.414 }
+    ];
+    let bestDir = null, bestLeaderScore = 0;
+    for (const dir of leaderDirs) {
+      let score = 0;
+      const ux = dir.dx / dir.norm, uy = dir.dy / dir.norm;
+      const pxPerp = -uy, pyPerp = ux;
+      for (let d = dir.start; d <= dir.start + 22; d += 2) {
+        const sx = tx + ux * d, sy = ty + uy * d;
+        if (
+          isDarkLinePx(sx, sy) ||
+          isDarkLinePx(sx + pxPerp * 2, sy + pyPerp * 2) ||
+          isDarkLinePx(sx - pxPerp * 2, sy - pyPerp * 2) ||
+          isDarkLinePx(sx + pxPerp * 4, sy + pyPerp * 4) ||
+          isDarkLinePx(sx - pxPerp * 4, sy - pyPerp * 4)
+        ) {
+          score++;
+        }
+      }
+      if (score > bestLeaderScore) {
+        bestLeaderScore = score;
+        bestDir = { ux, uy, pxPerp, pyPerp, start: dir.start };
+      }
+    }
+
+    let hit = null;
+    // Se encontrou linha de chamada clara (>= 3 pontos), segue exatamente nessa direção (reta ou diagonal!) até tocar o tubo
+    if (bestDir && bestLeaderScore >= 3) {
+      for (let dist = bestDir.start; dist <= maxSearch && !hit; dist += 2) {
+        const sx = tx + bestDir.ux * dist, sy = ty + bestDir.uy * dist;
+        for (const off of [3, -3, 0]) {
+          const px = sx + bestDir.pxPerp * off;
+          const py = sy + bestDir.pyPerp * off;
+          if (isPipeColor(classifyPipePixel(data, w, h, px, py))) {
+            hit = { x: px, y: py };
+            break;
+          }
+        }
+      }
+    }
+
+    // 2) Fallback: busca radial nas 8 direções caso a linha de chamada seja diagonal
+    if (!hit) {
+      const dirs = [[0, 1], [0, -1], [-1, 0], [1, 0], [-1, 1], [1, 1], [-1, -1], [1, -1]];
+      for (let dist = 8; dist <= maxSearch && !hit; dist += 2) {
+        for (const [dx, dy] of dirs) {
+          const sx = tx + dx * dist, sy = ty + dy * dist;
+          if (isPipeColor(classifyPipePixel(data, w, h, sx, sy))) {
+            hit = { x: sx, y: sy };
+            break;
+          }
+        }
+      }
+    }
+    if (!hit) return null;
+    return traceSpoolBoundsFromPoint(hit.x, hit.y, tagObj);
+  }
+
+  function autoTraceAllActiveSpoolsOnPrancha() {
+    const key = getActivePranchaKey();
+    pranchaTags.forEach((t, idx) => {
+      const tk = normalizeTag(t.tag);
+      const sp = findSpoolByTag(t.tag);
+      if (!sp || !sp.status || sp.status === 'not-started') return;
+      const cacheKey = `${key}::${tk}::${idx}`;
+      const existing = autoTracedByTag.get(cacheKey);
+      const stDate = extractDateYmd(sp.installedDate || sp.statusDate || sp.completedDate || sp.updatedAt);
+      if (existing) {
+        existing.status = sp.status;
+        existing.statusDate = stDate;
+        return;
+      }
+      const traced = traceTagPipeGeometry(t);
+      if (!traced) return;
+      autoTracedByTag.set(cacheKey, {
+        id: `auto_${tk}_${idx}`,
+        pranchaKey: key,
+        kind: 'pipe',
+        points: traced.points,
+        thickness: traced.thickness,
+        hasTee: !!traced.hasTee,
+        linkedTag: t.tag,
+        label: `Spool TAG ${t.tag}`,
+        status: sp.status,
+        statusDate: stDate,
+        isAutoTraced: true
+      });
+    });
+  }
+
+  function autoTraceAndSavePipeForTag(tag, dbStatus, statusDate = todayLocalStr()) {
+    const key = getActivePranchaKey();
+    const tk = normalizeTag(tag);
+    // Atualiza qualquer marcação manual já vinculada a esta TAG
+    let updatedManual = false;
+    Object.values(markupsMap).forEach(m => {
+      if (m && !m.deleted && m.pranchaKey === key && m.kind === 'pipe' && normalizeTag(m.linkedTag) === tk) {
+        m.status = dbStatus;
+        m.statusDate = statusDate;
+        m.updatedAt = new Date().toISOString();
+        updatedManual = true;
+      }
+    });
+    if (updatedManual) {
+      scheduleMarkupsSync();
+      renderPranchaMarkups();
+      return true;
+    }
+
+    // Traça TODAS as ocorrências desta TAG na prancha (Planta + Cortes!)
+    let tracedAny = false;
+    pranchaTags.forEach((t, idx) => {
+      if (normalizeTag(t.tag) !== tk) return;
+      const traced = traceTagPipeGeometry(t);
+      if (!traced) return;
+      tracedAny = true;
+      autoTracedByTag.set(`${key}::${tk}::${idx}`, {
+        id: `auto_${tk}_${idx}`,
+        pranchaKey: key,
+        kind: 'pipe',
+        points: traced.points,
+        thickness: traced.thickness,
+        hasTee: !!traced.hasTee,
+        linkedTag: t.tag,
+        label: `Spool TAG ${t.tag}`,
+        status: dbStatus,
+        statusDate,
+        isAutoTraced: true
+      });
+    });
+    renderPranchaMarkups();
+    return tracedAny;
+  }
+
+  /* ================= Camada SVG de Marca-Texto (Tubos & Cavaletes) ================= */
+  function clientToPranchaPct(clientX, clientY) {
+    const vp = $('pvViewport');
+    if (!vp || !pranchaBaseW || !pranchaBaseH) return null;
+    const rect = vp.getBoundingClientRect();
+    const sx = (clientX - rect.left - pranchaPanX) / pranchaZoom;
+    const sy = (clientY - rect.top - pranchaPanY) / pranchaZoom;
+    return {
+      xPct: Math.max(0, Math.min(1, sx / pranchaBaseW)),
+      yPct: Math.max(0, Math.min(1, sy / pranchaBaseH))
+    };
+  }
+
+  function detectNearbyEquipmentLabel(xPct, yPct, wPct, hPct) {
+    const cx = xPct + wPct / 2, cy = yPct + hPct / 2;
+    let best = null, bestD = 0.12;
+    for (const it of pranchaTextItems) {
+      if (!/(CRAH|FAN\s*WALL|FW-|CDU|RMU|SHAFT|BOMBA|CHILLER)/i.test(it.str)) continue;
+      const d = Math.hypot(it.xPct - cx, it.yPct - cy);
+      if (d < bestD) { bestD = d; best = it.str; }
+    }
+    return best || '';
+  }
+
+  function detectNearbySpoolTag(xPct, yPct) {
+    let best = null, bestD = 0.035;
+    for (const t of pranchaTags) {
+      const d = Math.hypot(t.xPct - xPct, t.yPct - yPct);
+      if (d < bestD) { bestD = d; best = t.tag; }
+    }
+    return best || '';
+  }
+
+  function renderPranchaMarkups() {
+    const svg = $('pvMarkupSvg');
+    if (!svg) return;
+    svg.setAttribute('viewBox', `0 0 ${pranchaBaseW} ${pranchaBaseH}`);
+    const list = getActivePranchaMarkups();
+    const parts = [];
+
+    for (const m of list) {
+      const stKey = getMarkupVisualStatusKey(m);
+      if (!matchesStatusFilter(stKey) || !matchesKindFilter(m)) continue;
+      const st = STATUS_META[stKey] || STATUS_META['not-started'];
+      const isSel = pranchaSelectedMarkupId === m.id;
+      const strokeW = Math.max(0.8, Math.min(10, (m.thickness || 1.4)));
+      if (m.kind === 'pipe' && Array.isArray(m.points) && m.points.length >= 2) {
+        const ptsAttr = m.points.map(([xp, yp]) => `${(xp * pranchaBaseW).toFixed(1)},${(yp * pranchaBaseH).toFixed(1)}`).join(' ');
+        parts.push(`<polyline class="pv-mk-pipe ${isSel ? 'is-sel' : ''}" data-mk-id="${escHtml(m.id)}" points="${ptsAttr}" stroke="${st.stroke}" stroke-width="${strokeW}" stroke-linecap="butt" stroke-linejoin="round" fill="none" />`);
+      } else if (m.kind === 'region' && Array.isArray(m.rect) && m.rect.length === 4) {
+        const [rx, ry, rw, rh] = m.rect;
+        const x = rx * pranchaBaseW, y = ry * pranchaBaseH, w = rw * pranchaBaseW, h = rh * pranchaBaseH;
+        const borderW = Math.max(0.8, Math.min(2.8, Math.min(w, h) * 0.035));
+        const fontSz = Math.max(4, Math.min(11, Math.min(w, h) * 0.20));
+        parts.push(`<g class="pv-mk-region ${isSel ? 'is-sel' : ''}" data-mk-id="${escHtml(m.id)}">
+          <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.max(1.5, borderW).toFixed(1)}" fill="${st.stroke}" fill-opacity="0.24" stroke="${st.stroke}" stroke-width="${borderW.toFixed(1)}" stroke-dasharray="${(borderW * 2.5).toFixed(1)} ${(borderW * 1.4).toFixed(1)}" />
+          ${m.label ? `<text x="${(x + 3).toFixed(1)}" y="${(y + fontSz + 2).toFixed(1)}" fill="${st.css}" stroke="none" font-size="${fontSz.toFixed(1)}" font-weight="700" font-family="system-ui, -apple-system, sans-serif">${escHtml(st.icon + ' ' + m.label)}</text>` : ''}
+        </g>`);
+      }
+    }
+
+    // Prévia ao vivo enquanto arrasta ou clica nas curvas para desenhar tubo / cavalete
+    if (draftShape) {
+      const stKey = pranchaMarkStatus === 'installed-prev' ? 'installed' : (pranchaMarkStatus === 'installed' ? 'installed-today' : pranchaMarkStatus);
+      const st = STATUS_META[stKey] || STATUS_META['installed-today'];
+      if (draftShape.kind === 'pipe' && Array.isArray(draftShape.points) && draftShape.points.length) {
+        const previewPts = [...draftShape.points, [draftShape.curX, draftShape.curY]];
+        const ptsAttr = previewPts.map(([xp, yp]) => `${(xp * pranchaBaseW).toFixed(1)},${(yp * pranchaBaseH).toFixed(1)}`).join(' ');
+        parts.push(`<polyline points="${ptsAttr}" stroke="${st.stroke}" stroke-width="${pranchaPipeThickness}" stroke-linecap="butt" stroke-linejoin="round" stroke-opacity="0.72" fill="none" />`);
+        const dotR = Math.max(1.2, Math.min(3.2, pranchaPipeThickness * 0.75));
+        for (const [xp, yp] of draftShape.points) {
+          parts.push(`<circle cx="${(xp * pranchaBaseW).toFixed(1)}" cy="${(yp * pranchaBaseH).toFixed(1)}" r="${dotR.toFixed(1)}" fill="#ffffff" stroke="${st.stroke}" stroke-width="${Math.max(0.6, dotR * 0.45).toFixed(1)}" />`);
+        }
+      } else if (draftShape.kind === 'region') {
+        const x = Math.min(draftShape.x1, draftShape.x2) * pranchaBaseW;
+        const y = Math.min(draftShape.y1, draftShape.y2) * pranchaBaseH;
+        const w = Math.abs(draftShape.x2 - draftShape.x1) * pranchaBaseW;
+        const h = Math.abs(draftShape.y2 - draftShape.y1) * pranchaBaseH;
+        parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${st.stroke}" fill-opacity="0.24" stroke="${st.stroke}" stroke-width="${Math.max(0.8, 2.2 / Math.max(pranchaZoom, 0.8)).toFixed(1)}" stroke-dasharray="4 2" />`);
+      }
+    }
+
+    svg.innerHTML = parts.join('');
+    svg.querySelectorAll('[data-mk-id]').forEach(el => {
+      el.addEventListener('click', e => {
+        e.stopPropagation();
+        const id = el.dataset.mkId;
+        const m = markupsMap[id] || Array.from(autoTracedByTag.values()).find(x => x.id === id);
+        if (!m) return;
+        if (pranchaTool === 'mark') {
+          if (m.linkedTag) {
+            const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+            applyStatusToTag(m.linkedTag, pranchaMarkStatus, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
+          } else {
+            updateMarkupStatus(id, pranchaMarkStatus);
+          }
+          return;
+        }
+        if (m.isAutoTraced && m.linkedTag) {
+          const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+          onPranchaTagClick(m.linkedTag, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
+          return;
+        }
+        pranchaSelectedMarkupId = id;
+        pranchaSelectedTag = m.linkedTag || null;
+        renderPranchaMarkups();
+        showMarkupInspectorCard(m);
+      });
+      el.addEventListener('contextmenu', e => {
+        const id = el.dataset.mkId;
+        if (!markupsMap[id]) return;
+        e.preventDefault();
+        e.stopPropagation();
+        deleteMarkupById(id);
+      });
+    });
+    updateMarkupPopoverPosition();
+  }
+
+  function deleteMarkupById(id) {
+    const m = markupsMap[id];
+    if (!m || m.deleted) return;
+    m.deleted = true;
+    m.updatedAt = new Date().toISOString();
+    scheduleMarkupsSync();
+    if (pranchaSelectedMarkupId === id) {
+      pranchaSelectedMarkupId = null;
+      if ($('pvTagCard')) $('pvTagCard').hidden = true;
+    }
+    const pop = $('pvMarkupPopover');
+    if (pop) pop.hidden = true;
+    renderPranchaMarkups();
+    setStatusMsg(`Marcação "${m.label || (m.kind === 'region' ? 'Cavalete' : 'Tubo')}" cancelada.`);
+  }
+
+  function updateMarkupPopoverPosition() {
+    const pop = $('pvMarkupPopover');
+    const vp = $('pvViewport');
+    if (!pop || !vp) return;
+    const m = pranchaSelectedMarkupId ? markupsMap[pranchaSelectedMarkupId] : null;
+    if (!m || m.deleted || m.pranchaKey !== getActivePranchaKey()) {
+      pop.hidden = true;
+      return;
+    }
+    let axPct = 0.5, ayPct = 0.5;
+    if (m.kind === 'region' && Array.isArray(m.rect) && m.rect.length === 4) {
+      axPct = m.rect[0] + m.rect[2];
+      ayPct = m.rect[1];
+    } else if (m.kind === 'pipe' && Array.isArray(m.points) && m.points.length >= 2) {
+      const [p1, p2] = m.points;
+      axPct = (p1[0] + p2[0]) / 2;
+      ayPct = Math.min(p1[1], p2[1]);
+    }
+    const px = axPct * pranchaBaseW * pranchaZoom + pranchaPanX;
+    const py = ayPct * pranchaBaseH * pranchaZoom + pranchaPanY;
+    const vw = vp.clientWidth || 600;
+    const vh = vp.clientHeight || 400;
+    const clampedX = Math.max(96, Math.min(vw - 96, px));
+    const clampedY = Math.max(44, Math.min(vh - 20, py));
+
+    if (pop.dataset.mkId !== m.id) {
+      pop.dataset.mkId = m.id;
+      pop.innerHTML = `
+        <div class="pv-mk-pop-grp">
+          <button type="button" class="pv-mk-act-btn is-blue" id="pvMkQuickToday" title="Marcar como Instalado Hoje (Azul)">🔵 Hoje</button>
+          <button type="button" class="pv-mk-act-btn is-green" id="pvMkQuickPrev" title="Marcar como Instalado Anterior (Verde)">🟢 Anterior</button>
+          <button type="button" class="pv-mk-del-btn" id="pvMkQuickDel" title="Cancelar esta marcação">✕ Cancelar</button>
+        </div>
+      `;
+      const btnToday = $('pvMkQuickToday');
+      if (btnToday) btnToday.onclick = ev => { ev.stopPropagation(); updateMarkupStatus(m.id, 'installed-today'); };
+      const btnPrev = $('pvMkQuickPrev');
+      if (btnPrev) btnPrev.onclick = ev => { ev.stopPropagation(); updateMarkupStatus(m.id, 'installed-prev'); };
+      const btnDel = $('pvMkQuickDel');
+      if (btnDel) btnDel.onclick = ev => { ev.stopPropagation(); deleteMarkupById(m.id); };
+    }
+    pop.style.left = clampedX.toFixed(1) + 'px';
+    pop.style.top = clampedY.toFixed(1) + 'px';
+    pop.hidden = false;
+  }
+
+  function updateMarkupStatus(id, newStatus) {
+    const m = markupsMap[id];
+    if (!m) return;
+    const isPrev = newStatus === 'installed-prev';
+    const isToday = newStatus === 'installed-today';
+    const dbStatus = (isPrev || isToday) ? 'installed' : newStatus;
+    const targetDate = isPrev ? yesterdayLocalStr() : todayLocalStr();
+    if (m.linkedTag) {
+      const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+      applyStatusToTag(m.linkedTag, newStatus, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
+    }
+    m.status = dbStatus;
+    m.statusDate = targetDate;
+    m.updatedAt = new Date().toISOString();
+    scheduleMarkupsSync();
+    renderPranchaMarkups();
+    const stKey = getMarkupVisualStatusKey(m);
+    const st = STATUS_META[stKey] || STATUS_META['not-started'];
+    setStatusMsg(`${m.label || (m.kind === 'region' ? 'Cavalete' : 'Tubo')} marcado como ${st.icon} ${st.label}.`);
+    if (pranchaSelectedMarkupId === id) showMarkupInspectorCard(m);
+  }
+
+  function showMarkupInspectorCard(m) {
+    const card = $('pvTagCard');
+    if (!card || !m) return;
+    const stKey = getMarkupVisualStatusKey(m);
+    const st = STATUS_META[stKey] || STATUS_META['not-started'];
+    const kindLabel = m.kind === 'region' ? '🔧 Cavalete / Região' : (m.linkedTag ? `🧵 Tubo (TAG ${m.linkedTag})` : '📏 Tubo ≤ 2" / Encaminhamento');
+
+    card.innerHTML = `
+      <div class="pv-card-head">
+        <div>
+          <span class="pv-st-badge" style="background:${st.bg};color:${st.css};border-color:${st.border};">${st.icon} ${st.label}</span>
+          <h3>${escHtml(m.label || kindLabel)}</h3>
+        </div>
+        <button type="button" class="pv-card-x" id="pvTagCardClose" aria-label="Fechar">×</button>
+      </div>
+      <dl class="pv-card-dl">
+        <dt>Tipo</dt><dd>${escHtml(kindLabel)}</dd>
+        <dt>Data</dt><dd>${escHtml(m.statusDate || extractDateYmd(m.updatedAt) || '—')}</dd>
+        ${m.linkedTag ? `<dt>TAG Spool</dt><dd>${escHtml(m.linkedTag)} (sincronizado)</dd>` : ''}
+      </dl>
+      <div class="pv-st-grid">
+        <button type="button" class="pv-st-btn ${stKey === 'installed-today' ? 'active-green' : ''}" data-mk-st="installed-today">🔵 Inst. Hoje</button>
+        <button type="button" class="pv-st-btn ${stKey === 'installed' ? 'active-green' : ''}" data-mk-st="installed-prev">🟢 Inst. Anterior</button>
+        <button type="button" class="pv-st-btn ${stKey === 'received' ? 'active-amber' : ''}" data-mk-st="received">🟡 Em andamento</button>
+        <button type="button" class="pv-st-btn ${stKey === 'rejected' ? 'active-red' : ''}" data-mk-st="rejected">🔴 Pendência</button>
+        <button type="button" class="pv-st-btn ${stKey === 'not-started' ? 'active-gray' : ''}" data-mk-st="not-started" style="grid-column:1/-1;">⚪ Pendente</button>
+      </div>
+      <div class="pv-card-actions">
+        <button type="button" class="pv-btn" id="pvMkRename">✏️ Nome / TAG</button>
+        <button type="button" class="pv-btn" id="pvMkDelete" style="color:#b91c1c;border-color:#fca5a5;">🗑️ Apagar</button>
+      </div>
+    `;
+    card.hidden = false;
+
+    $('pvTagCardClose').onclick = () => {
+      card.hidden = true;
+      pranchaSelectedMarkupId = null;
+      renderPranchaMarkups();
+    };
+    card.querySelectorAll('[data-mk-st]').forEach(btn => {
+      btn.onclick = () => updateMarkupStatus(m.id, btn.dataset.mkSt);
+    });
+    $('pvMkRename').onclick = () => {
+      const novo = prompt('Nome do cavalete / encaminhamento (ou número da TAG de 4 dígitos para vincular ao Spool):', m.label || m.linkedTag || '');
+      if (novo === null) return;
+      const trimmed = novo.trim();
+      if (/^\d{4}$/.test(trimmed)) {
+        m.linkedTag = trimmed;
+        m.label = `TAG ${trimmed}`;
+      } else {
+        m.label = trimmed;
+      }
+      m.updatedAt = new Date().toISOString();
+      scheduleMarkupsSync();
+      renderPranchaMarkups();
+      showMarkupInspectorCard(m);
+    };
+    $('pvMkDelete').onclick = () => deleteMarkupById(m.id);
+  }
+
+  function undoLastMarkup() {
+    const key = getActivePranchaKey();
+    const list = Object.values(markupsMap)
+      .filter(m => m && !m.deleted && m.pranchaKey === key)
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    if (!list.length) {
+      if (typeof toast === 'function') toast('Nenhuma marcação manual para desfazer nesta prancha.', true);
+      setStatusMsg('Nenhuma marcação manual para desfazer nesta prancha.');
+      return;
+    }
+    const last = list[0];
+    last.deleted = true;
+    last.updatedAt = new Date().toISOString();
+    scheduleMarkupsSync();
+    if (pranchaSelectedMarkupId === last.id) {
+      pranchaSelectedMarkupId = null;
+      if ($('pvTagCard')) $('pvTagCard').hidden = true;
+    }
+    renderPranchaMarkups();
+    setStatusMsg(`Desfeito: ${last.label || 'última marcação'} (${list.length - 1} restante(s)).`);
+  }
+
+  function clearAllPranchaMarkups() {
+    const list = getActivePranchaMarkups();
+    if (!list.length) {
+      if (typeof toast === 'function') toast('Não há marcações nesta prancha para limpar.', true);
+      return;
+    }
+    if (!confirm(`Limpar todas as ${list.length} marcações de tubos/cavaletes desta prancha? (As TAGs no controle de spools não são apagadas.)`)) return;
+    const now = new Date().toISOString();
+    list.forEach(m => { m.deleted = true; m.updatedAt = now; });
+    pranchaSelectedMarkupId = null;
+    if ($('pvTagCard')) $('pvTagCard').hidden = true;
+    scheduleMarkupsSync();
+    renderPranchaMarkups();
+    setStatusMsg(`Todas as ${list.length} marcações desta prancha foram limpas.`);
+  }
+
+  function snapPipePoint(prevPt, rawPt, shiftKey) {
+    let x2 = rawPt.xPct, y2 = rawPt.yPct;
+    if (!shiftKey && prevPt) {
+      const dxPx = (x2 - prevPt[0]) * pranchaBaseW;
+      const dyPx = (y2 - prevPt[1]) * pranchaBaseH;
+      if (Math.abs(dxPx) > Math.abs(dyPx) * 3.5) y2 = prevPt[1];
+      else if (Math.abs(dyPx) > Math.abs(dxPx) * 3.5) x2 = prevPt[0];
+    }
+    return [x2, y2];
+  }
+
+  function commitDraftPipe(points) {
+    if (!Array.isArray(points) || points.length < 2) return;
+    // Remove pontos duplicados muito próximos
+    const cleanPts = [points[0]];
+    for (let i = 1; i < points.length; i++) {
+      const prev = cleanPts[cleanPts.length - 1];
+      if (Math.hypot(points[i][0] - prev[0], points[i][1] - prev[1]) > 0.00025) {
+        cleanPts.push(points[i]);
+      }
+    }
+    if (cleanPts.length < 2) return;
+
+    const id = 'mk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    const now = new Date().toISOString();
+    const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+
+    // Mede automaticamente a espessura real do tubo no início ou meio do primeiro trecho
+    let autoThickness = pranchaPipeThickness;
+    const p0 = cleanPts[0], p1 = cleanPts[1];
+    const measured = measurePipeAtPoint(p0[0] * pranchaBaseW, p0[1] * pranchaBaseH)
+      || measurePipeAtPoint(((p0[0] + p1[0]) / 2) * pranchaBaseW, ((p0[1] + p1[1]) / 2) * pranchaBaseH);
+    if (measured && measured.thickness) autoThickness = measured.thickness;
+
+    const isPrevInst = pranchaMarkStatus === 'installed-prev';
+    const isTodayInst = pranchaMarkStatus === 'installed-today' || pranchaMarkStatus === 'installed';
+    const realDbStatus = (isPrevInst || isTodayInst) ? 'installed' : pranchaMarkStatus;
+    const realDate = isPrevInst ? yesterdayLocalStr() : todayLocalStr();
+    const stLabel = isPrevInst ? '🟢 Instalado (Anterior)' : (isTodayInst ? '🔵 Instalado Hoje' : (STATUS_META[pranchaMarkStatus]?.label || pranchaMarkStatus));
+
+    const midPt = cleanPts[Math.floor(cleanPts.length / 2)];
+    const nearTag = pranchaSelectedTag || detectNearbySpoolTag(midPt[0], midPt[1]);
+    markupsMap[id] = {
+      id,
+      pranchaKey: getActivePranchaKey(),
+      kind: 'pipe',
+      points: cleanPts,
+      thickness: autoThickness,
+      linkedTag: nearTag,
+      label: nearTag ? `Tubo TAG ${nearTag}` : (cleanPts.length > 2 ? 'Encaminhamento c/ curva' : 'Encaminhamento / Cavalete'),
+      status: realDbStatus,
+      statusDate: realDate,
+      updatedAt: now
+    };
+    if (nearTag) {
+      applyStatusToTag(nearTag, pranchaMarkStatus, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
+    }
+    setStatusMsg(nearTag
+      ? `Tubo pintado (${cleanPts.length - 1} trecho(s)) e vinculado à TAG ${nearTag} (${stLabel}).`
+      : `Encaminhamento pintado (${cleanPts.length - 1} trecho(s) · ${stLabel}).`);
+    scheduleMarkupsSync();
+    renderPranchaMarkups();
+  }
+
+  function bindViewportPanZoom() {
+    const vp = $('pvViewport');
+    if (!vp) return;
+    let dragging = false, startX = 0, startY = 0, origX = 0, origY = 0;
+
+    vp.addEventListener('wheel', e => {
+      // Permite zoom com a bolinha do mouse sobre toda a prancha (incluindo sobre TAGs)
+      if (e.target.closest('.pv-tag-card')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = vp.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const delta = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+      const factor = delta < 0 ? 1.22 : 1 / 1.22;
+      const newZoom = Math.max(0.08, Math.min(12, pranchaZoom * factor));
+      const scaleRatio = newZoom / pranchaZoom;
+      pranchaPanX = mx - (mx - pranchaPanX) * scaleRatio;
+      pranchaPanY = my - (my - pranchaPanY) * scaleRatio;
+      pranchaZoom = newZoom;
+      applyPranchaTransform();
+    }, { passive: false, capture: true });
+
+    vp.addEventListener('contextmenu', e => {
+      // Botão direito durante traçado de tubo com curvas -> conclui o trecho!
+      if (draftShape && draftShape.kind === 'pipe' && !draftShape.isDrag) {
+        e.preventDefault();
+        e.stopPropagation();
+        const pts = draftShape.points.slice();
+        draftShape = null;
+        if (pts.length >= 2) commitDraftPipe(pts);
+        else renderPranchaMarkups();
+      }
+    });
+
+    vp.addEventListener('pointerdown', e => {
+      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-bar, .pv-mark-bar, button.pv-card-x')) return;
+
+      // Modo Marcar Tubo: arrastar reto (de tanto a tanto) OU clicar ponto-a-ponto fazendo curvas (L/U/Z)
+      if (pranchaTool === 'pipe' && e.button === 0) {
+        if (e.target.closest('.pv-hotspot')) return;
+        const p = clientToPranchaPct(e.clientX, e.clientY);
+        if (!p) return;
+
+        // Já estamos em modo polilinha (clicando nas curvas)?
+        if (draftShape && draftShape.kind === 'pipe' && !draftShape.isDrag) {
+          const lastPt = draftShape.points[draftShape.points.length - 1];
+          const [sx, sy] = snapPipePoint(lastPt, p, e.shiftKey);
+          const distScreenPx = Math.hypot((sx - lastPt[0]) * pranchaBaseW * pranchaZoom, (sy - lastPt[1]) * pranchaBaseH * pranchaZoom);
+
+          // Duplo clique ou clique no último ponto -> conclui a polilinha!
+          if (e.detail >= 2 || distScreenPx < 7) {
+            const pts = draftShape.points.slice();
+            if (distScreenPx >= 7) pts.push([sx, sy]);
+            draftShape = null;
+            if (pts.length >= 2) commitDraftPipe(pts);
+            else renderPranchaMarkups();
+            return;
+          }
+          // Adiciona curva/vértice e continua traçando!
+          draftShape.points.push([sx, sy]);
+          draftShape.curX = sx;
+          draftShape.curY = sy;
+          setStatusMsg(`🖍️ ${draftShape.points.length} ponto(s) · Clique na próxima curva ou dê duplo clique / botão direito / Enter para concluir (Backspace desfaz curva · Esc cancela).`);
+          renderPranchaMarkups();
+          return;
+        }
+
+        const hitMkEl = e.target.closest('[data-mk-id]');
+        draftShape = {
+          kind: 'pipe',
+          points: [[p.xPct, p.yPct]],
+          curX: p.xPct,
+          curY: p.yPct,
+          isDrag: true,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          hitMkId: hitMkEl ? hitMkEl.dataset.mkId : null
+        };
+        try { vp.setPointerCapture(e.pointerId); } catch (_) { }
+        renderPranchaMarkups();
+        return;
+      }
+
+      // Modo Marcar Cavalete / Região inteira (arrasta retângulo)
+      if (pranchaTool === 'region' && e.button === 0) {
+        if (e.target.closest('.pv-hotspot')) return;
+        const p = clientToPranchaPct(e.clientX, e.clientY);
+        if (!p) return;
+        const hitMkEl = e.target.closest('[data-mk-id]');
+        draftShape = { kind: 'region', x1: p.xPct, y1: p.yPct, x2: p.xPct, y2: p.yPct, hitMkId: hitMkEl ? hitMkEl.dataset.mkId : null };
+        try { vp.setPointerCapture(e.pointerId); } catch (_) { }
+        renderPranchaMarkups();
+        return;
+      }
+
+      if (e.target.closest('.pv-hotspot, [data-mk-id], button')) return;
+      if (pranchaSelectedMarkupId) {
+        pranchaSelectedMarkupId = null;
+        if ($('pvTagCard')) $('pvTagCard').hidden = true;
+        renderPranchaMarkups();
+      }
+      dragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      origX = pranchaPanX;
+      origY = pranchaPanY;
+      vp.classList.add('is-grabbing');
+      try { vp.setPointerCapture(e.pointerId); } catch (_) { }
+    });
+    vp.addEventListener('pointermove', e => {
+      if (draftShape) {
+        const p = clientToPranchaPct(e.clientX, e.clientY);
+        if (p) {
+          if (draftShape.kind === 'pipe') {
+            const lastPt = draftShape.points[draftShape.points.length - 1];
+            const [sx, sy] = snapPipePoint(lastPt, p, e.shiftKey);
+            draftShape.curX = sx;
+            draftShape.curY = sy;
+          } else {
+            draftShape.x2 = p.xPct;
+            draftShape.y2 = p.yPct;
+          }
+          renderPranchaMarkups();
+        }
+        return;
+      }
+      if (!dragging) return;
+      pranchaPanX = origX + (e.clientX - startX);
+      pranchaPanY = origY + (e.clientY - startY);
+      applyPranchaTransform();
+    });
+    const endDrag = (e) => {
+      if (draftShape && draftShape.kind === 'pipe') {
+        if (draftShape.isDrag) {
+          const dragPx = e ? Math.hypot(e.clientX - draftShape.startClientX, e.clientY - draftShape.startClientY) : 0;
+          if (dragPx >= 10) {
+            // Arrastou direto de A até B -> salva trecho reto imediatamente!
+            const pts = [draftShape.points[0], [draftShape.curX, draftShape.curY]];
+            draftShape = null;
+            commitDraftPipe(pts);
+          } else if (draftShape.hitMkId && markupsMap[draftShape.hitMkId]) {
+            // Clique simples em cima de uma marcação existente -> abre botão Cancelar marcação
+            const mkId = draftShape.hitMkId;
+            draftShape = null;
+            pranchaSelectedMarkupId = mkId;
+            pranchaSelectedTag = markupsMap[mkId].linkedTag || null;
+            renderPranchaMarkups();
+            showMarkupInspectorCard(markupsMap[mkId]);
+          } else {
+            // Clique simples em tubo -> ativa modo polilinha com curvas!
+            draftShape.isDrag = false;
+            setStatusMsg('🖍️ Modo curva ativo: mova o cursor e clique nas curvas do tubo · Duplo clique, botão direito ou Enter para concluir · Esc cancela.');
+            renderPranchaMarkups();
+          }
+        }
+        dragging = false;
+        vp.classList.remove('is-grabbing');
+        return;
+      }
+
+      if (draftShape && draftShape.kind === 'region') {
+        const s = draftShape;
+        draftShape = null;
+        const dx = Math.abs(s.x2 - s.x1), dy = Math.abs(s.y2 - s.y1);
+        if (Math.hypot(dx, dy) <= 0.0004 && s.hitMkId && markupsMap[s.hitMkId]) {
+          pranchaSelectedMarkupId = s.hitMkId;
+          pranchaSelectedTag = markupsMap[s.hitMkId].linkedTag || null;
+          renderPranchaMarkups();
+          showMarkupInspectorCard(markupsMap[s.hitMkId]);
+        } else if (Math.hypot(dx, dy) > 0.0004) {
+          const id = 'mk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+          const now = new Date().toISOString();
+          const isPrevInst = pranchaMarkStatus === 'installed-prev';
+          const isTodayInst = pranchaMarkStatus === 'installed-today' || pranchaMarkStatus === 'installed';
+          const realDbStatus = (isPrevInst || isTodayInst) ? 'installed' : pranchaMarkStatus;
+          const realDate = isPrevInst ? yesterdayLocalStr() : todayLocalStr();
+          const stLabel = isPrevInst ? '🟢 Instalado (Anterior)' : (isTodayInst ? '🔵 Instalado Hoje' : (STATUS_META[pranchaMarkStatus]?.label || pranchaMarkStatus));
+
+          const rx = Math.min(s.x1, s.x2), ry = Math.min(s.y1, s.y2);
+          const eqLabel = detectNearbyEquipmentLabel(rx, ry, dx, dy) || 'Cavalete / Equipamento';
+          markupsMap[id] = {
+            id,
+            pranchaKey: getActivePranchaKey(),
+            kind: 'region',
+            rect: [rx, ry, dx, dy],
+            linkedTag: '',
+            label: eqLabel,
+            status: realDbStatus,
+            statusDate: realDate,
+            updatedAt: now
+          };
+          setStatusMsg(`Cavalete "${eqLabel}" marcado (${stLabel}).`);
+          scheduleMarkupsSync();
+        }
+        renderPranchaMarkups();
+      }
+      dragging = false;
+      vp.classList.remove('is-grabbing');
+    };
+    vp.addEventListener('pointerup', endDrag);
+    vp.addEventListener('pointercancel', endDrag);
+  }
+
+  /* ================= Painel Lateral da Prancha (TAGs + Importação em Lote) ================= */
+  function renderPranchaSidebarList() {
+    const el = $('pvPranchaSelect');
+    const list = getActiveSheetList();
+    const icon = isSupportMode() ? '🔩' : '📐';
+    if (el) {
+      el.innerHTML = list.map(p =>
+        `<option value="${escHtml(p.id)}" ${p.id === activePranchaId ? 'selected' : ''}>${icon} [${escHtml(p.pavimento)}] ${escHtml(p.code)} — ${escHtml(p.area)}</option>`
+      ).join('');
+    }
+    const isCustom = String(activePranchaId || '').startsWith('custom-');
+    const delBtn = $('pvBtnDelPrancha');
+    if (delBtn) delBtn.hidden = !isCustom;
+    const mvBtn = $('pvBtnMoveCat');
+    if (mvBtn) {
+      mvBtn.hidden = !isCustom;
+      mvBtn.textContent = isSupportMode() ? '📐 Mover p/ Pranchas' : '🔩 Mover p/ Suportes';
+    }
+  }
+
+  function renderVistasBar(prancha) {
+    const bar = $('pvVistasBar');
+    if (!bar) return;
+    const vistas = Array.isArray(prancha?.vistas) && prancha.vistas.length
+      ? prancha.vistas
+      : [{ id: 'geral', label: 'Prancha Completa', box: [0, 0, 1, 1] }];
+    bar.innerHTML = `<span class="pv-vistas-lbl">Vistas / Cortes:</span>` + vistas.map(v =>
+      `<button type="button" class="pv-vista-pill ${v.id === pranchaActiveVistaId ? 'on' : ''}" data-pv-vista="${escHtml(v.id)}">${escHtml(v.label)}</button>`
+    ).join('');
+    bar.querySelectorAll('[data-pv-vista]').forEach(btn => {
+      btn.onclick = () => {
+        const v = vistas.find(x => x.id === btn.dataset.pvVista);
+        jumpToVista(v);
+        try { btn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' }); } catch (_) { }
+      };
+    });
+    if (!bar.dataset.wheelBound) {
+      bar.dataset.wheelBound = '1';
+      bar.addEventListener('wheel', e => {
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && bar.scrollWidth > bar.clientWidth) {
+          e.preventDefault();
+          bar.scrollLeft += e.deltaY;
+        }
+      }, { passive: false });
+    }
+  }
+
+  function renderPranchaTagsPanel() {
+    const listEl = $('pvTagsList');
+    const kpiEl = $('pvTagsKpi');
+    if (!listEl) return;
+
+    // Lista única de TAGs desta prancha ordenadas numericamente
+    const uniqueMap = new Map();
+    pranchaTags.forEach(t => { if (!uniqueMap.has(t.tag)) uniqueMap.set(t.tag, t); });
+    const uniqueTags = Array.from(uniqueMap.keys()).sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }));
+
+    let installed = 0, installedToday = 0, received = 0, pending = 0, unreg = 0;
+    const enriched = uniqueTags.map(tag => {
+      const sp = findSpoolByTag(tag);
+      const stKey = getVisualStatusKey(sp);
+      if (stKey === 'installed-today') { installed++; installedToday++; }
+      else if (stKey === 'installed') installed++;
+      else if (stKey === 'received') received++;
+      else if (stKey === 'unregistered') unreg++;
+      else pending++;
+      return { tag, sp, stKey };
+    });
+
+    if (kpiEl) {
+      const pct = uniqueTags.length ? Math.round((installed / uniqueTags.length) * 100) : 0;
+      let typeSummaryHtml = '';
+      if (isSupportMode() && pranchaTags.length) {
+        const byType = new Map();
+        pranchaTags.forEach(t => {
+          const bt = t.baseTag || String(t.tag).replace(/\s*#\d+$/, '');
+          byType.set(bt, (byType.get(bt) || 0) + 1);
+        });
+        const chips = Array.from(byType.entries())
+          .sort((a, b) => a[0].localeCompare(b[0], 'pt-BR', { numeric: true }))
+          .map(([bt, cnt]) => `<button type="button" class="pv-sup-chip ${pranchaTagSearch.toUpperCase() === bt ? 'on' : ''}" data-sup-type="${escHtml(bt)}" title="Filtrar por ${escHtml(bt)}">${escHtml(bt)} <b>(${cnt})</b></button>`)
+          .join('');
+        typeSummaryHtml = `<div class="pv-sup-summary" style="grid-column:1/-1;">${chips}</div>`;
+      }
+      kpiEl.innerHTML = `
+        <div class="pv-kpi-box"><span>${isSupportMode() ? 'Suportes' : 'TAGs'}</span><strong>${uniqueTags.length}</strong></div>
+        <div class="pv-kpi-box today"><span>Hoje 🔵</span><strong>${installedToday}</strong></div>
+        <div class="pv-kpi-box ok"><span>Inst. 🟢</span><strong>${installed} (${pct}%)</strong></div>
+        <div class="pv-kpi-box warn"><span>Receb.</span><strong>${received}</strong></div>
+        ${typeSummaryHtml}
+      `;
+      kpiEl.querySelectorAll('[data-sup-type]').forEach(btn => {
+        btn.onclick = () => {
+          const bt = btn.dataset.supType;
+          pranchaTagSearch = (pranchaTagSearch.toUpperCase() === bt) ? '' : bt;
+          if ($('pvTagSearch')) $('pvTagSearch').value = pranchaTagSearch;
+          renderPranchaTagsPanel();
+        };
+      });
+    }
+
+    const term = pranchaTagSearch.trim().toLowerCase();
+    const filtered = enriched.filter(row => {
+      if (!matchesStatusFilter(row.stKey)) return false;
+      if (!tagMatchesKindFilter(row.tag)) return false;
+      if (term && !row.tag.toLowerCase().includes(term)) return false;
+      return true;
+    });
+
+    const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+    const areaName = curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '';
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<p class="pv-empty-note">${uniqueTags.length ? 'Nenhuma TAG encontrada com esse filtro.' : 'Nenhuma TAG de 4 dígitos detectada nesta folha.'}</p>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered.map(row => {
+      const st = STATUS_META[row.stKey] || STATUS_META['not-started'];
+      const isActive = pranchaSelectedTag === row.tag;
+      return `
+        <div class="pv-tag-row ${isActive ? 'is-active' : ''}" data-tag="${escHtml(row.tag)}">
+          <button type="button" class="pv-tag-row-main" data-act="focus">
+            <span class="pv-dot" style="background:${st.css}"></span>
+            <strong>TAG ${escHtml(row.tag)}</strong>
+            <small>${st.label}</small>
+          </button>
+          <div class="pv-tag-row-btns">
+            <button type="button" class="pv-ic-btn ${row.stKey === 'installed' ? 'on-green' : ''}" data-act="installed" title="Marcar Instalado">🟢</button>
+            <button type="button" class="pv-ic-btn ${row.stKey === 'received' ? 'on-amber' : ''}" data-act="received" title="Marcar Recebido">🟡</button>
+            <button type="button" class="pv-ic-btn" data-act="caderno" title="Abrir ficha no Caderno">📑</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    listEl.querySelectorAll('.pv-tag-row').forEach(r => {
+      const tag = r.dataset.tag;
+      r.querySelector('[data-act="focus"]').onclick = () => focusTagOnPrancha(tag);
+      r.querySelector('[data-act="installed"]').onclick = () => {
+        const sp = findSpoolByTag(tag);
+        applyStatusToTag(tag, sp?.status === 'installed' ? 'not-started' : 'installed', areaName);
+      };
+      r.querySelector('[data-act="received"]').onclick = () => {
+        const sp = findSpoolByTag(tag);
+        applyStatusToTag(tag, sp?.status === 'received' ? 'not-started' : 'received', areaName);
+      };
+      r.querySelector('[data-act="caderno"]').onclick = () => {
+        const cad = findCadernoForTag(tag);
+        if (cad) openCadernoAtTag(cad.id, tag);
+      };
+    });
+  }
+
+  function importAllPranchaTagsToSpools() {
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const dhCode = getActiveDhCode();
+    const isSup = isSupportMode();
+    const areaName = curPrancha
+      ? `${curPrancha.pavimento} · ${curPrancha.code || curPrancha.area}`
+      : (isSup ? 'Projeto de Suportes' : 'Projeto Hidráulico');
+    const uniqueTags = Array.from(new Set(pranchaTags.map(t => t.tag)));
+    if (!uniqueTags.length) {
+      if (typeof toast === 'function') toast('Nenhuma TAG detectada nesta prancha para importar.', true);
+      return;
+    }
+    let added = 0;
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    const now = new Date().toISOString();
+
+    if (isSup) {
+      if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) return;
+      for (const tag of uniqueTags) {
+        if (!findSpoolByTag(tag, dhCode)) {
+          const baseType = String(tag).replace(/\s*#\d+$/, '');
+          spoolSupportDb.push({
+            id: 'support-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+            kind: 'support',
+            number: String(tag).trim(),
+            dh: dhNorm,
+            area: typeof normalizeSector === 'function' ? normalizeSector(areaName) : areaName,
+            sectorName: areaName,
+            supportType: 'fixed',
+            status: 'not-started',
+            notes: `Tipo ${baseType} · Prancha ${curPrancha?.code || ''}`,
+            createdAt: now,
+            updatedAt: now
+          });
+          added++;
+        }
+      }
+      if (added > 0 && typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+      if (typeof renderSpools === 'function') renderSpools();
+    } else {
+      for (const tag of uniqueTags) {
+        if (!findSpoolByTag(tag, dhCode)) {
+          ensureSpoolForTag(tag, areaName, dhCode);
+          added++;
+        }
+      }
+    }
+    refreshSpoolVisuals();
+    if (typeof toast === 'function') {
+      const dest = isSup ? 'Lista de Suportes' : 'Controle de Spools';
+      toast(added > 0 ? `${added} ${isSup ? 'suportes' : 'TAGs'} do ${dhCode} cadastrados na ${dest}!` : `Todos os ${uniqueTags.length} itens desta prancha já estavam cadastrados.`);
+    }
+  }
+
+  async function importAllCadernoSupports() {
+    if (!cadernoPdfDoc || !isSupportCadernoMode()) return;
+    if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) return;
+    const cad = getCadernosList().find(c => c.id === activeCadernoId);
+    const dhCode = getActiveDhCode();
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    const fallbackArea = cad ? `${cad.pavimento} · ${cad.area || cad.code}` : 'Caderno de Suportes';
+
+    setBusy(`Lendo suportes e quantidades em ${cadernoPdfDoc.numPages} páginas…`);
+    // code -> { page, rows: [{ ambiente, qty }], totalQty }
+    const foundTypes = new Map();
+    const addRow = (code, ambiente, qty, page) => {
+      if (!code || qty < 1 || qty > 300) return;
+      const entry = foundTypes.get(code) || { page, rows: [], totalQty: 0 };
+      const ambClean = String(ambiente || '').replace(/\s+/g, ' ').trim();
+      const dup = entry.rows.find(r => r.ambiente === ambClean && r.qty === qty);
+      if (!dup) {
+        entry.rows.push({ ambiente: ambClean, qty });
+        entry.totalQty += qty;
+      }
+      foundTypes.set(code, entry);
+    };
+
+    try {
+      for (let p = 1; p <= cadernoPdfDoc.numPages; p++) {
+        const page = await cadernoPdfDoc.getPage(p);
+        const tc = await page.getTextContent();
+        const items = tc.items || [];
+        const fullText = items.map(i => i.str).join(' ');
+
+        // 1) Agrupa itens por linha visual (Y) para ler a tabela SETOR | AMBIENTE | TAG | QTDE.
+        const rowMap = new Map();
+        for (const it of items) {
+          const s = (it.str || '').trim();
+          if (!s) continue;
+          const yKey = Math.round((it.transform?.[5] || 0) / 4);
+          if (!rowMap.has(yKey)) rowMap.set(yKey, []);
+          rowMap.get(yKey).push({ x: it.transform?.[4] || 0, s });
+        }
+        const visualRows = Array.from(rowMap.entries())
+          .sort((a, b) => b[0] - a[0])
+          .map(([, cols]) => cols.sort((a, b) => a.x - b.x).map(c => c.s).join(' '));
+
+        let pageMatchedTable = false;
+        for (const line of visualRows) {
+          // Ex.: "SETOR 04 11 - FAN WALL 04A ST-0011 14"
+          const rm = line.match(/SETOR\s*\d+\s+(.+?)\s+((?:ST|SUP|SM|SF|SG|SA|SH|SP)-?\d{2,5}[A-Z]?)\s+(\d{1,3})\b/i);
+          if (rm) {
+            const amb = rm[1].trim();
+            const code = normalizeSupportCode(rm[2]);
+            const qty = parseInt(rm[3], 10);
+            if (qty > 0 && qty <= 300) {
+              addRow(code, amb, qty, p);
+              pageMatchedTable = true;
+            }
+          }
+        }
+
+        // 2) Fallback no texto linear (caso célula de quantidade tenha leve deslocamento vertical)
+        if (!pageMatchedTable) {
+          const tableRe = /SETOR\s*\d+\s+([^|]{2,60}?)\s+((?:ST|SUP|SM|SF|SG|SA|SH|SP)-?\d{2,5}[A-Z]?)\s+(\d{1,3})\b/gi;
+          let tm;
+          while ((tm = tableRe.exec(fullText)) !== null) {
+            const amb = tm[1].replace(/\b(AMBIENTE|TAG|QTDE\.?)\b/gi, '').trim();
+            const code = normalizeSupportCode(tm[2]);
+            const qty = parseInt(tm[3], 10);
+            if (qty > 0 && qty <= 300) {
+              addRow(code, amb, qty, p);
+              pageMatchedTable = true;
+            }
+          }
+        }
+
+        // 3) Fallback genérico (fichas sem tabela SETOR/AMBIENTE)
+        if (!pageMatchedTable) {
+          const matches = Array.from(new Set((fullText.match(SUPPORT_TAG_RE) || []).map(normalizeSupportCode)));
+          if (!matches.length) continue;
+          let qty = 1;
+          if (matches.length <= 3) {
+            const qm = fullText.match(/(?:QTD|QTY|QUANT(?:IDADE)?)\s*[:.]?\s*(\d{1,3})\b/i);
+            if (qm) qty = Math.max(1, Math.min(200, parseInt(qm[1], 10)));
+          }
+          for (const code of matches) {
+            if (!foundTypes.has(code)) addRow(code, '', qty, p);
+          }
+        }
+      }
+    } finally {
+      setBusy('');
+    }
+
+    if (!foundTypes.size) {
+      if (typeof toast === 'function') toast('Nenhum código de suporte (ex.: ST-0011) detectado neste caderno.', true);
+      return;
+    }
+
+    let added = 0;
+    const now = new Date().toISOString();
+    for (const [code, info] of foundTypes.entries()) {
+      const total = Math.max(1, info.totalQty || 1);
+      let idx = 0;
+      const rows = info.rows.length ? info.rows : [{ ambiente: '', qty: total }];
+      for (const r of rows) {
+        const secLabel = r.ambiente ? `${r.ambiente} (${cad?.code || 'Caderno'})` : fallbackArea;
+        for (let k = 0; k < r.qty; k++) {
+          idx++;
+          const tag = total > 1 ? `${code} #${idx}` : code;
+          if (!findSpoolByTag(tag, dhCode)) {
+            spoolSupportDb.push({
+              id: 'support-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+              kind: 'support',
+              number: tag,
+              dh: dhNorm,
+              area: typeof normalizeSector === 'function' ? normalizeSector(r.ambiente || fallbackArea) : (r.ambiente || fallbackArea),
+              sectorName: secLabel,
+              supportType: 'fixed',
+              status: 'not-started',
+              notes: `Tipo ${code} · Qtd total: ${total}${r.ambiente ? ` · Ambiente: ${r.ambiente} (${r.qty})` : ''} · Pág. ${info.page} · ${cad?.code || ''}`,
+              createdAt: now,
+              updatedAt: now
+            });
+            added++;
+          }
+        }
+      }
+    }
+    if (added > 0 && typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+    if (typeof renderSpools === 'function') renderSpools();
+    refreshSpoolVisuals();
+    if (typeof toast === 'function') {
+      toast(added > 0
+        ? `${added} suportes (${foundTypes.size} tipos) importados do caderno para a Lista de Suportes (${dhCode})!`
+        : `Todos os ${foundTypes.size} tipos de suporte deste caderno já estavam cadastrados.`);
+    }
+  }
+
+  function findSupportRecordByTag(tag, dhCode) {
+    if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) return null;
+    const norm = normalizeTag(tag);
+    if (!norm) return null;
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    return spoolSupportDb.find(it => {
+      const itDh = typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh;
+      return itDh === dhNorm && normalizeTag(it.number) === norm;
+    }) || null;
+  }
+
+  async function importAllProjectSupports(onProgress = null) {
+    if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) {
+      return { added: 0, updated: 0, totalTypes: 0, cadernosRead: 0, pranchasRead: 0 };
+    }
+    const report = (msg) => {
+      if (typeof onProgress === 'function') onProgress(msg);
+      else setBusy(msg);
+    };
+
+    try {
+      report('Carregando catálogo e PDFs do projeto…');
+      await ensurePdfJs();
+      await ensureCatalog();
+      if (!customDocs.length) {
+        try { await loadCustomDocsFromIdb(); } catch (_) { }
+      }
+      const dhs = Array.isArray(catalog?.dhs) ? catalog.dhs : [];
+      for (const d of dhs) {
+        if (d.manifestUrl) await ensureManifest(d.id);
+      }
+
+      const allCadernos = getAllSupportCadernosPrioritized();
+      const allPranchas = [];
+      const seenPr = new Set();
+      for (const [dhId, m] of manifests.entries()) {
+        (Array.isArray(m?.suportes) ? m.suportes : []).forEach(p => {
+          if (p?.id && !seenPr.has(p.id)) {
+            seenPr.add(p.id);
+            allPranchas.push({ ...p, dhId });
+          }
+        });
+      }
+      customDocs.filter(d => d.kind === 'suporte').forEach(p => {
+        if (p?.id && !seenPr.has(p.id)) {
+          seenPr.add(p.id);
+          allPranchas.push({ ...p, dhId: p.dhId || activeDhId });
+        }
+      });
+
+      let added = 0;
+      let updated = 0;
+      let cadernosRead = 0;
+      let pranchasRead = 0;
+      const importedTypes = new Set();
+      const now = new Date().toISOString();
+
+      // 1) Ler TODOS os Cadernos de Suportes (DF-SUP) e cadastrar por tipo + ambiente + quantidade + ficha técnica
+      for (let ci = 0; ci < allCadernos.length; ci++) {
+        const cad = allCadernos[ci];
+        const dhEntry = dhs.find(d => d.id === cad.dhId);
+        const dhCode = dhEntry?.dhCode || getActiveDhCode() || 'DH 04';
+        const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+        const fallbackArea = cad ? `${cad.pavimento || ''} · ${cad.area || cad.code}`.replace(/^ · /, '') : 'Caderno de Suportes';
+
+        report(`Lendo caderno ${ci + 1}/${allCadernos.length}: ${cad.code}…`);
+        let idxMap;
+        try {
+          idxMap = await indexSupportCaderno(cad, null, { silent: true });
+          cadernosRead++;
+        } catch (err) {
+          console.warn('ProjetosVistas: falha ao ler caderno de suportes', cad.code, err);
+          continue;
+        }
+
+        for (const [code, pageNum] of idxMap.entries()) {
+          const info = supportInfoCache.get(code) || null;
+          if (info && info.cadernoId && info.cadernoId !== cad.id) continue;
+          importedTypes.add(code);
+
+          const rows = Array.isArray(info?.environments) && info.environments.length
+            ? info.environments
+            : [{ ambiente: '', qty: Math.max(1, info?.totalQty || 1) }];
+          const total = rows.reduce((sum, r) => sum + Math.max(1, r.qty || 1), 0);
+          const structText = Array.isArray(info?.structure) ? info.structure.join(', ') : '';
+          const fixText = Array.isArray(info?.fixation) ? info.fixation.join(', ') : '';
+
+          let seq = 0;
+          for (const r of rows) {
+            const qty = Math.max(1, r.qty || 1);
+            const loc = typeof window.spoolClassifySupportLocation === 'function'
+              ? window.spoolClassifySupportLocation(r.ambiente || '', cad.code || '', fallbackArea)
+              : { area: typeof normalizeSector === 'function' ? normalizeSector(r.ambiente || fallbackArea) : (r.ambiente || fallbackArea), sectorName: r.ambiente || fallbackArea, subArea: r.ambiente || '' };
+            for (let k = 0; k < qty; k++) {
+              seq++;
+              const tag = total > 1 ? `${code} #${seq}` : code;
+              const existing = findSupportRecordByTag(tag, dhCode);
+              if (existing) {
+                // Enriquece ficha técnica sem sobrescrever status já marcado
+                let touched = false;
+                if (!existing.cadernoCode && cad.code) { existing.cadernoCode = cad.code; touched = true; }
+                if (!existing.cadernoPage && pageNum) { existing.cadernoPage = pageNum; touched = true; }
+                if (!existing.diameter && info?.diameter) { existing.diameter = info.diameter; touched = true; }
+                if (!existing.structure && structText) { existing.structure = structText; touched = true; }
+                if (!existing.fixation && fixText) { existing.fixation = fixText; touched = true; }
+                if (!existing.heightNote && info?.heightNote) { existing.heightNote = info.heightNote; touched = true; }
+                if (!existing.subArea && loc.subArea) { existing.subArea = loc.subArea; touched = true; }
+                if (touched) {
+                  existing.updatedAt = now;
+                  updated++;
+                }
+              } else {
+                const techSummary = [
+                  info?.diameter ? `Ø ${info.diameter}` : '',
+                  structText,
+                  fixText
+                ].filter(Boolean).join(' · ');
+                spoolSupportDb.push({
+                  id: 'support-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+                  kind: 'support',
+                  number: tag,
+                  dh: dhNorm,
+                  area: loc.area,
+                  sectorName: loc.sectorName,
+                  subArea: loc.subArea,
+                  supportType: 'fixed',
+                  status: 'not-started',
+                  diameter: info?.diameter || '',
+                  structure: structText,
+                  fixation: fixText,
+                  heightNote: info?.heightNote || '',
+                  cadernoCode: cad.code || '',
+                  cadernoPage: pageNum || null,
+                  notes: `Tipo ${code}${r.ambiente ? ` · ${r.ambiente} (${qty})` : ''} · Pág. ${pageNum} · ${cad.code}${techSummary ? ` · ${techSummary}` : ''}`,
+                  createdAt: now,
+                  updatedAt: now
+                });
+                added++;
+              }
+            }
+          }
+        }
+      }
+
+      // 2) Ler Pranchas de Suportes (DE-SUP) para cadastrar suportes que ainda não vieram nos cadernos
+      const pdfjs = await ensurePdfJs();
+      for (let pi = 0; pi < allPranchas.length; pi++) {
+        const pr = allPranchas[pi];
+        const dhEntry = dhs.find(d => d.id === pr.dhId);
+        const dhCode = dhEntry?.dhCode || getActiveDhCode() || 'DH 04';
+        const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+        const areaLabel = pr.area || pr.code || 'Projeto de Suportes';
+        const areaNorm = typeof normalizeSector === 'function' ? normalizeSector(areaLabel) : areaLabel;
+
+        report(`Lendo prancha ${pi + 1}/${allPranchas.length}: ${pr.code}…`);
+        let doc = null;
+        try {
+          const src = pr.arrayBuffer ? { data: pr.arrayBuffer.slice(0) } : pr.file;
+          if (!src) continue;
+          doc = await pdfjs.getDocument(src).promise;
+          pranchasRead++;
+          const countByCode = new Map();
+          for (let p = 1; p <= doc.numPages; p++) {
+            const page = await doc.getPage(p);
+            const tc = await page.getTextContent();
+            const fullText = (tc.items || []).map(i => i.str || '').join(' ');
+            SUPPORT_TAG_FLEX_RE.lastIndex = 0;
+            let m;
+            while ((m = SUPPORT_TAG_FLEX_RE.exec(fullText)) !== null) {
+              const code = normalizeSupportCode(`${m[1]}-${m[2]}`);
+              countByCode.set(code, (countByCode.get(code) || 0) + 1);
+            }
+          }
+          for (const [code, qty] of countByCode.entries()) {
+            importedTypes.add(code);
+            const info = supportInfoCache.get(code) || null;
+            const structText = Array.isArray(info?.structure) ? info.structure.join(', ') : '';
+            const fixText = Array.isArray(info?.fixation) ? info.fixation.join(', ') : '';
+            const prLoc = typeof window.spoolClassifySupportLocation === 'function'
+              ? window.spoolClassifySupportLocation('', pr.code || '', areaLabel)
+              : { area: areaNorm, sectorName: areaLabel, subArea: pr.code || '' };
+            for (let k = 1; k <= qty; k++) {
+              const tag = qty > 1 ? `${code} #${k}` : code;
+              if (!findSupportRecordByTag(tag, dhCode)) {
+                spoolSupportDb.push({
+                  id: 'support-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+                  kind: 'support',
+                  number: tag,
+                  dh: dhNorm,
+                  area: prLoc.area,
+                  sectorName: prLoc.sectorName,
+                  subArea: prLoc.subArea,
+                  supportType: 'fixed',
+                  status: 'not-started',
+                  diameter: info?.diameter || '',
+                  structure: structText,
+                  fixation: fixText,
+                  heightNote: info?.heightNote || '',
+                  cadernoCode: info?.cadernoCode || pr.code || '',
+                  cadernoPage: info?.page || null,
+                  notes: `Tipo ${code} · Prancha ${pr.code}${info?.page ? ` · Caderno ${info.cadernoCode} Pág. ${info.page}` : ''}`,
+                  createdAt: now,
+                  updatedAt: now
+                });
+                added++;
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('ProjetosVistas: falha ao ler prancha de suportes', pr.code, err);
+        } finally {
+          if (doc && typeof doc.destroy === 'function') {
+            try { await doc.destroy(); } catch (_) { }
+          }
+        }
+      }
+
+      if ((added > 0 || updated > 0) && typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+      if (typeof renderSpools === 'function') renderSpools();
+      refreshSpoolVisuals();
+      return { added, updated, totalTypes: importedTypes.size, cadernosRead, pranchasRead };
+    } finally {
+      if (typeof onProgress !== 'function') setBusy('');
+    }
+  }
+
+  /* ================= Auto-Cadastro de Spools a partir de Projetos (Cadernos & Pranchas) ================= */
+  const AUTO_SPOOLS_SYNCED_KEY = 'obraflow_auto_spools_synced_docs_v1';
+
+  function loadSyncedSpoolDocIds() {
+    try {
+      const raw = localStorage.getItem(AUTO_SPOOLS_SYNCED_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(arr) ? arr : []);
+    } catch (_) { return new Set(); }
+  }
+
+  function saveSyncedSpoolDocIds(set) {
+    try { localStorage.setItem(AUTO_SPOOLS_SYNCED_KEY, JSON.stringify(Array.from(set))); } catch (_) { }
+  }
+
+  function findSpoolRecordByTag(tag, dhCode = getActiveDhCode()) {
+    if (typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return null;
+    const norm = normalizeTag(tag);
+    if (!norm) return null;
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    return spoolDb.find(it => {
+      const itDh = typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh;
+      if (itDh !== dhNorm) return false;
+      const n = normalizeTag(it.number);
+      return n === norm || n.endsWith('-' + norm) || n.endsWith('/' + norm) || n === ('SP' + norm);
+    }) || null;
+  }
+
+  function formatDiameterFromInches(inches) {
+    if (inches === null || inches === undefined || Number.isNaN(inches)) return '';
+    const roundedHalf = Math.round(inches * 2) / 2;
+    if (roundedHalf <= 0 || roundedHalf > 48) return '';
+    if (Math.abs(roundedHalf - Math.floor(roundedHalf) - 0.5) < 0.01) {
+      return `${Math.floor(roundedHalf)} 1/2"`;
+    }
+    return `${Math.round(roundedHalf)}"`;
+  }
+
+  function classifySpoolSectorFromDoc(doc, pageText = '') {
+    const rawCombined = `${doc?.area || ''} ${doc?.pavimento || ''} ${doc?.code || ''} ${doc?.title || ''}`;
+    const hay = `${rawCombined} ${String(pageText || '').slice(0, 500)}`.toLowerCase();
+    let area = '';
+    let sectorName = '';
+    if (/super\s*core/.test(hay)) {
+      area = 'supercore';
+      sectorName = 'SUPERCORE';
+    } else if (/fan\s*wall.*(?:0?\d)?a\b|\bfw[\s_-]*a\b/.test(hay)) {
+      area = 'fw-a';
+      sectorName = 'Corredor FW A';
+    } else if (/fan\s*wall.*(?:0?\d)?b\b|\bfw[\s_-]*b\b|corridor\s*side\s*b/.test(hay)) {
+      area = 'fw-b';
+      sectorName = 'Corredor FW B';
+    } else if (/\bpdu\b/.test(hay)) {
+      area = 'corredor-pdu';
+      sectorName = 'Corredor PDU';
+    } else if (/\brmu\b|trafo/.test(hay)) {
+      area = 'rmus';
+      sectorName = 'Salas RMUs';
+    } else if (/\bcag\b|chiller/.test(hay)) {
+      area = 'cag';
+      sectorName = 'CAG';
+    } else if (/gerador|0201-1\.0|0211-1\.0/.test(hay)) {
+      area = 'gerador';
+      sectorName = 'Corredor Gerador';
+    } else if (/cobertura|3\.0\d|anel\s*principal|shaft/.test(hay)) {
+      area = 'cobertura';
+      sectorName = 'Cobertura';
+    } else if (/fan\s*wall|0212-1\.0/.test(hay)) {
+      area = 'fw-a';
+      sectorName = 'Corredor FW A';
+    } else {
+      const fallback = doc?.area && !/enviado pelo usu/i.test(doc.area)
+        ? doc.area
+        : (doc?.pavimento || 'Projeto Hidráulico');
+      area = typeof normalizeSector === 'function' ? normalizeSector(fallback) : fallback;
+      sectorName = fallback;
+    }
+    return { area, sectorName };
+  }
+
+  async function importSpoolsFromDocs(docs, onProgress = null) {
+    if (typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) {
+      return { added: 0, updated: 0, preserved: 0, cadernosRead: 0, pranchasRead: 0 };
+    }
+    const list = (Array.isArray(docs) ? docs : []).filter(Boolean);
+    if (!list.length) return { added: 0, updated: 0, preserved: 0, cadernosRead: 0, pranchasRead: 0 };
+
+    const report = (msg) => {
+      if (typeof onProgress === 'function') onProgress(msg);
+      else setBusy(msg);
+    };
+
+    // Cadernos primeiro (possuem BOM completo com diâmetro, reto/derivação e circuito), depois Pranchas
+    const cadernos = list.filter(d => d.kind === 'caderno' || (!d.kind && d.pages > 1));
+    const pranchas = list.filter(d => d.kind === 'prancha' || (!d.kind && !(d.pages > 1)));
+
+    const fittingDerivRe = /\b(CURVA|ELBOW|JOELHO|REDU[CÇ][AÃ]O|REDUCER|WELDOLET|SOCKOLET|DERIVA[CÇ][AÃ]O|LATERAL|RAMAL|FECHAMENTO|CAVALETE|T[EÊ]\s+(?:DE\s+)?(?:REDU|IGUAL|SOLD|90|RANH)|TEE\s+(?:RED|EQUAL|90|WELD))\b/i;
+
+    let added = 0;
+    let updated = 0;
+    let preserved = 0;
+    let cadernosRead = 0;
+    let pranchasRead = 0;
+    const now = new Date().toISOString();
+
+    try {
+      const pdfjs = await ensurePdfJs();
+      await ensureCatalog();
+      const dhs = Array.isArray(catalog?.dhs) ? catalog.dhs : [];
+
+      const resolveDh = (doc) => {
+        if (doc.dhCode) return typeof normalizeDh === 'function' ? normalizeDh(doc.dhCode) : doc.dhCode;
+        const dhEntry = dhs.find(d => d.id === doc.dhId);
+        const raw = dhEntry?.dhCode || getActiveDhCode() || 'DH 04';
+        return typeof normalizeDh === 'function' ? normalizeDh(raw) : raw;
+      };
+
+      // 1) Cadernos de Fabricação de Spools
+      for (let ci = 0; ci < cadernos.length; ci++) {
+        const cad = cadernos[ci];
+        const dhNorm = resolveDh(cad);
+        report(`Lendo spools do caderno ${ci + 1}/${cadernos.length}: ${cad.code}…`);
+        let doc = null;
+        try {
+          const src = cad.arrayBuffer ? { data: cad.arrayBuffer.slice(0) } : cad.file;
+          if (!src) continue;
+          doc = await pdfjs.getDocument(src).promise;
+          cadernosRead++;
+          const seenInDoc = new Set();
+
+          for (let p = 1; p <= doc.numPages; p++) {
+            const page = await doc.getPage(p);
+            const tc = await page.getTextContent();
+            const text = (tc.items || []).map(i => i.str).join(' ').replace(/\s+/g, ' ');
+            const spMatch = text.match(/SPOOL\s*No\.?\s*:?\s*(\d{4})/i);
+            let tags = spMatch ? [spMatch[1]] : Array.from(new Set((text.match(/\b\d{4}\b/g) || []).filter(t => {
+              const n = parseInt(t, 10);
+              return !(n >= 2020 && n <= 2035) && t !== '9900' && t !== '3931';
+            })));
+            if (!tags.length || tags.length > 6) continue;
+
+            const [tubSec = '', conSec = ''] = text.split(/CONEX[ÕO]ES/i);
+            const tubDiamMatch = tubSec.match(/(?:PONTA\s*RETA|SCH\s*\d+|TUBO[^"]*?|Ø)\s*(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)|(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)\s*(?:SCH|A53|API|CARBONO|PONTA)|DN\s*(\d{2,3})/i);
+            const mainDiamIn = tubDiamMatch
+              ? (tubDiamMatch[3] ? parseInt(tubDiamMatch[3], 10) / 25.4 : parseDiameterInches(tubDiamMatch[1] || tubDiamMatch[2]))
+              : null;
+            const diamStr = formatDiameterFromInches(mainDiamIn);
+            const typMatch = text.match(/T[ÍI]PICOS\s*=\s*(\d+)/i);
+            const isTypicalMulti = typMatch ? parseInt(typMatch[1], 10) >= 3 : false;
+            const isSmallBranch = mainDiamIn !== null && mainDiamIn <= 4.1;
+            const hasCurveOrRed = fittingDerivRe.test(conSec || text);
+            const geomKind = (isTypicalMulti || isSmallBranch || hasCurveOrRed) ? 'derivation' : 'straight';
+            const spoolType = geomKind === 'derivation' ? 'branch' : 'straight';
+            const circuit = /\bRAG\b/i.test(text) ? 'RAG' : (/\bAAG\b/i.test(text) ? 'AAG' : '');
+            const loc = classifySpoolSectorFromDoc(cad, text);
+
+            for (const tag of tags) {
+              const tk = normalizeTag(tag);
+              if (!tk) continue;
+              cadernoGeomCache[tk] = geomKind;
+              if (seenInDoc.has(tk)) continue;
+              seenInDoc.add(tk);
+
+              const existing = findSpoolRecordByTag(tag, dhNorm);
+              if (existing) {
+                // Preserva 100% do status, datas e histórico já cadastrados; apenas enriquece dados técnicos faltantes
+                preserved++;
+                let touched = false;
+                if (!existing.diameter && diamStr) { existing.diameter = diamStr; touched = true; }
+                if (!existing.circuit && circuit) { existing.circuit = circuit; touched = true; }
+                if (spoolType === 'branch' && (!existing.type || existing.type === 'straight')) {
+                  existing.type = 'branch';
+                  touched = true;
+                }
+                if (!existing.cadernoCode && cad.code) { existing.cadernoCode = cad.code; touched = true; }
+                if (!existing.cadernoPage && p) { existing.cadernoPage = p; touched = true; }
+                if (touched) {
+                  existing.updatedAt = now;
+                  updated++;
+                }
+              } else {
+                spoolDb.push({
+                  id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                  number: String(tag).trim(),
+                  part: '',
+                  dh: dhNorm,
+                  area: loc.area,
+                  sectorName: loc.sectorName,
+                  type: spoolType,
+                  diameter: diamStr,
+                  circuit,
+                  lengthMeters: null,
+                  status: 'not-started',
+                  cadernoCode: cad.code || '',
+                  cadernoPage: p,
+                  notes: `Caderno ${cad.code} (Pág. ${p})`,
+                  createdAt: now,
+                  updatedAt: now
+                });
+                added++;
+              }
+            }
+          }
+          saveGeomCache();
+        } catch (err) {
+          console.warn('ProjetosVistas: falha ao ler spools do caderno', cad.code, err);
+        } finally {
+          if (doc && typeof doc.destroy === 'function') {
+            try { await doc.destroy(); } catch (_) { }
+          }
+        }
+      }
+
+      // 2) Pranchas 2D de Tubos
+      for (let pi = 0; pi < pranchas.length; pi++) {
+        const pr = pranchas[pi];
+        const dhNorm = resolveDh(pr);
+        report(`Lendo spools da prancha ${pi + 1}/${pranchas.length}: ${pr.code}…`);
+        let doc = null;
+        try {
+          const src = pr.arrayBuffer ? { data: pr.arrayBuffer.slice(0) } : pr.file;
+          if (!src) continue;
+          doc = await pdfjs.getDocument(src).promise;
+          pranchasRead++;
+          const ranges = Array.isArray(pr.tagRanges) && pr.tagRanges.length ? pr.tagRanges : null;
+          const tagCounts = new Map();
+          let combinedPageText = '';
+
+          for (let p = 1; p <= doc.numPages; p++) {
+            const page = await doc.getPage(p);
+            const vp = page.getViewport({ scale: 1 });
+            const tc = await page.getTextContent();
+            for (const item of tc.items || []) {
+              const raw = String(item.str || '').trim();
+              if (!raw) continue;
+              if (combinedPageText.length < 600) combinedPageText += ' ' + raw;
+              const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
+              const xPct = tx[4] / (vp.width || 1);
+              const yPct = tx[5] / (vp.height || 1);
+              if (xPct > 0.80 && yPct > 0.84) continue; // ignora carimbo
+              const matches = raw.match(/\b\d{4}\b/g);
+              if (!matches) continue;
+              for (const m of matches) {
+                const n = parseInt(m, 10);
+                if (n >= 2020 && n <= 2035) continue;
+                if (m === '9900' || m === '3931') continue;
+                if (ranges && !ranges.some(([min, max]) => n >= min && n <= max)) continue;
+                if (!ranges && (n < 100 || n > 9999)) continue;
+                tagCounts.set(m, (tagCounts.get(m) || 0) + 1);
+              }
+            }
+          }
+
+          const loc = classifySpoolSectorFromDoc(pr, combinedPageText);
+          for (const [tag, occ] of tagCounts.entries()) {
+            const tk = normalizeTag(tag);
+            const existing = findSpoolRecordByTag(tag, dhNorm);
+            if (existing) {
+              // Nunca altera status ou histórico existente
+              preserved++;
+              continue;
+            }
+            const cachedGeom = cadernoGeomCache[tk];
+            const spoolType = (cachedGeom === 'derivation' || occ >= 3) ? 'branch' : 'straight';
+            spoolDb.push({
+              id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+              number: String(tag).trim(),
+              part: '',
+              dh: dhNorm,
+              area: loc.area,
+              sectorName: loc.sectorName,
+              type: spoolType,
+              diameter: '',
+              circuit: '',
+              lengthMeters: null,
+              status: 'not-started',
+              cadernoCode: pr.code || '',
+              notes: `Prancha ${pr.code}`,
+              createdAt: now,
+              updatedAt: now
+            });
+            added++;
+          }
+        } catch (err) {
+          console.warn('ProjetosVistas: falha ao ler spools da prancha', pr.code, err);
+        } finally {
+          if (doc && typeof doc.destroy === 'function') {
+            try { await doc.destroy(); } catch (_) { }
+          }
+        }
+      }
+
+      if ((added > 0 || updated > 0) && typeof spoolSaveAll === 'function') {
+        spoolSaveAll(spoolDb);
+      }
+      if (typeof renderSpools === 'function' && (added > 0 || updated > 0)) {
+        renderSpools();
+      }
+      refreshSpoolVisuals();
+      return { added, updated, preserved, cadernosRead, pranchasRead };
+    } finally {
+      if (typeof onProgress !== 'function') setBusy('');
+    }
+  }
+
+  async function importAllProjectSpools(onProgress = null, options = {}) {
+    const onlyNew = !!options?.onlyNew;
+    await ensureCatalog();
+    if (!customDocs.length) {
+      try { await loadCustomDocsFromIdb(); } catch (_) { }
+    }
+    const dhs = Array.isArray(catalog?.dhs) ? catalog.dhs : [];
+    for (const d of dhs) {
+      if (d.manifestUrl) await ensureManifest(d.id);
+    }
+
+    const allDocs = [];
+    const seenIds = new Set();
+    const pushDoc = (doc, kind, dhId) => {
+      if (!doc || !doc.id || seenIds.has(doc.id)) return;
+      seenIds.add(doc.id);
+      allDocs.push({ ...doc, kind, dhId: doc.dhId || dhId });
+    };
+
+    for (const [dhId, m] of manifests.entries()) {
+      (Array.isArray(m?.cadernos) ? m.cadernos : []).forEach(c => pushDoc(c, 'caderno', dhId));
+      (Array.isArray(m?.pranchas) ? m.pranchas : []).forEach(p => pushDoc(p, 'prancha', dhId));
+    }
+    customDocs.filter(d => d.kind === 'caderno' || d.kind === 'prancha').forEach(d => {
+      pushDoc(d, d.kind, d.dhId || activeDhId);
+    });
+
+    const syncedSet = loadSyncedSpoolDocIds();
+    const docsToScan = onlyNew ? allDocs.filter(d => !syncedSet.has(d.id)) : allDocs;
+    if (!docsToScan.length) {
+      return { added: 0, updated: 0, preserved: 0, cadernosRead: 0, pranchasRead: 0 };
+    }
+
+    const res = await importSpoolsFromDocs(docsToScan, onProgress);
+    docsToScan.forEach(d => syncedSet.add(d.id));
+    saveSyncedSpoolDocIds(syncedSet);
+    return res;
+  }
+
+  /* ================= Motor de Cadernos de Fabricação (Tubos & Suportes) ================= */
+  const SUPPORT_TAG_FLEX_RE = /\b(ST|SUP|SM|SF|SG|SA|SH|SP)\s*[-–—_]?\s*(\d{2,5}[A-Z]?)\b/gi;
+
+  function extractSupportCodesFromPageText(items) {
+    const fullText = (items || []).map(i => i.str || '').join(' ');
+    const compactText = (items || []).map(i => (i.str || '').trim()).join('');
+    const codes = new Set();
+    let m;
+    SUPPORT_TAG_FLEX_RE.lastIndex = 0;
+    while ((m = SUPPORT_TAG_FLEX_RE.exec(fullText)) !== null) {
+      codes.add(normalizeSupportCode(`${m[1]}-${m[2]}`));
+    }
+    if (!codes.size) {
+      SUPPORT_TAG_FLEX_RE.lastIndex = 0;
+      while ((m = SUPPORT_TAG_FLEX_RE.exec(compactText)) !== null) {
+        codes.add(normalizeSupportCode(`${m[1]}-${m[2]}`));
+      }
+    }
+    return { fullText, codes: Array.from(codes) };
+  }
+
+  function buildVisualRowsFromItems(items) {
+    const rowMap = new Map();
+    for (const it of (items || [])) {
+      const s = (it.str || '').trim();
+      if (!s) continue;
+      const yKey = Math.round((it.transform?.[5] || 0) / 4);
+      if (!rowMap.has(yKey)) rowMap.set(yKey, []);
+      rowMap.get(yKey).push({ x: it.transform?.[4] || 0, s });
+    }
+    return Array.from(rowMap.entries())
+      .sort((a, b) => b[0] - a[0])
+      .map(([, cols]) => cols.sort((a, b) => a.x - b.x).map(c => c.s).join(' '));
+  }
+
+  function extractSupportPageTechDetails(fullText, visualRows, code) {
+    const text = String(fullText || '').replace(/\s+/g, ' ');
+    const normCode = normalizeSupportCode(code);
+
+    // Diâmetros dos tubos (prioriza menção na cambota / tubo)
+    const diameters = new Set();
+    const pipeRe = /(?:CAMBOTA[^0-9Ø⌀]{0,40}?(?:TUBOS?\s+DE\s+)?|PARA\s+TUBOS?\s+DE\s+|TUBO\s+DE\s+)[Ø⌀]?\s*(\d+(?:\s+\d+\/\d+|\s*\/\s*\d+)?\s*(?:"|''|”|″|POL\.?))/gi;
+    let dm;
+    while ((dm = pipeRe.exec(text)) !== null) {
+      const d = dm[1].replace(/\s+/g, ' ').replace(/(?:''|”|″|POL\.?)/gi, '"').trim();
+      if (d) diameters.add(d);
+    }
+
+    // Estrutura / Perfis metálicos
+    const structure = [];
+    const addUnique = (arr, label) => { if (label && !arr.includes(label)) arr.push(label); };
+    const vigaRe = /VIGA\s+U\s+(?:DE\s+)?(\d+(?:\s*1\/2)?\s*"?)(?:\s*[-–]\s*\d+[ªº]?\s*ALMA)?/gi;
+    let vm;
+    while ((vm = vigaRe.exec(text)) !== null) {
+      const sz = vm[1].replace(/\s+/g, ' ').trim();
+      addUnique(structure, `Viga U ${sz.endsWith('"') ? sz : sz + '"'}`);
+    }
+    if (/PERFIL(?:ADO)?\s*38\s*[xX]\s*38/i.test(text)) {
+      addUnique(structure, /CHAPA\s*#?\s*12/i.test(text) ? 'Perfilado 38x38 #12' : 'Perfilado 38x38');
+    } else if (/PERFIL(?:ADO)?\s*(\d+\s*[xX]\s*\d+)/i.test(text)) {
+      const pm = text.match(/PERFIL(?:ADO)?\s*(\d+\s*[xX]\s*\d+)/i);
+      if (pm) addUnique(structure, `Perfilado ${pm[1].replace(/\s+/g, '')}`);
+    }
+    if (/SAPATA\s+200\s*[xX]\s*100/i.test(text)) addUnique(structure, 'Sapata 200x100 #5/16"');
+    else if (/\bSAPATA\b/i.test(text)) addUnique(structure, 'Sapata metálica');
+    if (/NERVURA\s+DE\s+REFOR[ÇC]O/i.test(text)) addUnique(structure, 'Nervura de Reforço');
+    if (/CANTONEIRA(?:\s+DE\s+REFOR[ÇC]O)?(?:\s+EM\s+L)?(?:\s+COM)?\s+4\s+FUROS/i.test(text)) addUnique(structure, 'Cantoneira 4 Furos');
+    else if (/\bCANTONEIRA\b/i.test(text)) addUnique(structure, 'Cantoneira');
+    if (/JUN[ÇC][ÃA]O\s+PLANA/i.test(text)) addUnique(structure, 'Junção Plana L');
+    if (/M[ÃA]O\s+FRANCESA/i.test(text)) addUnique(structure, 'Mão Francesa');
+    if (/CAMBOTA\s+(?:DE|EM)\s+BORRACHA/i.test(text)) addUnique(structure, 'Cambota de Borracha');
+
+    // Fixação / Ancoragem
+    const fixation = [];
+    const chumb = text.match(/CHUMBADOR\s+([A-Z]{1,4}\s*\d{2,4})/i);
+    if (chumb) addUnique(fixation, `Chumbador ${chumb[1].replace(/\s+/g, '').toUpperCase()}`);
+    else if (/\bCHUMBADOR\b/i.test(text)) addUnique(fixation, 'Chumbador');
+
+    const vergRe = /VERGALH[ÃA]O\s+(?:ROSQUEADO|GALVANIZADO|COM\s+ROSCA\s+TOTAL)[^,;()\n]{0,35}?([Ø⌀]?\s*\d+\/\d+\s*"(?:\s*[xX]\s*\d+\s*(?:mm)?)?)/gi;
+    let rg;
+    while ((rg = vergRe.exec(text)) !== null) {
+      addUnique(fixation, `Vergalhão ${rg[1].replace(/\s+/g, ' ').trim()}`);
+    }
+    if (/PARAFUSO\s+SEXTAVADO/i.test(text)) {
+      const pf = text.match(/PARAFUSO\s+SEXTAVADO\s*[Ø⌀]?\s*(\d+\/\d+"\s*[xX]\s*\d+")/i);
+      addUnique(fixation, pf ? `Parafuso ${pf[1].replace(/\s+/g, '')} c/ bucha` : 'Parafuso Sextavado c/ bucha');
+    }
+    if (/ARRUELA\s+LOSANGULAR/i.test(text)) addUnique(fixation, 'Arruela Losangular');
+    if (/\bSOLDA\b/i.test(text)) addUnique(fixation, 'Solda');
+
+    // Tabela SETOR | AMBIENTE | TAG | QTDE.
+    const environments = [];
+    let totalQty = 0;
+    const pushEnv = (amb, qty) => {
+      const ambClean = String(amb || '').replace(/\b(AMBIENTE|TAG|QTDE\.?)\b/gi, '').replace(/\s+/g, ' ').trim();
+      if (!qty || qty < 1 || qty > 300) return;
+      if (environments.some(e => e.ambiente === ambClean && e.qty === qty)) return;
+      environments.push({ ambiente: ambClean, qty });
+      totalQty += qty;
+    };
+    for (const line of (visualRows || [])) {
+      const rm = line.match(/SETOR\s*\d+\s+(.+?)\s+((?:ST|SUP|SM|SF|SG|SA|SH|SP)\s*[-–—_]?\s*\d{2,5}[A-Z]?)\s+(\d{1,3})\b/i);
+      if (rm && normalizeSupportCode(rm[2]) === normCode) {
+        pushEnv(rm[1], parseInt(rm[3], 10));
+      }
+    }
+    if (!environments.length) {
+      const tableRe = /SETOR\s*\d+\s+([^|]{2,60}?)\s+((?:ST|SUP|SM|SF|SG|SA|SH|SP)\s*[-–—_]?\s*\d{2,5}[A-Z]?)\s+(\d{1,3})\b/gi;
+      let tm;
+      while ((tm = tableRe.exec(text)) !== null) {
+        if (normalizeSupportCode(tm[2]) === normCode) {
+          pushEnv(tm[1], parseInt(tm[3], 10));
+        }
+      }
+    }
+
+    // Altura / Notas de campo
+    let heightNote = '';
+    const notaMatch = text.match(/NOTA\s*:\s*([^]{10,220}?)(?:SUPORTE\s+ST|SETOR\s+AMBIENTE|ISO\s+A4|HEATING|$)/i);
+    if (notaMatch) {
+      heightNote = notaMatch[1].replace(/\s+/g, ' ').trim().slice(0, 180);
+    } else {
+      const altMatch = text.match(/(?:AJUSTAR\s+ALTURA\s+IN\s+LOCO|CONFERIR\s+MEDIDAS?\s+(?:NO\s+LOCAL|IN\s+LOCO))\s*[:\-]?\s*(\d[\d.,]*\s*mm)?/i);
+      const mmNear = text.match(/(\d[\d.,]{2,5}\s*mm)\s+(?:AJUSTAR\s+ALTURA|CONFERIR\s+MEDIDAS?)/i);
+      if (altMatch) heightNote = altMatch[0].replace(/\s+/g, ' ').trim();
+      else if (mmNear) heightNote = `${mmNear[1]} (conferir in loco)`;
+    }
+
+    return {
+      diameter: Array.from(diameters).join(' / '),
+      structure,
+      fixation,
+      environments,
+      totalQty,
+      heightNote
+    };
+  }
+
+  async function indexSupportCaderno(cad, existingDoc = null, { silent = false } = {}) {
+    if (!cad) return new Map();
+    const key = cad.id + '::' + (cad.file || cad.code || '');
+    let index = cadernoTagIndexCache.get(key);
+    if (index && supportCadernoIndexedKeys.has(key)) return index;
+
+    if (!index) {
+      index = new Map();
+      cadernoTagIndexCache.set(key, index);
+    }
+    const scoreByCode = new Map();
+    const pdfjs = await ensurePdfJs();
+    let doc = existingDoc;
+    let shouldDestroy = false;
+    if (!doc) {
+      const src = cad.arrayBuffer ? { data: cad.arrayBuffer.slice(0) } : cad.file;
+      if (!src) return index;
+      doc = await pdfjs.getDocument(src).promise;
+      shouldDestroy = true;
+    }
+
+    cadernoIndexing = true;
+    if (!silent) setBusy(`Lendo fichas de suportes em ${cad.code} (${doc.numPages} pág.)…`);
+    try {
+      for (let p = 1; p <= doc.numPages; p++) {
+        const page = await doc.getPage(p);
+        const tc = await page.getTextContent();
+        const items = tc.items || [];
+        const { fullText, codes } = extractSupportCodesFromPageText(items);
+        if (!codes.length) continue;
+
+        const visualRows = buildVisualRowsFromItems(items);
+        const normalizedText = fullText.replace(SUPPORT_TAG_FLEX_RE, (_, a, b) => normalizeSupportCode(`${a}-${b}`));
+
+        for (const code of codes) {
+          const escCode = code.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+          const hasTitleHeading = new RegExp(`(?:SUPORTE|VISTA\\s+(?:FRONTAL|LATERAL|3D|SUPERIOR|ISOM[ÉE]TRICA)|3D\\s+ORTHO)\\s*[-–:]?\\s*${escCode}\\b`, 'i').test(normalizedText);
+          const hasSpoolNo = new RegExp(`SPOOL\\s*No\\s*:\\s*${escCode}\\b`, 'i').test(normalizedText);
+          let score = 5;
+          if (hasTitleHeading) score = 100;
+          else if (hasSpoolNo || codes.length === 1) score = 80;
+          else if (codes.length <= 3) score = 40;
+
+          const prevScore = scoreByCode.get(code) || 0;
+          if (!index.has(code) || score > prevScore) {
+            scoreByCode.set(code, score);
+            index.set(code, p);
+          }
+
+          if (score >= 40) {
+            const existingInfo = supportInfoCache.get(code);
+            if (!existingInfo || score >= (existingInfo.score || 0)) {
+              const details = extractSupportPageTechDetails(normalizedText, visualRows, code);
+              supportInfoCache.set(code, {
+                code,
+                cadernoId: cad.id,
+                cadernoCode: cad.code,
+                dhId: cad.dhId || activeDhId,
+                page: p,
+                numPages: doc.numPages,
+                score,
+                ...details
+              });
+            }
+          }
+        }
+      }
+      supportCadernoIndexedKeys.add(key);
+    } finally {
+      cadernoIndexing = false;
+      if (!silent) setBusy('');
+      if (shouldDestroy && doc && typeof doc.destroy === 'function') {
+        try { await doc.destroy(); } catch (_) { }
+      }
+    }
+    return index;
+  }
+
+  async function lookupSupportInfoInCadernos(baseCode, { silent = true } = {}) {
+    const norm = normalizeSupportCode(String(baseCode || '').replace(/\s*#\d+$/, ''));
+    if (!norm) return null;
+    if (supportInfoCache.has(norm)) return supportInfoCache.get(norm);
+    if (supportLookupInFlight.has(norm)) return supportLookupInFlight.get(norm);
+
+    const job = (async () => {
+      const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId) || null;
+      const cadernos = getAllSupportCadernosPrioritized(curPrancha);
+      for (const cad of cadernos) {
+        try {
+          const idx = await indexSupportCaderno(cad, null, { silent });
+          if (supportInfoCache.has(norm)) return supportInfoCache.get(norm);
+          if (idx.has(norm)) {
+            return {
+              code: norm,
+              cadernoId: cad.id,
+              cadernoCode: cad.code,
+              dhId: cad.dhId || activeDhId,
+              page: idx.get(norm),
+              numPages: cad.pages || 0,
+              diameter: '',
+              structure: [],
+              fixation: [],
+              environments: [],
+              totalQty: 0,
+              heightNote: ''
+            };
+          }
+        } catch (err) {
+          console.warn('ProjetosVistas: erro ao indexar caderno de suportes', cad.code, err);
+        }
+      }
+      return null;
+    })().finally(() => {
+      supportLookupInFlight.delete(norm);
+    });
+
+    supportLookupInFlight.set(norm, job);
+    return job;
+  }
+
+  async function openCadernoAtTag(cadernoId, tag) {
+    const isSup = isAnySupportMode() || SUPPORT_TAG_FLEX_RE.test(String(tag || ''));
+    SUPPORT_TAG_FLEX_RE.lastIndex = 0;
+    activeMode = isSup ? 'cadernos-suporte' : 'cadernos';
+
+    let targetCadernoId = cadernoId;
+    let knownPage = null;
+
+    if (isSup && tag) {
+      const baseCode = normalizeSupportCode(String(tag).replace(/\s*#\d+$/, ''));
+      const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId) || null;
+      const allSupCads = getAllSupportCadernosPrioritized(curPrancha);
+      // Tenta resolver exatamente qual caderno + página contém este suporte
+      let info = supportInfoCache.get(baseCode);
+      if (!info) {
+        renderShellBody(true);
+        info = await lookupSupportInfoInCadernos(baseCode, { silent: false });
+      }
+      if (info?.cadernoId) {
+        targetCadernoId = info.cadernoId;
+        knownPage = info.page;
+        if (info.dhId && info.dhId !== activeDhId) {
+          activeDhId = info.dhId;
+        }
+      } else if (!targetCadernoId && allSupCads.length) {
+        targetCadernoId = allSupCads[0].id;
+      }
+    }
+
+    activeCadernoId = targetCadernoId;
+    safeLocalSet('obraflow_proj_mode_v1', activeMode);
+    renderShellBody(true);
+    await loadCaderno(targetCadernoId, tag, knownPage);
+  }
+
+  async function loadCaderno(cadernoId, searchTag = null, knownPage = null) {
+    let list = getCadernosList();
+    let cad = list.find(c => c.id === cadernoId);
+    if (!cad && isAnySupportMode()) {
+      const allSup = getAllSupportCadernosPrioritized();
+      cad = allSup.find(c => c.id === cadernoId) || list[0] || allSup[0];
+    } else if (!cad) {
+      cad = list[0];
+    }
+    if (!cad) {
+      renderEmptyCadernoState();
+      return;
+    }
+    activeCadernoId = cad.id;
+    renderCadernoSelector();
+
+    const token = ++cadernoRenderToken;
+    setBusy(`Abrindo ${cad.code}…`);
+    try {
+      const pdfjs = await ensurePdfJs();
+      const src = cad.arrayBuffer ? { data: cad.arrayBuffer.slice(0) } : cad.file;
+      const doc = await pdfjs.getDocument(src).promise;
+      if (token !== cadernoRenderToken) return;
+
+      cadernoPdfDoc = doc;
+      cadernoNumPages = doc.numPages;
+      cadernoPageNum = 1;
+
+      if (knownPage && knownPage >= 1 && knownPage <= doc.numPages) {
+        cadernoPageNum = knownPage;
+        const baseLabel = String(searchTag || '').replace(/\s*#\d+$/, '').trim();
+        setStatusMsg(`${baseLabel || 'Ficha'} aberta direto na página ${knownPage} de ${cadernoNumPages} (${cad.code}).`);
+      } else if (searchTag) {
+        const pg = await findTagPageInCaderno(cad, doc, searchTag);
+        if (token !== cadernoRenderToken) return;
+        if (pg) {
+          cadernoPageNum = pg;
+          setStatusMsg(`TAG ${searchTag} localizada na página ${pg} de ${cadernoNumPages} (${cad.code}).`);
+        } else {
+          setStatusMsg(`TAG ${searchTag} não encontrada em ${cad.code}. Exibindo página 1.`);
+        }
+      }
+      await renderCadernoPage(cad, token);
+    } catch (e) {
+      console.error('ProjetosVistas: erro ao abrir caderno', e);
+      setStatusMsg('⚠ Erro ao abrir caderno: ' + (e.message || e));
+    } finally {
+      if (token === cadernoRenderToken) setBusy('');
+    }
+  }
+
+  async function findTagPageInCaderno(cad, doc, tag) {
+    const baseTag = String(tag || '').replace(/\s*#\d+$/, '').trim();
+    const isSup = isAnySupportMode() || cad.kind === 'caderno-suporte';
+    if (isSup) {
+      const norm = normalizeSupportCode(baseTag);
+      const index = await indexSupportCaderno(cad, doc, { silent: false });
+      return index.get(norm) || null;
+    }
+
+    const key = cad.id + '::' + cad.file;
+    let index = cadernoTagIndexCache.get(key);
+    const norm = normalizeTag(baseTag);
+    if (index && index.has(norm)) return index.get(norm);
+
+    if (!index) {
+      index = new Map();
+      cadernoTagIndexCache.set(key, index);
+    }
+    cadernoIndexing = true;
+    setBusy(`Localizando TAG ${baseTag} em ${doc.numPages} páginas…`);
+    try {
+      for (let p = 1; p <= doc.numPages; p++) {
+        const page = await doc.getPage(p);
+        const tc = await page.getTextContent();
+        const fullText = (tc.items || []).map(i => i.str).join(' ');
+        const matches = fullText.match(/\b\d{4}\b/g) || [];
+        const isFichaPage = matches.length <= 12;
+        for (const m of matches) {
+          const n = parseInt(m, 10);
+          if (n >= 2020 && n <= 2035) continue;
+          if (!index.has(m) || isFichaPage) index.set(m, p);
+        }
+      }
+    } finally {
+      cadernoIndexing = false;
+    }
+    return index.get(norm) || null;
+  }
+
+  async function renderCadernoPage(cad, token = cadernoRenderToken) {
+    if (!cadernoPdfDoc) return;
+    const canvas = $('pvCadCanvas');
+    if (!canvas) return;
+    const page = await cadernoPdfDoc.getPage(cadernoPageNum);
+    if (token !== cadernoRenderToken) return;
+
+    const vp1 = page.getViewport({ scale: 1 });
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vp = page.getViewport({ scale: cadernoZoom * dpr });
+    canvas.width = Math.round(vp.width);
+    canvas.height = Math.round(vp.height);
+    canvas.style.width = Math.round(vp1.width * cadernoZoom) + 'px';
+    canvas.style.height = Math.round(vp1.height * cadernoZoom) + 'px';
+
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    if (token !== cadernoRenderToken) return;
+
+    const lbl = $('pvCadPageLbl');
+    if (lbl) lbl.textContent = `Página ${cadernoPageNum} / ${cadernoNumPages}`;
+
+    // Extrai TAGs presentes nesta página do caderno para permitir alterar status direto ao lado da ficha!
+    const tc = await page.getTextContent();
+    const text = (tc.items || []).map(i => i.str).join(' ');
+    const isSup = isAnySupportMode() || cad.kind === 'caderno-suporte';
+    const found = isSup
+      ? Array.from(new Set((text.match(SUPPORT_TAG_RE) || []).map(normalizeSupportCode))).slice(0, 20)
+      : Array.from(new Set((text.match(/\b\d{4}\b/g) || []).filter(t => {
+        const n = parseInt(t, 10);
+        if (n >= 2020 && n <= 2035) return false;
+        if (Array.isArray(cad.tagRanges) && cad.tagRanges.length) {
+          return cad.tagRanges.some(([min, max]) => n >= min && n <= max);
+        }
+        return true;
+      }))).slice(0, 20);
+    cadernoPageTags = found;
+    renderCadernoPageTagsBar(cad);
+  }
+
+  function renderCadernoSelector() {
+    const sel = $('pvCadSelect');
+    if (!sel) return;
+    const list = getCadernosList();
+    sel.innerHTML = list.map(c =>
+      `<option value="${escHtml(c.id)}" ${c.id === activeCadernoId ? 'selected' : ''}>📑 [${escHtml(c.pavimento)}] ${escHtml(c.code)} — ${escHtml(c.area)} (${c.pages || '?'} pág.)</option>`
+    ).join('');
+    const delBtn = $('pvBtnDelCad');
+    if (delBtn) delBtn.hidden = !String(activeCadernoId || '').startsWith('custom-');
+  }
+
+  function renderCadernoPageTagsBar(cad) {
+    const bar = $('pvCadTagsBar');
+    if (!bar) return;
+    if (!cadernoPageTags.length) {
+      bar.innerHTML = `<span class="pv-cad-hint">Use a busca acima para pular direto para a ficha de qualquer TAG de Spool.</span>`;
+      return;
+    }
+    const areaName = cad ? `${cad.pavimento} · ${cad.area}` : 'Caderno de Fabricação';
+    bar.innerHTML = `<span class="pv-cad-hint">TAGs nesta página:</span>` + cadernoPageTags.map(tag => {
+      const sp = findSpoolByTag(tag);
+      const stKey = sp ? (sp.status || 'not-started') : 'unregistered';
+      const st = STATUS_META[stKey] || STATUS_META['not-started'];
+      return `
+        <div class="pv-cad-tag-chip" style="border-color:${st.border};background:${st.bg};">
+          <strong style="color:${st.css};">${st.icon} TAG ${escHtml(tag)}</strong>
+          <button type="button" data-cad-st="installed" data-tag="${escHtml(tag)}" title="Marcar Instalado">🟢</button>
+          <button type="button" data-cad-st="received" data-tag="${escHtml(tag)}" title="Marcar Recebido">🟡</button>
+          <button type="button" data-cad-st="rejected" data-tag="${escHtml(tag)}" title="Reprovar">🔴</button>
+          <button type="button" data-cad-prancha="${escHtml(tag)}" title="Localizar na Prancha">📐</button>
+        </div>
+      `;
+    }).join('');
+
+    bar.querySelectorAll('[data-cad-st]').forEach(btn => {
+      btn.onclick = () => {
+        applyStatusToTag(btn.dataset.tag, btn.dataset.cadSt, areaName);
+        renderCadernoPageTagsBar(cad);
+      };
+    });
+    bar.querySelectorAll('[data-cad-prancha]').forEach(btn => {
+      btn.onclick = () => {
+        const tag = btn.dataset.cadPrancha;
+        const pr = isAnySupportMode() ? getSuportesList()[0] : findPranchaForTag(tag);
+        if (!pr) return;
+        activeMode = isAnySupportMode() ? 'suportes' : 'pranchas';
+        safeLocalSet('obraflow_proj_mode_v1', activeMode);
+        renderShellBody();
+        loadPrancha(pr.id, tag);
+      };
+    });
+  }
+
+  function updateManagePdfsBadge() {
+    const btn = $('pvManagePdfs');
+    if (btn) btn.textContent = `📂 Meus PDFs (${customDocs.length})`;
+    const m = getActiveManifest();
+    const baseSupPr = Array.isArray(m?.suportes) ? m.suportes : [];
+    const baseSupCad = Array.isArray(m?.cadernosSuporte) ? m.cadernosSuporte : [];
+    const baseSupCadCodes = new Set(baseSupCad.map(c => stripCopySuffix(c.code)));
+    const supPrCount = baseSupPr.length + customDocs.filter(d => d.kind === 'suporte' && d.dhId === activeDhId).length;
+    const supCadCount = baseSupCad.length + customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId && !baseSupCadCodes.has(stripCopySuffix(d.code))).length;
+    const tabSup = document.querySelector('[data-pv-mode="suportes"]');
+    if (tabSup) tabSup.textContent = supPrCount ? `🔩 Pranchas Suportes (${supPrCount})` : '🔩 Pranchas Suportes';
+    const tabCadSup = document.querySelector('[data-pv-mode="cadernos-suporte"]');
+    if (tabCadSup) tabCadSup.textContent = supCadCount ? `📋 Cadernos Suportes (${supCadCount})` : '📋 Cadernos Suportes';
+  }
+
+  function openManagePdfsModal() {
+    let overlay = $('pvPdfsModal');
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'pvPdfsModal';
+      overlay.className = 'pv-pdfs-modal';
+      $('pvShell')?.appendChild(overlay);
+    }
+    const kindLabels = {
+      prancha: '📐 Prancha Tubos',
+      caderno: '📑 Caderno Tubos',
+      suporte: '🔩 Prancha Suportes',
+      'caderno-suporte': '📋 Caderno Suportes'
+    };
+    const renderRows = () => {
+      if (!customDocs.length) {
+        return `<p class="pv-empty-note" style="padding:24px 8px;">Nenhum PDF enviado por você ainda. Use <b>📤 Subir PDF</b> para adicionar pranchas ou cadernos de qualquer DH.</p>`;
+      }
+      return customDocs.map(d => `
+        <div class="pv-pdf-row" data-pdf-id="${escHtml(d.id)}">
+          <div class="pv-pdf-info">
+            <strong>${escHtml(d.code)}</strong>
+            <small>${escHtml(d.dhCode || d.dhId)} · ${escHtml(d.pavimento || 'Térreo')}</small>
+          </div>
+          <select class="pv-pdf-kind-sel" data-pdf-kind="${escHtml(d.id)}" title="Alterar categoria do arquivo">
+            ${Object.entries(kindLabels).map(([k, lbl]) => `<option value="${k}" ${d.kind === k ? 'selected' : ''}>${lbl}</option>`).join('')}
+          </select>
+          <button type="button" class="pv-btn small primary" data-pdf-open="${escHtml(d.id)}">Abrir</button>
+          <button type="button" class="pv-btn small" data-pdf-del="${escHtml(d.id)}" style="color:#b91c1c;border-color:#fca5a5;">🗑️ Excluir</button>
+        </div>
+      `).join('');
+    };
+
+    overlay.innerHTML = `
+      <div class="pv-pdfs-box">
+        <div class="pv-card-head" style="margin-bottom:10px;">
+          <div>
+            <h3 style="margin:0;font-size:15px;">📂 Arquivos PDF Enviados (${customDocs.length})</h3>
+            <small style="color:#64748b;">Troque a aba (Tubos / Suportes / Cadernos) ou exclua qualquer arquivo enviado.</small>
+          </div>
+          <button type="button" class="pv-card-x" id="pvPdfsClose" aria-label="Fechar">×</button>
+        </div>
+        <div class="pv-pdfs-list">${renderRows()}</div>
+      </div>
+    `;
+    overlay.hidden = false;
+
+    $('pvPdfsClose').onclick = () => { overlay.hidden = true; };
+    overlay.onclick = ev => { if (ev.target === overlay) overlay.hidden = true; };
+    overlay.querySelectorAll('[data-pdf-kind]').forEach(sel => {
+      sel.onchange = async () => {
+        const doc = customDocs.find(x => x.id === sel.dataset.pdfKind);
+        if (!doc) return;
+        doc.kind = sel.value;
+        doc.area = (doc.kind === 'suporte' || doc.kind === 'caderno-suporte') ? 'Projeto de Suportes' : 'Enviado pelo usuário';
+        await saveCustomDocToIdb(doc);
+        renderPranchaSidebarList();
+        renderCadernoSelector();
+        if (typeof toast === 'function') toast(`"${doc.code}" movido para ${kindLabels[doc.kind]}!`);
+      };
+    });
+    overlay.querySelectorAll('[data-pdf-open]').forEach(btn => {
+      btn.onclick = async () => {
+        const doc = customDocs.find(x => x.id === btn.dataset.pdfOpen);
+        if (!doc) return;
+        overlay.hidden = true;
+        if (doc.dhId && doc.dhId !== activeDhId) {
+          activeDhId = doc.dhId;
+          safeLocalSet('obraflow_proj_dh_v1', activeDhId);
+          if ($('pvDhSelect')) $('pvDhSelect').value = activeDhId;
+        }
+        if (doc.kind === 'caderno' || doc.kind === 'caderno-suporte') {
+          activeMode = doc.kind === 'caderno-suporte' ? 'cadernos-suporte' : 'cadernos';
+          activeCadernoId = doc.id;
+          renderShellBody();
+          await loadCaderno(doc.id);
+        } else {
+          activeMode = doc.kind === 'suporte' ? 'suportes' : 'pranchas';
+          activePranchaId = doc.id;
+          renderShellBody();
+          await loadPrancha(doc.id);
+        }
+      };
+    });
+    overlay.querySelectorAll('[data-pdf-del]').forEach(btn => {
+      btn.onclick = async () => {
+        await deleteCustomDoc(btn.dataset.pdfDel);
+        openManagePdfsModal();
+      };
+    });
+  }
+
+  /* ================= Upload, Categoria e Exclusão de PDFs de Novos DHs / Projetos ================= */
+  async function toggleCustomDocCategory(docId) {
+    const doc = customDocs.find(d => d.id === docId);
+    if (!doc) return;
+    doc.kind = (doc.kind === 'suporte') ? 'prancha' : 'suporte';
+    await saveCustomDocToIdb(doc);
+    activeMode = doc.kind === 'suporte' ? 'suportes' : 'pranchas';
+    safeLocalSet('obraflow_proj_mode_v1', activeMode);
+    activePranchaId = doc.id;
+    renderShellBody();
+    if (typeof toast === 'function') {
+      toast(`"${doc.code}" movido para a aba ${doc.kind === 'suporte' ? '🔩 Pranchas Suportes' : '📐 Pranchas Tubos'}!`);
+    }
+  }
+
+  async function deleteCustomDoc(docId) {
+    const idx = customDocs.findIndex(d => d.id === docId);
+    if (idx < 0) return;
+    const doc = customDocs[idx];
+    if (!confirm(`Excluir o arquivo enviado "${doc.code}" (${doc.dhCode || getActiveDhCode()})?`)) return;
+    customDocs.splice(idx, 1);
+    await deleteCustomDocFromIdb(docId);
+    updateManagePdfsBadge();
+    if (doc.kind === 'caderno' || doc.kind === 'caderno-suporte') {
+      activeCadernoId = null;
+      const list = getCadernosList();
+      if (list.length) await loadCaderno(list[0].id);
+      else {
+        renderCadernoSelector();
+        renderEmptyCadernoState();
+      }
+    } else {
+      activePranchaId = null;
+      const list = getActiveSheetList();
+      if (list.length) await loadPrancha(list[0].id);
+      else {
+        renderPranchaSidebarList();
+        renderEmptyPranchaState();
+      }
+    }
+    if (typeof toast === 'function') toast(`Arquivo "${doc.code}" excluído.`);
+  }
+
+  async function handleCustomPdfUpload(files) {
+    if (!files || !files.length) return;
+    const arr = Array.from(files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
+    if (!arr.length) return;
+
+    // Detecta o DH automaticamente pelo nome do arquivo (ex.: DH04, -1.04, -3.05, DH 07) e permite confirmar/trocar
+    const detected = detectDhFromFilename(arr[0].name);
+    const chosenRaw = prompt(
+      `Para qual DH deseja vincular ${arr.length} PDF(s)?\n(Detectado pelo nome "${arr[0].name}": ${detected.dhCode})\nDigite ex: DH 01, DH 04, DH 05, DH 07...`,
+      detected.dhCode
+    );
+    if (chosenRaw === null) return;
+    const targetDh = parseUserDhInput(chosenRaw) || detected;
+    ensureDhInCatalog(targetDh.id, targetDh.dhCode);
+    activeDhId = targetDh.id;
+    safeLocalSet('obraflow_proj_dh_v1', activeDhId);
+    if ($('pvDhSelect')) $('pvDhSelect').value = activeDhId;
+
+    let lastAdded = null;
+    const uploadedSpoolDocs = [];
+    const uploadedSupportDocs = [];
+    const pdfjs = await ensurePdfJs().catch(() => null);
+    for (const file of arr) {
+      const buf = await file.arrayBuffer();
+      const baseName = file.name.replace(/\.pdf$/i, '');
+      // Lê número real de páginas do PDF (> 1 página = Caderno de Fabricação!)
+      let numPages = 1;
+      if (pdfjs) {
+        try {
+          const tmpDoc = await pdfjs.getDocument({ data: buf.slice(0) }).promise;
+          numPages = tmpDoc.numPages || 1;
+          try { await tmpDoc.destroy(); } catch (_) { }
+        } catch (_) { }
+      }
+      const nameHasSup = /suport|sup[-_ ]|fixa[cç]|hanger|apoio/i.test(baseName);
+      const isDfSup = /^DF-SUP/i.test(baseName);
+      const isDeSup = /^DE-SUP/i.test(baseName);
+      const isMultiPage = numPages > 1;
+      let kind = 'prancha';
+      if (isDfSup || (nameHasSup && isMultiPage) || (isSupportCadernoMode() && !isDeSup)) {
+        kind = 'caderno-suporte';
+      } else if (isDeSup || isSupportMode() || nameHasSup) {
+        kind = 'suporte';
+      } else if (activeMode === 'cadernos' || isMultiPage || /caderno|021[0-9]/i.test(baseName)) {
+        kind = 'caderno';
+      }
+      const docObj = {
+        id: 'custom-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        dhId: targetDh.id,
+        dhCode: targetDh.dhCode,
+        kind,
+        code: baseName,
+        rev: 'Upload',
+        pages: numPages,
+        pavimento: /3\.0|cobert/i.test(baseName) ? 'Cobertura' : 'Térreo',
+        area: kind === 'caderno-suporte' ? 'Caderno de Suportes' : (kind === 'suporte' ? 'Prancha de Suportes' : 'Enviado pelo usuário'),
+        title: baseName,
+        arrayBuffer: buf,
+        file: file.name,
+        tagRanges: null,
+        vistas: [{ id: 'geral', label: 'Prancha Completa', box: [0, 0, 1, 1] }]
+      };
+      customDocs.push(docObj);
+      await saveCustomDocToIdb(docObj);
+      if (kind === 'caderno-suporte' || kind === 'suporte') uploadedSupportDocs.push(docObj);
+      else uploadedSpoolDocs.push(docObj);
+      lastAdded = docObj;
+    }
+    updateManagePdfsBadge();
+    if (!lastAdded) return;
+    if (lastAdded.kind === 'caderno' || lastAdded.kind === 'caderno-suporte') {
+      activeMode = lastAdded.kind === 'caderno-suporte' ? 'cadernos-suporte' : 'cadernos';
+      activeCadernoId = lastAdded.id;
+      renderShellBody();
+      await loadCaderno(lastAdded.id);
+    } else if (lastAdded.kind === 'suporte') {
+      activeMode = 'suportes';
+      activePranchaId = lastAdded.id;
+      renderShellBody();
+      await loadPrancha(lastAdded.id);
+    } else {
+      activeMode = 'pranchas';
+      activePranchaId = lastAdded.id;
+      renderShellBody();
+      await loadPrancha(lastAdded.id);
+    }
+    const destLabels = { prancha: '📐 Pranchas Tubos', caderno: '📑 Cadernos Tubos', suporte: '🔩 Pranchas Suportes', 'caderno-suporte': '📋 Cadernos Suportes' };
+    if (typeof toast === 'function') toast(`${arr.length} PDF(s) salvo(s) em ${targetDh.dhCode} → ${destLabels[lastAdded.kind]}!`);
+
+    // Se subiu caderno ou prancha de suportes, cadastra automaticamente todos os suportes no controle
+    if (uploadedSupportDocs.length > 0) {
+      importAllProjectSupports(msg => setStatusMsg(msg)).then(res => {
+        if (res && res.added > 0) {
+          setStatusMsg(`✅ ${res.added} suportes (${res.totalTypes} tipos) cadastrados automaticamente no Controle de Suportes!`);
+          if (typeof toast === 'function') {
+            toast(`✅ ${res.added} suportes (${res.totalTypes} tipos) cadastrados automaticamente! Agora é só alterar o status.`);
+          }
+        }
+      }).catch(err => console.warn('Auto-cadastro de suportes após upload:', err));
+    }
+
+    // Se subiu caderno ou prancha de spools, lê e cadastra automaticamente os spools sem apagar status já existentes
+    if (uploadedSpoolDocs.length > 0) {
+      importSpoolsFromDocs(uploadedSpoolDocs, msg => setStatusMsg(msg)).then(res => {
+        const syncedSet = loadSyncedSpoolDocIds();
+        uploadedSpoolDocs.forEach(d => syncedSet.add(d.id));
+        saveSyncedSpoolDocIds(syncedSet);
+        if (res && (res.added > 0 || res.updated > 0)) {
+          const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
+          setStatusMsg(`✅ ${res.added} spool(s) cadastrado(s) automaticamente do projeto${keptMsg}!`);
+          if (typeof toast === 'function') {
+            toast(`✅ ${res.added} spool(s) cadastrado(s) automaticamente do projeto${keptMsg}!`);
+          }
+        } else if (res && res.preserved > 0) {
+          setStatusMsg(`✅ Projeto lido: todos os ${res.preserved} spools já estavam cadastrados (status preservados).`);
+        }
+      }).catch(err => console.warn('Auto-cadastro de spools após upload:', err));
+    }
+  }
+
+  /* ================= Exportar Planta Pintada (PNG) & Relatório Executivo (PDF / Excel) ================= */
+  function collectPranchaReportRows() {
+    const isSup = isSupportMode();
+    const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all';
+    const term = pranchaTagSearch.trim().toLowerCase();
+    const uniqueMap = new Map();
+    for (const t of pranchaTags) {
+      if (!uniqueMap.has(t.tag)) uniqueMap.set(t.tag, t.tag);
+    }
+    const allRows = [];
+    const visibleRows = [];
+    const kpis = {
+      total: 0, 'installed-today': 0, installed: 0, received: 0,
+      'not-started': 0, rejected: 0, returned: 0, unregistered: 0
+    };
+
+    for (const tag of uniqueMap.keys()) {
+      const sp = findSpoolByTag(tag);
+      const stKey = getVisualStatusKey(sp);
+      const visible = (!hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(tag)))
+        && (!term || tag.toLowerCase().includes(term));
+      const geom = isSup
+        ? (sp?.supportType === 'movable' ? 'Móvel' : 'Fixo')
+        : (getSpoolGeomKind(tag) === 'derivation' ? 'Derivação' : 'Reto');
+      const row = {
+        tag,
+        sp,
+        stKey,
+        stMeta: STATUS_META[stKey] || STATUS_META['not-started'],
+        typeLabel: geom,
+        diameter: sp?.diameter || '—',
+        sector: sp?.sectorName || sp?.area || '—',
+        date: extractDateYmd(sp?.installedDate || sp?.statusDate || sp?.updatedAt) || '—',
+        by: sp?.statusBy || sp?.installedBy || '—',
+        notes: sp?.statusReason || sp?.notes || '—'
+      };
+      allRows.push(row);
+      if (visible) {
+        visibleRows.push(row);
+        kpis.total++;
+        if (kpis[stKey] !== undefined) kpis[stKey]++;
+      }
+    }
+    visibleRows.sort((a, b) => a.tag.localeCompare(b.tag, 'pt-BR', { numeric: true }));
+    const totalInstalled = kpis.installed + kpis['installed-today'];
+    const pctInstalled = kpis.total ? Math.round((totalInstalled / kpis.total) * 100) : 0;
+    return { allRows, visibleRows, kpis, totalInstalled, pctInstalled };
+  }
+
+  function getActivePranchaFilterSummary() {
+    const parts = [];
+    if (pranchaKindFilter === 'straight') parts.push('Só Retos');
+    else if (pranchaKindFilter === 'derivation') parts.push('Só Derivações / Curvas');
+    else if (pranchaKindFilter === 'spools') parts.push('Só Tubos / Spools');
+    else if (pranchaKindFilter === 'cavalete') parts.push('Só Cavaletes / Regiões');
+    if (pranchaStatusFilter !== 'all') {
+      const meta = STATUS_META[pranchaStatusFilter];
+      parts.push(meta ? meta.label : pranchaStatusFilter);
+    }
+    if (pranchaTagSearch.trim()) parts.push(`Busca: "${pranchaTagSearch.trim()}"`);
+    return parts.length ? parts.join(' · ') : 'Todos os itens da prancha';
+  }
+
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
+  async function renderPaintedPranchaCanvas(options = {}) {
+    const maxWidth = options.maxWidth || 3200;
+    const includeHeaderFooter = options.includeHeaderFooter !== false;
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const dhCode = getActiveDhCode();
+    const baseCanvas = $('pvCanvas');
+    if (!pranchaPdfPage && (!baseCanvas || !baseCanvas.width)) return null;
+
+    let sheetW = baseCanvas?.width || pranchaBaseW || 1600;
+    let sheetH = baseCanvas?.height || pranchaBaseH || 1100;
+    const sheetCanvas = document.createElement('canvas');
+
+    if (pranchaPdfPage) {
+      const vp1 = pranchaPdfPage.getViewport({ scale: 1 });
+      const scale = Math.min(3.5, Math.max(1.5, maxWidth / Math.max(1, vp1.width)));
+      const vp = pranchaPdfPage.getViewport({ scale });
+      sheetW = Math.round(vp.width);
+      sheetH = Math.round(vp.height);
+      sheetCanvas.width = sheetW;
+      sheetCanvas.height = sheetH;
+      const sctx = sheetCanvas.getContext('2d', { alpha: false });
+      sctx.fillStyle = '#ffffff';
+      sctx.fillRect(0, 0, sheetW, sheetH);
+      await pranchaPdfPage.render({ canvasContext: sctx, viewport: vp }).promise;
+    } else {
+      sheetCanvas.width = sheetW;
+      sheetCanvas.height = sheetH;
+      const sctx = sheetCanvas.getContext('2d', { alpha: false });
+      sctx.drawImage(baseCanvas, 0, 0);
+    }
+
+    const ctx = sheetCanvas.getContext('2d');
+    const scaleFactor = sheetW / Math.max(1, pranchaBaseW || sheetW);
+    const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all';
+
+    // 1) Desenha marcações pintadas (tubos & regiões/cavaletes) respeitando filtros ativos
+    const markups = getActivePranchaMarkups();
+    for (const m of markups) {
+      const stKey = getMarkupVisualStatusKey(m);
+      if (!matchesStatusFilter(stKey) || !matchesKindFilter(m)) continue;
+      const st = STATUS_META[stKey] || STATUS_META['not-started'];
+      const strokeW = Math.max(0.8, Math.min(10, (m.thickness || 1.4))) * scaleFactor;
+      if (m.kind === 'pipe' && Array.isArray(m.points) && m.points.length >= 2) {
+        ctx.save();
+        ctx.globalAlpha = 0.72;
+        ctx.strokeStyle = st.stroke;
+        ctx.lineWidth = strokeW;
+        ctx.lineCap = 'butt';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        m.points.forEach(([xp, yp], idx) => {
+          const px = xp * sheetW;
+          const py = yp * sheetH;
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+        ctx.restore();
+      } else if (m.kind === 'region' && Array.isArray(m.rect) && m.rect.length === 4) {
+        const [rx, ry, rw, rh] = m.rect;
+        const x = rx * sheetW, y = ry * sheetH, w = rw * sheetW, h = rh * sheetH;
+        const borderW = Math.max(1, Math.min(3.5, Math.min(w, h) * 0.035));
+        ctx.save();
+        ctx.fillStyle = st.stroke;
+        ctx.globalAlpha = 0.24;
+        drawRoundedRect(ctx, x, y, w, h, Math.max(2, borderW * 1.5));
+        ctx.fill();
+        ctx.globalAlpha = 0.95;
+        ctx.strokeStyle = st.stroke;
+        ctx.lineWidth = borderW;
+        ctx.setLineDash([borderW * 2.5, borderW * 1.4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (m.label) {
+          const fontSz = Math.max(10, Math.min(24, Math.min(w, h) * 0.22));
+          ctx.font = `700 ${fontSz.toFixed(1)}px system-ui, -apple-system, sans-serif`;
+          ctx.fillStyle = st.css;
+          ctx.fillText(`${st.icon} ${m.label}`, x + 6, y + fontSz + 4);
+        }
+        ctx.restore();
+      }
+    }
+
+    // 2) Desenha TAGs (ou máscara branca nos itens filtrados fora)
+    if (pranchaShowHotspots && pranchaTags.length) {
+      for (const t of pranchaTags) {
+        const sp = findSpoolByTag(t.tag);
+        const stKey = getVisualStatusKey(sp);
+        const visible = !hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(t.tag));
+        const cx = t.xPct * sheetW;
+        const cy = t.yPct * sheetH;
+        const bw = (t.wPct || 0.012) * sheetW;
+        const bh = (t.hPct || 0.009) * sheetH;
+
+        if (!visible) {
+          const mw = Math.min(0.11, (t.wPct || 0.012) * 1.45) * sheetW;
+          const mh = Math.min(0.11, (t.hPct || 0.009) * 1.80) * sheetH;
+          ctx.save();
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(cx - mw / 2, cy - mh / 2, mw, mh);
+          ctx.restore();
+          continue;
+        }
+
+        const st = STATUS_META[stKey] || STATUS_META['not-started'];
+        ctx.save();
+        if (pranchaTagStyle === 'clean') {
+          const padX = Math.max(2, bw * 0.14);
+          const padY = Math.max(1.5, bh * 0.18);
+          const rx = cx - bw / 2 - padX;
+          const ry = cy - bh / 2 - padY;
+          const rw = bw + padX * 2;
+          const rh = bh + padY * 2;
+          ctx.globalAlpha = 0.52;
+          ctx.fillStyle = st.bg;
+          drawRoundedRect(ctx, rx, ry, rw, rh, Math.max(2, rh * 0.25));
+          ctx.fill();
+          ctx.globalAlpha = 0.92;
+          ctx.strokeStyle = st.border;
+          ctx.lineWidth = Math.max(1.2, 1.4 * scaleFactor);
+          ctx.stroke();
+        } else {
+          const fontSz = Math.max(10, Math.min(22, bh * 1.05));
+          ctx.font = `800 ${fontSz.toFixed(1)}px ui-monospace, Consolas, monospace`;
+          const txtW = ctx.measureText(t.tag).width;
+          const rw = Math.max(bw, txtW + fontSz * 0.85);
+          const rh = Math.max(bh, fontSz * 1.45);
+          const rx = cx - rw / 2;
+          const ry = cy - rh / 2;
+          ctx.fillStyle = st.bg;
+          ctx.strokeStyle = st.border;
+          ctx.lineWidth = Math.max(1.4, 1.5 * scaleFactor);
+          drawRoundedRect(ctx, rx, ry, rw, rh, rh * 0.45);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = st.css;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(t.tag, cx, cy + 0.5);
+        }
+        ctx.restore();
+      }
+    }
+
+    if (!includeHeaderFooter) return sheetCanvas;
+
+    // 3) Compõe moldura executiva com cabeçalho + legenda de cores no rodapé
+    const headH = Math.max(64, Math.round(sheetW * 0.032));
+    const footH = Math.max(58, Math.round(sheetW * 0.028));
+    const out = document.createElement('canvas');
+    out.width = sheetW;
+    out.height = sheetH + headH + footH;
+    const octx = out.getContext('2d', { alpha: false });
+    octx.fillStyle = '#ffffff';
+    octx.fillRect(0, 0, out.width, out.height);
+
+    // Cabeçalho escuro
+    octx.fillStyle = '#0f172a';
+    octx.fillRect(0, 0, out.width, headH);
+    const titleSz = Math.max(18, Math.round(headH * 0.34));
+    const subSz = Math.max(13, Math.round(headH * 0.23));
+    const pad = Math.max(18, Math.round(sheetW * 0.012));
+    octx.fillStyle = '#ffffff';
+    octx.font = `800 ${titleSz}px system-ui, -apple-system, sans-serif`;
+    const prTitle = `${dhCode} · ${curPrancha?.code || 'Prancha 2D'}${curPrancha?.area ? ` — ${curPrancha.area}` : ''}`;
+    octx.fillText(prTitle, pad, Math.round(headH * 0.46));
+
+    octx.fillStyle = '#cbd5e1';
+    octx.font = `600 ${subSz}px system-ui, -apple-system, sans-serif`;
+    const nowStr = new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+    const filterLbl = getActivePranchaFilterSummary();
+    octx.fillText(`Filtro: ${filterLbl} · Gerado em ${nowStr}`, pad, Math.round(headH * 0.80));
+
+    // KPI rápido à direita do cabeçalho
+    const { kpis, totalInstalled, pctInstalled } = collectPranchaReportRows();
+    const kpiTxt = `Total: ${kpis.total}  |  Instalados: ${totalInstalled} (${pctInstalled}%)  |  Hoje: ${kpis['installed-today']}  |  Recebidos: ${kpis.received}  |  Pendentes: ${kpis['not-started']}`;
+    octx.textAlign = 'right';
+    octx.fillStyle = '#34d399';
+    octx.font = `800 ${subSz}px system-ui, -apple-system, sans-serif`;
+    octx.fillText(kpiTxt, out.width - pad, Math.round(headH * 0.62));
+    octx.textAlign = 'left';
+
+    // Planta pintada no meio
+    octx.drawImage(sheetCanvas, 0, headH);
+
+    // Rodapé com legenda de cores
+    const fy = headH + sheetH;
+    octx.fillStyle = '#f8fafc';
+    octx.fillRect(0, fy, out.width, footH);
+    octx.strokeStyle = '#cbd5e1';
+    octx.lineWidth = 2;
+    octx.beginPath();
+    octx.moveTo(0, fy);
+    octx.lineTo(out.width, fy);
+    octx.stroke();
+
+    const legendItems = [
+      { key: 'installed-today', label: `Instalado Hoje (${kpis['installed-today']})` },
+      { key: 'installed', label: `Instalado Anterior (${kpis.installed})` },
+      { key: 'received', label: `Recebido (${kpis.received})` },
+      { key: 'not-started', label: `Pendente (${kpis['not-started']})` },
+      { key: 'rejected', label: `Reprovado (${kpis.rejected})` },
+      { key: 'returned', label: `Devolvido (${kpis.returned})` }
+    ];
+    const legSz = Math.max(13, Math.round(footH * 0.28));
+    octx.font = `700 ${legSz}px system-ui, -apple-system, sans-serif`;
+    let lx = pad;
+    const ly = fy + Math.round(footH * 0.54);
+    const dotR = Math.max(6, Math.round(legSz * 0.42));
+    for (const item of legendItems) {
+      const meta = STATUS_META[item.key];
+      octx.fillStyle = meta.stroke;
+      octx.beginPath();
+      octx.arc(lx + dotR, ly - Math.round(legSz * 0.1), dotR, 0, Math.PI * 2);
+      octx.fill();
+      octx.fillStyle = '#0f172a';
+      octx.fillText(item.label, lx + dotR * 2 + 8, ly + Math.round(legSz * 0.22));
+      lx += dotR * 2 + 8 + octx.measureText(item.label).width + Math.max(20, Math.round(sheetW * 0.015));
+    }
+
+    return out;
+  }
+
+  async function downloadPaintedPranchaPng() {
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const dhCode = getActiveDhCode().replace(/\s+/g, '_');
+    const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_');
+    setBusy('Gerando imagem da planta pintada em alta resolução…');
+    try {
+      const canvas = await renderPaintedPranchaCanvas({ maxWidth: 3400, includeHeaderFooter: true });
+      if (!canvas) {
+        if (typeof toast === 'function') toast('Nenhuma prancha carregada para baixar.', true);
+        return;
+      }
+      const url = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Planta_Pintada_${dhCode}_${codeSlug}_${todayLocalStr()}.png`;
+      a.click();
+      setStatusMsg(`🖼️ Planta pintada baixada (${canvas.width}×${canvas.height}px)!`);
+      if (typeof toast === 'function') toast('🖼️ Planta pintada baixada em alta resolução (PNG)!');
+    } catch (err) {
+      console.error('Erro ao baixar planta pintada:', err);
+      if (typeof toast === 'function') toast('Não foi possível gerar a imagem da planta.', true);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  function exportPranchaTableExcel() {
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const dhCode = getActiveDhCode();
+    const codeSlug = String(curPrancha?.code || 'Prancha').replace(/[^A-Za-z0-9._-]+/g, '_');
+    const { visibleRows } = collectPranchaReportRows();
+    const isSup = isSupportMode();
+    const header = ['TAG', isSup ? 'Classificação' : 'Tipo', 'Diâmetro', 'Setor', 'Status', 'Data', 'Responsável', 'Observação'];
+    const rows = [header, ...visibleRows.map(r => [r.tag, r.typeLabel, r.diameter, r.sector, r.stMeta.label, r.date, r.by, r.notes])];
+
+    if (typeof XLSX !== 'undefined') {
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+      XLSX.utils.book_append_sheet(wb, ws, isSup ? 'Suportes_Prancha' : 'Spools_Prancha');
+      XLSX.writeFile(wb, `Relatorio_${dhCode.replace(/\s+/g, '_')}_${codeSlug}_${todayLocalStr()}.xlsx`);
+      if (typeof toast === 'function') toast(`📥 Planilha exportada com ${visibleRows.length} itens da prancha!`);
+    } else {
+      const csv = rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';')).join('\n');
+      const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Relatorio_${dhCode.replace(/\s+/g, '_')}_${codeSlug}_${todayLocalStr()}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      if (typeof toast === 'function') toast(`📥 CSV exportado com ${visibleRows.length} itens da prancha!`);
+    }
+  }
+
+  async function openPaintedPranchaReport() {
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const dhCode = getActiveDhCode();
+    const isSup = isSupportMode();
+    const filterLbl = getActivePranchaFilterSummary();
+    const { visibleRows, kpis, totalInstalled, pctInstalled } = collectPranchaReportRows();
+    setBusy('Montando relatório com planta pintada em alta resolução…');
+    try {
+      const canvas = await renderPaintedPranchaCanvas({ maxWidth: 2600, includeHeaderFooter: false });
+      if (!canvas) {
+        if (typeof toast === 'function') toast('Nenhuma prancha carregada para gerar relatório.', true);
+        return;
+      }
+      const imgData = canvas.toDataURL('image/png');
+      const nowStr = new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+      const userName = window.currentUser?.name || 'Operador';
+      const baseOrigin = window.location.origin + window.location.pathname.replace(/[^/]*$/, '');
+      const win = window.open('', '_blank', 'width=1280,height=900');
+      if (!win) {
+        if (typeof toast === 'function') toast('Permita pop-ups no navegador para abrir o relatório PDF.', true);
+        return;
+      }
+      const rowsHtml = visibleRows.length ? visibleRows.map(r => `
+        <tr>
+          <td><strong>${escHtml(r.tag)}</strong></td>
+          <td>${escHtml(r.typeLabel)}</td>
+          <td>${escHtml(r.diameter)}</td>
+          <td>${escHtml(r.sector)}</td>
+          <td><span class="st-pill" style="color:${r.stMeta.css};background:${r.stMeta.bg};border-color:${r.stMeta.border};">${r.stMeta.icon} ${escHtml(r.stMeta.label)}</span></td>
+          <td>${escHtml(r.date)}</td>
+          <td>${escHtml(r.by)}</td>
+          <td>${escHtml(r.notes)}</td>
+        </tr>
+      `).join('') : `<tr><td colspan="8" style="text-align:center;color:#64748b;padding:18px;">Nenhum item visível com o filtro atual.</td></tr>`;
+
+      win.document.write(`<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Relatório Planta Pintada — ${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</title>
+  <style>
+    @page { size: A4 landscape; margin: 10mm; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0f172a; background: #f1f5f9; }
+    .no-print { position: sticky; top: 0; z-index: 10; display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 18px; background: #0f172a; color: #fff; }
+    .no-print .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+    .no-print button { border: 0; border-radius: 7px; padding: 8px 14px; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+    .btn-pdf { background: #10b981; color: #064e3b; }
+    .btn-png { background: #38bdf8; color: #0c4a6e; }
+    .btn-xls { background: #f8fafc; color: #0f172a; }
+    .sheet { max-width: 1240px; margin: 16px auto; background: #fff; border-radius: 10px; padding: 18px 22px; box-shadow: 0 2px 12px rgba(15,23,42,.08); }
+    .hdr { display: flex; align-items: center; justify-content: space-between; gap: 16px; border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 12px; }
+    .hdr img { height: 38px; object-fit: contain; }
+    .hdr-mid { flex: 1; }
+    .hdr-mid h1 { margin: 0; font-size: 17px; color: #0f172a; }
+    .hdr-mid p { margin: 3px 0 0; font-size: 12px; color: #475569; }
+    .kpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 12px; }
+    .kpi { border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 10px; background: #f8fafc; }
+    .kpi span { display: block; font-size: 11px; font-weight: 700; color: #475569; }
+    .kpi strong { font-size: 18px; color: #0f172a; }
+    .plant-box { border: 1.5px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; margin-bottom: 10px; }
+    .plant-box img { display: block; width: 100%; height: auto; }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px 18px; padding: 8px 12px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; font-weight: 700; }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .dot { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+    .tbl-title { margin: 16px 0 8px; font-size: 14px; font-weight: 800; page-break-before: always; }
+    table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    th, td { border: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
+    th { background: #0f172a; color: #fff; font-size: 11px; }
+    tr:nth-child(even) td { background: #f8fafc; }
+    .st-pill { display: inline-block; padding: 2px 7px; border-radius: 999px; border: 1px solid; font-weight: 700; font-size: 11px; white-space: nowrap; }
+    @media print {
+      body { background: #fff; }
+      .no-print { display: none !important; }
+      .sheet { max-width: none; margin: 0; padding: 0; box-shadow: none; border-radius: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="no-print">
+    <strong>📄 Relatório da Planta Pintada — ${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</strong>
+    <div class="btns">
+      <button type="button" class="btn-pdf" onclick="window.print()">🖨️ Salvar em PDF / Imprimir</button>
+      <button type="button" class="btn-png" onclick="window.opener?.ProjetosVistas?.downloadPaintedPranchaPng?.()">🖼️ Baixar Planta (PNG)</button>
+      <button type="button" class="btn-xls" onclick="window.opener?.ProjetosVistas?.exportPranchaTableExcel?.()">📥 Baixar Excel (.xlsx)</button>
+    </div>
+  </div>
+  <div class="sheet">
+    <div class="hdr">
+      <img src="${baseOrigin}assets/heating-cooling-logo.png" alt="Heating Cooling" onerror="this.style.display='none'" />
+      <div class="hdr-mid">
+        <h1>Relatório de Avanço em Planta — ${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</h1>
+        <p>${escHtml(curPrancha?.area || curPrancha?.title || '')} · Filtro: <strong>${escHtml(filterLbl)}</strong> · Emitido em ${escHtml(nowStr)} por ${escHtml(userName)}</p>
+      </div>
+      <img src="${baseOrigin}assets/afonso-franca-logo.png" alt="Afonso França" onerror="this.style.display='none'" />
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><span>Total Visível</span><strong>${kpis.total}</strong></div>
+      <div class="kpi" style="border-color:#93c5fd;background:#eff6ff;"><span>🔵 Instalado Hoje</span><strong style="color:#1d4ed8;">${kpis['installed-today']}</strong></div>
+      <div class="kpi" style="border-color:#86efac;background:#f0fdf4;"><span>🟢 Total Instalado</span><strong style="color:#15803d;">${totalInstalled} (${pctInstalled}%)</strong></div>
+      <div class="kpi" style="border-color:#fde68a;background:#fffbeb;"><span>🟡 Recebido</span><strong style="color:#b45309;">${kpis.received}</strong></div>
+      <div class="kpi"><span>⚪ Pendente</span><strong>${kpis['not-started']}</strong></div>
+      <div class="kpi" style="border-color:#fca5a5;background:#fef2f2;"><span>🔴 Reprov. / ↩️ Devolv.</span><strong style="color:#b91c1c;">${kpis.rejected} / ${kpis.returned}</strong></div>
+    </div>
+
+    <div class="plant-box">
+      <img src="${imgData}" alt="Planta Pintada" />
+      <div class="legend">
+        <span><i class="dot" style="background:#2563eb;"></i> Instalado Hoje (${kpis['installed-today']})</span>
+        <span><i class="dot" style="background:#22c55e;"></i> Instalado Anterior (${kpis.installed})</span>
+        <span><i class="dot" style="background:#f59e0b;"></i> Recebido (${kpis.received})</span>
+        <span><i class="dot" style="background:#94a3b8;"></i> Pendente (${kpis['not-started']})</span>
+        <span><i class="dot" style="background:#ef4444;"></i> Reprovado (${kpis.rejected})</span>
+        <span><i class="dot" style="background:#f97316;"></i> Devolvido (${kpis.returned})</span>
+      </div>
+    </div>
+
+    <div class="tbl-title">${isSup ? '🔩 Detalhamento de Suportes da Prancha' : '🏷️ Detalhamento de Spools / TAGs da Prancha'} (${visibleRows.length} itens)</div>
+    <table>
+      <thead>
+        <tr>
+          <th>TAG</th>
+          <th>${isSup ? 'CLASSIFICAÇÃO' : 'TIPO'}</th>
+          <th>DIÂMETRO</th>
+          <th>SETOR</th>
+          <th>STATUS</th>
+          <th>DATA</th>
+          <th>RESPONSÁVEL</th>
+          <th>OBSERVAÇÃO</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+  </div>
+</body>
+</html>`);
+      win.document.close();
+      setStatusMsg('📄 Relatório da planta pintada aberto! Use "Salvar em PDF / Imprimir" ou baixe em PNG/Excel.');
+    } catch (err) {
+      console.error('Erro ao gerar relatório da planta:', err);
+      if (typeof toast === 'function') toast('Não foi possível gerar o relatório da planta.', true);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  /* ================= Renderização da Interface ================= */
+  function renderEmptyPranchaState() {
+    const vp = $('pvViewport');
+    if (!vp) return;
+    if (isSupportMode()) {
+      vp.innerHTML = `
+        <div class="pv-empty-stage">
+          <h3>🔩 Nenhum projeto de Suportes cadastrado para ${escHtml(getActiveDhCode())}</h3>
+          <p>Clique em <b>📤 Subir Projeto de Suporte</b> para carregar os PDFs de suportes deste DH separadamente das pranchas de spools (ou use <b>🔩 Mover p/ Suportes</b> em um PDF já enviado).</p>
+          <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+            <button type="button" class="pv-btn primary" id="pvUploadSupBtn">📤 Subir Projeto de Suporte</button>
+          </div>
+        </div>
+      `;
+      const upBtn = $('pvUploadSupBtn');
+      if (upBtn) upBtn.onclick = () => $('pvPdfInput')?.click();
+      return;
+    }
+    vp.innerHTML = `
+      <div class="pv-empty-stage">
+        <h3>📐 Nenhuma prancha cadastrada para ${escHtml(getActiveDhCode())}</h3>
+        <p>Selecione <b>DH 04</b> para explorar todas as pranchas de fabricação e fechamentos, ou clique em <b>📤 Subir PDF</b> para carregar uma prancha deste DH com detecção automática de TAGs.</p>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+          <button type="button" class="pv-btn primary" id="pvSwitchDh04">📐 Abrir DH 04 Completo</button>
+          <button type="button" class="pv-btn" id="pvGo3dBtn">🧊 Ir para Maquete 3D</button>
+        </div>
+      </div>
+    `;
+    const b04 = $('pvSwitchDh04');
+    if (b04) b04.onclick = () => switchDh('dh-04');
+    const b3d = $('pvGo3dBtn');
+    if (b3d) b3d.onclick = () => switchMode('3d');
+  }
+
+  function renderEmptyCadernoState() {
+    const wrap = $('pvCadWrap');
+    if (!wrap) return;
+    if (isSupportCadernoMode()) {
+      wrap.innerHTML = `
+        <div class="pv-empty-stage">
+          <h3>📋 Nenhum caderno de Suportes cadastrado para ${escHtml(getActiveDhCode())}</h3>
+          <p>Clique em <b>📤 Subir Caderno de Suportes</b> para carregar o caderno de fabricação de suportes (<code>DF-SUP-...</code>) ou clique em <b>📂 Meus PDFs</b> para mover um arquivo já enviado.</p>
+          <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+            <button type="button" class="pv-btn primary" id="pvUploadCadSupBtn">📤 Subir Caderno de Suportes</button>
+            <button type="button" class="pv-btn" id="pvOpenMyPdfsFromEmpty">📂 Meus PDFs (${customDocs.length})</button>
+          </div>
+        </div>
+      `;
+      const btn = $('pvUploadCadSupBtn');
+      if (btn) btn.onclick = () => $('pvPdfInput')?.click();
+      const myBtn = $('pvOpenMyPdfsFromEmpty');
+      if (myBtn) myBtn.onclick = openManagePdfsModal;
+      return;
+    }
+    wrap.innerHTML = `
+      <div class="pv-empty-stage">
+        <h3>📑 Nenhum caderno de spools cadastrado para ${escHtml(getActiveDhCode())}</h3>
+        <p>Selecione <b>DH 04</b> ou suba um PDF de caderno de fabricação para buscar qualquer TAG por página.</p>
+        <button type="button" class="pv-btn primary" id="pvCadGoDh04">📑 Abrir Cadernos do DH 04</button>
+      </div>
+    `;
+    const b = $('pvCadGoDh04');
+    if (b) b.onclick = () => switchDh('dh-04');
+  }
+
+  function renderShellBody(skipInitialLoad = false) {
+    const body = $('pvBody');
+    if (!body) return;
+
+    // Desmonta 3D se estivermos saindo do modo 3D
+    if (activeMode !== '3d' && window.Planta3D && typeof window.Planta3D.unmount === 'function') {
+      window.Planta3D.unmount();
+    }
+
+    document.querySelectorAll('[data-pv-mode]').forEach(b => {
+      b.classList.toggle('active', b.dataset.pvMode === activeMode);
+    });
+
+    if (activeMode === '3d') {
+      body.innerHTML = `<div id="pvPlanta3dHost" class="pv-3d-host"></div>`;
+      if (window.Planta3D && typeof window.Planta3D.mount === 'function') {
+        window.Planta3D.mount($('pvPlanta3dHost'));
+      }
+      return;
+    }
+
+    if (isCadernoMode()) {
+      body.innerHTML = `
+        <div class="pv-cad-shell">
+          <div class="pv-cad-toolbar">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <select id="pvCadSelect" class="pv-select" aria-label="Selecionar caderno"></select>
+              <button type="button" class="pv-btn" id="pvBtnDelCad" title="Excluir este caderno enviado" style="color:#b91c1c;border-color:#fca5a5;" hidden>🗑️ Excluir PDF</button>
+            </div>
+            <div class="pv-cad-search">
+              <input type="search" id="pvCadTagInput" placeholder="${isSupportCadernoMode() ? 'Ir para TAG de suporte (ex: ST-0012)...' : 'Ir para TAG (ex: 1205, 1602, 1828)...'}" />
+              <button type="button" class="pv-btn primary" id="pvCadTagGo">🔎 Buscar TAG</button>
+              ${isSupportCadernoMode() ? `<button type="button" class="pv-btn primary" id="pvCadImportSup" title="Ler todos os suportes e quantidades deste caderno e cadastrar na Lista de Suportes">📥 Cadastrar Suportes na Lista</button>` : ''}
+            </div>
+            <div class="pv-cad-nav">
+              <button type="button" class="pv-btn" id="pvCadPrev">◀</button>
+              <span id="pvCadPageLbl" class="pv-page-lbl">Página 1 / 1</span>
+              <button type="button" class="pv-btn" id="pvCadNext">▶</button>
+              <button type="button" class="pv-btn" id="pvCadZOut">−</button>
+              <button type="button" class="pv-btn" id="pvCadZIn">+</button>
+            </div>
+          </div>
+          <div id="pvCadTagsBar" class="pv-cad-tags-bar"></div>
+          <div id="pvCadWrap" class="pv-cad-canvas-wrap">
+            <canvas id="pvCadCanvas"></canvas>
+          </div>
+        </div>
+      `;
+      bindCadernoEvents();
+      const cads = getCadernosList();
+      if (!skipInitialLoad) {
+        if (cads.length) loadCaderno(cads.some(c => c.id === activeCadernoId) ? activeCadernoId : cads[0].id);
+        else {
+          renderCadernoSelector();
+          renderEmptyCadernoState();
+        }
+      } else {
+        renderCadernoSelector();
+      }
+      return;
+    }
+
+    // Modo padrão: Pranchas & Cortes Interativos
+    body.innerHTML = `
+      <div class="pv-prancha-layout ${sideCollapsed ? 'side-collapsed' : ''}" id="pvPranchaLayout">
+        <div class="pv-prancha-main">
+          <div class="pv-subbar">
+            <div style="display:flex;gap:6px;align-items:center;min-width:0;flex:1;flex-wrap:wrap;">
+              <select id="pvPranchaSelect" class="pv-select" aria-label="Selecionar prancha"></select>
+              <button type="button" class="pv-btn" id="pvBtnMoveCat" title="Mover este PDF entre Pranchas e Suportes" style="flex-shrink:0;" hidden>${isSupportMode() ? '📐 Mover p/ Pranchas' : '🔩 Mover p/ Suportes'}</button>
+              <button type="button" class="pv-btn" id="pvBtnDelPrancha" title="Excluir esta prancha enviada" style="color:#b91c1c;border-color:#fca5a5;flex-shrink:0;" hidden>🗑️ Excluir PDF</button>
+            </div>
+            <div class="pv-tools-grp">
+              <button type="button" class="pv-btn ${pranchaTool === 'mark' ? 'on' : ''}" id="pvBtnMark" title="Clique nas TAGs ou marcações para pintar status">🎨 Pintar TAG</button>
+              <button type="button" class="pv-btn ${pranchaTool === 'pipe' ? 'on' : ''}" id="pvBtnPipe" title="Arraste reto ou clique ponto-a-ponto fazendo curvas (duplo clique / botão direito conclui)">${isSupportMode() ? '🖍️ Marcar Suporte' : '🖍️ Marcar Tubo'}</button>
+              <button type="button" class="pv-btn ${pranchaTool === 'region' ? 'on' : ''}" id="pvBtnRegion" title="Arraste um retângulo para marcar uma região/cavalete inteiro">${isSupportMode() ? '⬜ Região Suporte' : '⬜ Cavalete'}</button>
+              <button type="button" class="pv-btn" id="pvBtnUndo" title="Desfazer última marcação (Ctrl+Z)">↩️ Desfazer</button>
+              <button type="button" class="pv-btn" id="pvBtnClearMk" title="Limpar todas as marcações de tubos desta prancha">🧹</button>
+              <button type="button" class="pv-btn ${pranchaShowHotspots ? 'on' : ''}" id="pvBtnTags" title="Alternar: Realce limpo no texto → Etiquetas → Ocultar">${!pranchaShowHotspots ? '🏷️ TAGs: Off' : (pranchaTagStyle === 'clean' ? '🏷️ Realce Limpo' : '🏷️ Etiquetas')}</button>
+              <button type="button" class="pv-btn" id="pvBtnZOut" title="Diminuir zoom">−</button>
+              <span id="pvZoomLbl" class="pv-zoom-lbl">100%</span>
+              <button type="button" class="pv-btn" id="pvBtnZIn" title="Aumentar zoom">+</button>
+              <button type="button" class="pv-btn" id="pvBtnFit" title="Ajustar prancha na tela">⊞ Ajustar</button>
+              <button type="button" class="pv-btn" id="pvBtnExportPng" title="Baixar esta planta pintada em alta resolução (PNG) com legenda e filtros atuais">🖼️ Baixar Planta</button>
+              <button type="button" class="pv-btn" id="pvBtnExportReport" title="Gerar relatório executivo (PDF / Excel) com a planta pintada e tabela de TAGs">📄 Relatório</button>
+              <button type="button" class="pv-btn" id="pvBtnSide" title="Recolher ou expandir painel lateral de TAGs">${sideCollapsed ? '◀ TAGs' : 'Ocultar ▶'}</button>
+            </div>
+          </div>
+
+          <div id="pvVistasBar" class="pv-vistas-bar"></div>
+
+          <div id="pvMarkBar" class="pv-mark-bar" ${pranchaTool !== 'pan' ? '' : 'hidden'}>
+            <span id="pvMarkBarHint">Cor do pincel:</span>
+            <button type="button" data-pv-mst="installed-today" class="${pranchaMarkStatus === 'installed-today' ? 'on' : ''}">🔵 Inst. Hoje</button>
+            <button type="button" data-pv-mst="installed-prev" class="${pranchaMarkStatus === 'installed-prev' ? 'on' : ''}">🟢 Inst. Anterior</button>
+            <button type="button" data-pv-mst="received" class="${pranchaMarkStatus === 'received' ? 'on' : ''}">🟡 Recebido</button>
+            <button type="button" data-pv-mst="rejected" class="${pranchaMarkStatus === 'rejected' ? 'on' : ''}">🔴 Reprovar</button>
+            <button type="button" data-pv-mst="returned" class="${pranchaMarkStatus === 'returned' ? 'on' : ''}">↩️ Devolver</button>
+            <button type="button" data-pv-mst="not-started" class="${pranchaMarkStatus === 'not-started' ? 'on' : ''}">⚪ Pendente</button>
+            <span style="margin-left:8px;opacity:0.7;">| Espessura:</span>
+            <button type="button" data-pv-thick="1.4" class="${pranchaPipeThickness === 1.4 ? 'on' : ''}" title="Ideal para tubos de 2&quot; e peças do cavalete">Fino (2")</button>
+            <button type="button" data-pv-thick="2.8" class="${pranchaPipeThickness === 2.8 ? 'on' : ''}" title="Ideal para ramais de 4&quot; a 6&quot;">Médio (4–6")</button>
+            <button type="button" data-pv-thick="4.8" class="${pranchaPipeThickness === 4.8 ? 'on' : ''}" title="Ideal para tronco principal 8&quot; a 14&quot;">Grosso (8–14")</button>
+          </div>
+
+          <div id="pvViewport" class="pv-viewport ${pranchaTool !== 'pan' ? 'is-mark' : ''}">
+            <div id="pvStage" class="pv-stage">
+              <canvas id="pvCanvas"></canvas>
+            </div>
+            <canvas id="pvHiResCanvas" class="pv-hires-canvas"></canvas>
+            <div id="pvHotspotsWrap" class="pv-hotspots-wrap">
+              <svg id="pvMarkupSvg" class="pv-markup-svg" preserveAspectRatio="none"></svg>
+              <div id="pvHotspots" class="pv-hotspots"></div>
+            </div>
+            <button type="button" id="pvEdgeLeft" class="pv-edge-toggle pv-edge-left" title="Recolher ou expandir menu lateral esquerdo"></button>
+            <button type="button" id="pvEdgeRight" class="pv-edge-toggle pv-edge-right" title="Recolher ou expandir painel lateral de TAGs"></button>
+            <button type="button" id="pvEdgeTop" class="pv-edge-toggle pv-edge-top" title="Recolher ou mostrar barras superiores"></button>
+            <div id="pvMarkupPopover" class="pv-mk-popover" hidden></div>
+            <div id="pvTagCard" class="pv-tag-card" hidden></div>
+            <div id="pvMsg" class="pv-msg">Carregando prancha…</div>
+          </div>
+        </div>
+
+        <aside class="pv-side">
+          <div class="pv-side-head">
+            <h4>${isSupportMode() ? '🔩 Suportes desta Prancha' : '🏷️ TAGs desta Prancha'}</h4>
+            <button type="button" class="pv-btn small primary" id="pvBtnImportAll" title="${isSupportMode() ? 'Cadastrar todos os suportes desta prancha na Lista de Suportes' : 'Cadastrar todas as TAGs desta prancha no Controle de Spools'}">${isSupportMode() ? '📥 Enviar p/ Lista Suportes' : '📥 Cadastrar TAGs'}</button>
+          </div>
+          <div id="pvTagsKpi" class="pv-tags-kpi"></div>
+          <div class="pv-side-filters">
+            <input type="search" id="pvTagSearch" placeholder="Buscar TAG (ex: 1205)..." value="${escHtml(pranchaTagSearch)}">
+            <select id="pvStatusFilter" title="Filtra a lista E a pintura na prancha por status">
+              <option value="all" ${pranchaStatusFilter === 'all' ? 'selected' : ''}>Todos status</option>
+              <option value="installed-today" ${pranchaStatusFilter === 'installed-today' ? 'selected' : ''}>🔵 Instalado Hoje</option>
+              <option value="installed" ${pranchaStatusFilter === 'installed' ? 'selected' : ''}>🟢 Instalado (Todos)</option>
+              <option value="received" ${pranchaStatusFilter === 'received' ? 'selected' : ''}>🟡 Recebido</option>
+              <option value="not-started" ${pranchaStatusFilter === 'not-started' ? 'selected' : ''}>⚪ Pendente</option>
+              <option value="rejected" ${pranchaStatusFilter === 'rejected' ? 'selected' : ''}>🔴 Reprovado</option>
+              <option value="returned" ${pranchaStatusFilter === 'returned' ? 'selected' : ''}>↩️ Devolvido</option>
+              <option value="unregistered" ${pranchaStatusFilter === 'unregistered' ? 'selected' : ''}>⬜ Sem cadastro</option>
+            </select>
+            <select id="pvKindFilter" title="Filtra na prancha: trechos retos, derivações/curvas ou cavaletes">
+              <option value="all" ${pranchaKindFilter === 'all' ? 'selected' : ''}>Todos os tipos</option>
+              <option value="straight" ${pranchaKindFilter === 'straight' ? 'selected' : ''}>📏 Só Retos</option>
+              <option value="derivation" ${pranchaKindFilter === 'derivation' ? 'selected' : ''}>🔀 Só Derivações / Curvas</option>
+              <option value="spools" ${pranchaKindFilter === 'spools' ? 'selected' : ''}>🧵 Só Spools (TAG)</option>
+              <option value="cavalete" ${pranchaKindFilter === 'cavalete' ? 'selected' : ''}>⬜ Só Cavaletes</option>
+            </select>
+          </div>
+          <div id="pvTagsList" class="pv-tags-list"></div>
+        </aside>
+      </div>
+    `;
+
+    bindPranchaEvents();
+    const list = getActiveSheetList();
+    if (list.length) loadPrancha(list.some(p => p.id === activePranchaId) ? activePranchaId : list[0].id);
+    else {
+      renderPranchaSidebarList();
+      renderEmptyPranchaState();
+    }
+  }
+
+  function bindPranchaEvents() {
+    bindViewportPanZoom();
+    if ($('pvPranchaSelect')) {
+      $('pvPranchaSelect').onchange = e => loadPrancha(e.target.value);
+    }
+    if ($('pvBtnMoveCat')) {
+      $('pvBtnMoveCat').onclick = () => toggleCustomDocCategory(activePranchaId);
+    }
+    if ($('pvBtnDelPrancha')) {
+      $('pvBtnDelPrancha').onclick = () => deleteCustomDoc(activePranchaId);
+    }
+    if ($('pvBtnFit')) {
+      $('pvBtnFit').onclick = () => {
+        pranchaActiveVistaId = 'geral';
+        document.querySelectorAll('[data-pv-vista]').forEach(b => b.classList.toggle('on', b.dataset.pvVista === 'geral'));
+        fitPranchaToViewport();
+      };
+    }
+    if ($('pvBtnZIn')) $('pvBtnZIn').onclick = () => { pranchaZoom = Math.min(12, pranchaZoom * 1.28); applyPranchaTransform(); };
+    if ($('pvBtnZOut')) $('pvBtnZOut').onclick = () => { pranchaZoom = Math.max(0.08, pranchaZoom / 1.28); applyPranchaTransform(); };
+    if ($('pvBtnTags')) {
+      $('pvBtnTags').onclick = () => {
+        // Cicla entre: Realce Limpo -> Etiquetas -> Oculto
+        if (pranchaShowHotspots && pranchaTagStyle === 'clean') {
+          pranchaTagStyle = 'pill';
+        } else if (pranchaShowHotspots && pranchaTagStyle === 'pill') {
+          pranchaShowHotspots = false;
+        } else {
+          pranchaShowHotspots = true;
+          pranchaTagStyle = 'clean';
+        }
+        $('pvBtnTags').classList.toggle('on', pranchaShowHotspots);
+        $('pvBtnTags').textContent = !pranchaShowHotspots
+          ? '🏷️ TAGs: Off'
+          : (pranchaTagStyle === 'clean' ? '🏷️ Realce Limpo' : '🏷️ Etiquetas');
+        renderPranchaHotspots();
+      };
+    }
+    const setPranchaTool = (tool) => {
+      draftShape = null;
+      pranchaTool = (pranchaTool === tool) ? 'pan' : tool;
+      pranchaMarkMode = pranchaTool === 'mark';
+      $('pvBtnMark')?.classList.toggle('on', pranchaTool === 'mark');
+      $('pvBtnPipe')?.classList.toggle('on', pranchaTool === 'pipe');
+      $('pvBtnRegion')?.classList.toggle('on', pranchaTool === 'region');
+      if ($('pvMarkBar')) $('pvMarkBar').hidden = pranchaTool === 'pan';
+      if ($('pvViewport')) $('pvViewport').classList.toggle('is-mark', pranchaTool !== 'pan');
+      const hint = $('pvMarkBarHint');
+      if (hint) {
+        if (pranchaTool === 'pipe') hint.textContent = '🖍️ Arraste reto ou clique nas curvas (duplo clique conclui):';
+        else if (pranchaTool === 'region') hint.textContent = '⬜ Arraste um retângulo sobre o cavalete inteiro:';
+        else hint.textContent = '🎨 Clique em qualquer TAG ou tubo pintado:';
+      }
+      if (pranchaTool === 'pipe') setStatusMsg('Modo Marcar Tubo: arraste de ponto a ponto (reto) OU clique em cada curva e dê duplo clique / botão direito / Enter para concluir.');
+      else if (pranchaTool === 'region') setStatusMsg('Modo Cavalete inteiro: arraste um retângulo sobre o cavalete do equipamento (ex.: CRAH, Fan Wall).');
+      else if (pranchaTool === 'mark') setStatusMsg('Modo Pintar TAG ativo: clique em qualquer TAG ou marcação para aplicar status.');
+      else setStatusMsg('Modo Navegação (arraste para mover, bolinha do mouse para zoom).');
+      renderPranchaMarkups();
+    };
+    if ($('pvBtnMark')) $('pvBtnMark').onclick = () => setPranchaTool('mark');
+    if ($('pvBtnPipe')) $('pvBtnPipe').onclick = () => setPranchaTool('pipe');
+    if ($('pvBtnRegion')) $('pvBtnRegion').onclick = () => setPranchaTool('region');
+    if ($('pvBtnUndo')) $('pvBtnUndo').onclick = undoLastMarkup;
+    if ($('pvBtnClearMk')) $('pvBtnClearMk').onclick = clearAllPranchaMarkups;
+    document.querySelectorAll('[data-pv-mst]').forEach(btn => {
+      btn.onclick = () => {
+        pranchaMarkStatus = btn.dataset.pvMst;
+        document.querySelectorAll('[data-pv-mst]').forEach(b => b.classList.toggle('on', b.dataset.pvMst === pranchaMarkStatus));
+        // Se já houver uma marcação selecionada na prancha, aplica o novo status nela imediatamente!
+        if (pranchaSelectedMarkupId && markupsMap[pranchaSelectedMarkupId]) {
+          updateMarkupStatus(pranchaSelectedMarkupId, pranchaMarkStatus);
+          return;
+        }
+        const metaKey = pranchaMarkStatus === 'installed-prev' ? 'installed' : pranchaMarkStatus;
+        const meta = STATUS_META[metaKey] || STATUS_META['installed-today'];
+        setStatusMsg(`Pincel: ${meta.icon} ${pranchaMarkStatus === 'installed-prev' ? 'Instalado (Anterior)' : meta.label}.`);
+      };
+    });
+    document.querySelectorAll('[data-pv-thick]').forEach(btn => {
+      btn.onclick = () => {
+        pranchaPipeThickness = parseFloat(btn.dataset.pvThick) || 2.2;
+        document.querySelectorAll('[data-pv-thick]').forEach(b => b.classList.toggle('on', parseFloat(b.dataset.pvThick) === pranchaPipeThickness));
+        setStatusMsg(`Espessura do marca-texto ajustada para ${btn.textContent}.`);
+      };
+    });
+    const refreshEdgeToggles = () => {
+      const leftBtn = $('pvEdgeLeft');
+      const rightBtn = $('pvEdgeRight');
+      const topBtn = $('pvEdgeTop');
+      const sideBtn = $('pvBtnSide');
+      const leftCollapsed = document.body.classList.contains('sidebar-collapsed');
+      if (leftBtn) {
+        leftBtn.textContent = leftCollapsed ? '▶ Menu' : '◀';
+        leftBtn.title = leftCollapsed ? 'Expandir menu lateral esquerdo' : 'Recolher menu lateral esquerdo';
+      }
+      if (rightBtn) {
+        rightBtn.textContent = sideCollapsed ? '◀ TAGs' : '▶';
+        rightBtn.title = sideCollapsed ? 'Expandir painel de TAGs' : 'Recolher painel de TAGs';
+      }
+      if (sideBtn) {
+        sideBtn.textContent = sideCollapsed ? '◀ TAGs' : 'Ocultar ▶';
+      }
+      if (topBtn) {
+        topBtn.textContent = barsCollapsed ? '▼ Mostrar barras' : '▲';
+        topBtn.title = barsCollapsed ? 'Mostrar barras de ferramentas e vistas' : 'Recolher barras superiores para limpar visualização';
+      }
+    };
+    const adjustViewportAfterLayout = () => {
+      setTimeout(() => {
+        if (pranchaActiveVistaId === 'geral') fitPranchaToViewport();
+        else scheduleHiResViewportRender();
+      }, 70);
+    };
+    const toggleRightSide = (forceState = null) => {
+      sideCollapsed = typeof forceState === 'boolean' ? forceState : !sideCollapsed;
+      safeLocalSet('obraflow_proj_side_collapsed_v1', String(sideCollapsed));
+      $('pvPranchaLayout')?.classList.toggle('side-collapsed', sideCollapsed);
+      refreshEdgeToggles();
+      adjustViewportAfterLayout();
+    };
+    const toggleLeftSidebar = (forceState = null) => {
+      const next = typeof forceState === 'boolean' ? forceState : !document.body.classList.contains('sidebar-collapsed');
+      document.body.classList.toggle('sidebar-collapsed', next);
+      if (typeof updateAppShellAccess === 'function') updateAppShellAccess();
+      refreshEdgeToggles();
+      adjustViewportAfterLayout();
+    };
+    const toggleTopBars = (forceState = null) => {
+      barsCollapsed = typeof forceState === 'boolean' ? forceState : !barsCollapsed;
+      $('pvShell')?.classList.toggle('bars-collapsed', barsCollapsed);
+      const cleanBtn = $('pvCleanView');
+      if (cleanBtn) cleanBtn.textContent = barsCollapsed ? '👁️ Mostrar barras' : '✨ Limpar tela';
+      refreshEdgeToggles();
+      adjustViewportAfterLayout();
+    };
+    if ($('pvBtnSide')) $('pvBtnSide').onclick = () => toggleRightSide();
+    if ($('pvBtnExportPng')) $('pvBtnExportPng').onclick = () => downloadPaintedPranchaPng();
+    if ($('pvBtnExportReport')) $('pvBtnExportReport').onclick = () => openPaintedPranchaReport();
+    if ($('pvEdgeRight')) $('pvEdgeRight').onclick = () => toggleRightSide();
+    if ($('pvEdgeLeft')) $('pvEdgeLeft').onclick = () => toggleLeftSidebar();
+    if ($('pvEdgeTop')) $('pvEdgeTop').onclick = () => toggleTopBars();
+    if ($('pvCleanView')) {
+      $('pvCleanView').onclick = () => {
+        const cleanOn = !barsCollapsed;
+        toggleTopBars(cleanOn);
+        toggleRightSide(cleanOn);
+        if (!isFullscreen && window.innerWidth > 1024) toggleLeftSidebar(cleanOn);
+      };
+    }
+    refreshEdgeToggles();
+    if ($('pvTagSearch')) {
+      $('pvTagSearch').oninput = e => {
+        pranchaTagSearch = e.target.value;
+        renderPranchaTagsPanel();
+      };
+      $('pvTagSearch').addEventListener('keydown', e => {
+        if (e.key === 'Enter' && pranchaTagSearch.trim()) {
+          focusTagOnPrancha(pranchaTagSearch.trim());
+        }
+      });
+    }
+    if ($('pvStatusFilter')) {
+      $('pvStatusFilter').onchange = e => {
+        pranchaStatusFilter = e.target.value;
+        renderPranchaHotspots();
+        renderPranchaMarkups();
+        renderPranchaTagsPanel();
+      };
+    }
+    if ($('pvKindFilter')) {
+      $('pvKindFilter').onchange = e => {
+        pranchaKindFilter = e.target.value;
+        renderPranchaHotspots();
+        renderPranchaMarkups();
+        renderPranchaTagsPanel();
+        // Ao filtrar Retos ou Derivações em Tubos, lê o BOM de todos os Cadernos de Fabricação vinculados à prancha (com cache local!)
+        ensurePranchaCadernosScanned();
+      };
+    }
+    if ($('pvBtnImportAll')) {
+      $('pvBtnImportAll').onclick = importAllPranchaTagsToSpools;
+    }
+  }
+
+  function bindCadernoEvents() {
+    if ($('pvCadSelect')) {
+      $('pvCadSelect').onchange = e => loadCaderno(e.target.value);
+    }
+    if ($('pvBtnDelCad')) {
+      $('pvBtnDelCad').onclick = () => deleteCustomDoc(activeCadernoId);
+    }
+    if ($('pvCadImportSup')) {
+      $('pvCadImportSup').onclick = importAllCadernoSupports;
+    }
+    if ($('pvCadPrev')) {
+      $('pvCadPrev').onclick = () => {
+        if (cadernoPageNum > 1) {
+          cadernoPageNum--;
+          renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
+        }
+      };
+    }
+    if ($('pvCadNext')) {
+      $('pvCadNext').onclick = () => {
+        if (cadernoPageNum < cadernoNumPages) {
+          cadernoPageNum++;
+          renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
+        }
+      };
+    }
+    if ($('pvCadZIn')) {
+      $('pvCadZIn').onclick = () => {
+        cadernoZoom = Math.min(2.6, cadernoZoom + 0.2);
+        renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
+      };
+    }
+    if ($('pvCadZOut')) {
+      $('pvCadZOut').onclick = () => {
+        cadernoZoom = Math.max(0.6, cadernoZoom - 0.2);
+        renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
+      };
+    }
+    const doSearch = async () => {
+      const val = String($('pvCadTagInput')?.value || '').trim();
+      if (!val || !cadernoPdfDoc) return;
+      const cad = getCadernosList().find(c => c.id === activeCadernoId);
+      if (!cad) return;
+      const pg = await findTagPageInCaderno(cad, cadernoPdfDoc, val);
+      setBusy('');
+      if (pg) {
+        cadernoPageNum = pg;
+        await renderCadernoPage(cad);
+        if (typeof toast === 'function') toast(`TAG ${val} encontrada na página ${pg}!`);
+      } else {
+        // Tenta achar em outro caderno do mesmo DH
+        const otherCad = findCadernoForTag(val);
+        if (otherCad && otherCad.id !== cad.id) {
+          await loadCaderno(otherCad.id, val);
+        } else if (typeof toast === 'function') {
+          toast(`TAG ${val} não encontrada neste caderno.`, true);
+        }
+      }
+    };
+    if ($('pvCadTagGo')) $('pvCadTagGo').onclick = doSearch;
+    if ($('pvCadTagInput')) {
+      $('pvCadTagInput').addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); doSearch(); }
+      });
+    }
+  }
+
+  async function switchDh(dhId) {
+    activeDhId = dhId;
+    safeLocalSet('obraflow_proj_dh_v1', dhId);
+    activePranchaId = null;
+    activeCadernoId = null;
+    await ensureManifest(dhId);
+    const entry = getActiveDhEntry();
+    // Se o DH só tiver planta 3D (ex: DH 07), muda para 3D automaticamente; se tiver pranchas, abre Pranchas
+    if (activeMode !== '3d' && !getPranchasList().length && entry?.planta3dId) {
+      activeMode = '3d';
+    } else if (activeMode === '3d' && !entry?.planta3dId && getPranchasList().length) {
+      activeMode = 'pranchas';
+    }
+    safeLocalSet('obraflow_proj_mode_v1', activeMode);
+    if ($('pvDhSelect')) $('pvDhSelect').value = dhId;
+    renderShellBody();
+    updateManagePdfsBadge();
+    if (!markupsLoadedRemote) pullMarkupsRemote();
+  }
+
+  function switchMode(mode) {
+    activeMode = mode;
+    if (barsCollapsed && mode !== 'pranchas' && mode !== 'suportes') {
+      barsCollapsed = false;
+      $('pvShell')?.classList.remove('bars-collapsed');
+      if ($('pvCleanView')) $('pvCleanView').textContent = '✨ Limpar tela';
+    }
+    safeLocalSet('obraflow_proj_mode_v1', mode);
+    renderShellBody();
+    updateManagePdfsBadge();
+    if (!markupsLoadedRemote) pullMarkupsRemote();
+  }
+
+  function refreshSpoolVisuals() {
+    if (isSheet2dMode()) {
+      renderPranchaHotspots();
+      renderPranchaMarkups();
+      renderPranchaTagsPanel();
+      if (pranchaSelectedTag) {
+        const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+        showTagInspectorCard(pranchaSelectedTag, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
+      }
+    } else if (isCadernoMode()) {
+      const cad = getCadernosList().find(c => c.id === activeCadernoId);
+      if (cad) renderCadernoPageTagsBar(cad);
+    } else if (activeMode === '3d' && window.Planta3D && typeof window.Planta3D.refreshFromSpools === 'function') {
+      window.Planta3D.refreshFromSpools();
+    }
+  }
+
+  /* ================= API Pública ================= */
+  function unmount() {
+    isFullscreen = false;
+    barsCollapsed = false;
+    document.body.classList.remove('p3d-no-scroll');
+    if (keyHandler) { window.removeEventListener('keydown', keyHandler); keyHandler = null; }
+    if (window.Planta3D && typeof window.Planta3D.unmount === 'function') {
+      window.Planta3D.unmount();
+    }
+    rootContainer = null;
+  }
+
+  async function mount(containerEl) {
+    if (!containerEl) return;
+    unmount();
+    rootContainer = containerEl;
+
+    await ensureCatalog();
+    await loadCustomDocsFromIdb();
+    await ensureManifest(activeDhId);
+
+    const dhs = catalog?.dhs || [];
+    containerEl.innerHTML = `
+      <div id="pvShell" class="pv-shell">
+        <div class="pv-topbar">
+          <div class="pv-top-left">
+            <select id="pvDhSelect" class="pv-select dark" aria-label="Selecionar DH do projeto">
+              ${dhs.map(d => `<option value="${escHtml(d.id)}" ${d.id === activeDhId ? 'selected' : ''}>🏗️ ${escHtml(d.label)}</option>`).join('')}
+            </select>
+            <div class="pv-mode-tabs" role="tablist">
+              <button type="button" class="pv-mode-tab ${activeMode === 'pranchas' ? 'active' : ''}" data-pv-mode="pranchas">📐 Pranchas Tubos</button>
+              <button type="button" class="pv-mode-tab ${activeMode === 'cadernos' ? 'active' : ''}" data-pv-mode="cadernos">📑 Cadernos Tubos</button>
+              <button type="button" class="pv-mode-tab ${activeMode === 'suportes' ? 'active' : ''}" data-pv-mode="suportes">🔩 Pranchas Suportes</button>
+              <button type="button" class="pv-mode-tab ${activeMode === 'cadernos-suporte' ? 'active' : ''}" data-pv-mode="cadernos-suporte">📋 Cadernos Suportes</button>
+              <button type="button" class="pv-mode-tab ${activeMode === '3d' ? 'active' : ''}" data-pv-mode="3d">🧊 Maquete 3D</button>
+            </div>
+          </div>
+          <div class="pv-top-right">
+            <button type="button" class="pv-top-btn" id="pvManagePdfs" title="Ver, mover de aba ou excluir PDFs enviados">📂 Meus PDFs (${customDocs.length})</button>
+            <button type="button" class="pv-top-btn" id="pvUploadPdf" title="Enviar PDF de prancha ou caderno de qualquer DH">📤 Subir PDF</button>
+            <input type="file" id="pvPdfInput" accept=".pdf" multiple hidden>
+            <button type="button" class="pv-top-btn" id="pvCleanView" title="Recolher painéis laterais e barras superiores para visualização limpa">✨ Limpar tela</button>
+            <button type="button" class="pv-top-btn primary" id="pvFullscreen">⛶ Tela cheia</button>
+          </div>
+        </div>
+        <div id="pvBody" class="pv-body"></div>
+        <div id="pvBusy" class="pv-busy" hidden>
+          <div class="pv-busy-box">
+            <div class="pv-spinner"></div>
+            <span id="pvBusyTxt">Carregando…</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $('pvDhSelect').onchange = e => switchDh(e.target.value);
+    containerEl.querySelectorAll('[data-pv-mode]').forEach(btn => {
+      btn.onclick = () => switchMode(btn.dataset.pvMode);
+    });
+    if ($('pvManagePdfs')) $('pvManagePdfs').onclick = openManagePdfsModal;
+    $('pvUploadPdf').onclick = () => $('pvPdfInput')?.click();
+    $('pvPdfInput').onchange = e => {
+      if (e.target.files?.length) handleCustomPdfUpload(e.target.files);
+      e.target.value = '';
+    };
+    $('pvFullscreen').onclick = () => {
+      isFullscreen = !isFullscreen;
+      $('pvShell')?.classList.toggle('is-fullscreen', isFullscreen);
+      document.body.classList.toggle('p3d-no-scroll', isFullscreen);
+      $('pvFullscreen').textContent = isFullscreen ? '✕ Sair tela cheia' : '⛶ Tela cheia';
+      if (isSheet2dMode()) {
+        setTimeout(() => {
+          if (pranchaActiveVistaId === 'geral') fitPranchaToViewport();
+          else scheduleHiResViewportRender();
+        }, 60);
+      }
+    };
+    if ($('pvCleanView')) {
+      $('pvCleanView').onclick = () => {
+        if (!isSheet2dMode()) {
+          const next = !document.body.classList.contains('sidebar-collapsed');
+          document.body.classList.toggle('sidebar-collapsed', next);
+          if (typeof updateAppShellAccess === 'function') updateAppShellAccess();
+          return;
+        }
+        $('pvEdgeTop')?.click();
+      };
+    }
+
+    keyHandler = e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && isSheet2dMode()) {
+        if (e.target && e.target.matches && e.target.matches('input,textarea')) return;
+        e.preventDefault();
+        undoLastMarkup();
+        return;
+      }
+      if (draftShape && draftShape.kind === 'pipe' && isSheet2dMode()) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const pts = draftShape.points.slice();
+          draftShape = null;
+          if (pts.length >= 2) commitDraftPipe(pts);
+          else renderPranchaMarkups();
+          return;
+        }
+        if (e.key === 'Backspace' && draftShape.points.length > 1) {
+          e.preventDefault();
+          draftShape.points.pop();
+          renderPranchaMarkups();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          draftShape = null;
+          renderPranchaMarkups();
+          setStatusMsg('Traçado de tubo cancelado.');
+          return;
+        }
+      }
+      if (e.key === 'Escape' && barsCollapsed) {
+        barsCollapsed = false;
+        $('pvShell')?.classList.remove('bars-collapsed');
+        if ($('pvCleanView')) $('pvCleanView').textContent = '✨ Limpar tela';
+        if ($('pvEdgeTop')) $('pvEdgeTop').textContent = '▲';
+        if (isSheet2dMode()) setTimeout(() => { if (pranchaActiveVistaId === 'geral') fitPranchaToViewport(); else scheduleHiResViewportRender(); }, 70);
+        return;
+      }
+      if (e.key === 'Escape' && isFullscreen) {
+        isFullscreen = false;
+        $('pvShell')?.classList.remove('is-fullscreen');
+        document.body.classList.remove('p3d-no-scroll');
+        if ($('pvFullscreen')) $('pvFullscreen').textContent = '⛶ Tela cheia';
+      }
+    };
+    window.addEventListener('keydown', keyHandler);
+
+    renderShellBody();
+    updateManagePdfsBadge();
+    if (!markupsLoadedRemote) pullMarkupsRemote();
+  }
+
+  window.ProjetosVistas = {
+    mount,
+    unmount,
+    refreshSpools: refreshSpoolVisuals,
+    setMode: switchMode,
+    importAllProjectSupports,
+    importAllProjectSpools,
+    importSpoolsFromDocs,
+    downloadPaintedPranchaPng,
+    openPaintedPranchaReport,
+    exportPranchaTableExcel,
+    async openSupportInCaderno(tag, dhCode = '') {
+      if (typeof spoolSelectControlView === 'function' && (!rootContainer || !document.getElementById('pvShell'))) {
+        spoolSelectControlView('planta3d');
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
+      await ensureCatalog();
+      const dhs = catalog?.dhs || [];
+      if (dhCode) {
+        const match = dhs.find(d => d.dhCode === dhCode);
+        if (match) activeDhId = match.id;
+      }
+      if (activeDhId) await ensureManifest(activeDhId);
+      if (!customDocs.length) {
+        try { await loadCustomDocsFromIdb(); } catch (_) { }
+      }
+      activeMode = 'cadernos-suporte';
+      await openCadernoAtTag(null, tag);
+    },
+    isMounted: () => !!rootContainer && !!document.getElementById('pvShell'),
+    openTag(dhCode, tag) {
+      const dhs = catalog?.dhs || [];
+      const match = dhs.find(d => d.dhCode === dhCode);
+      if (match) activeDhId = match.id;
+      activeMode = 'pranchas';
+      const pr = findPranchaForTag(tag);
+      if (pr) loadPrancha(pr.id, tag);
+    }
+  };
+})();

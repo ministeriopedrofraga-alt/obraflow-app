@@ -1,0 +1,225 @@
+{
+  "dhId": "dh-04",
+  "dhCode": "DH 04",
+  "title": "Setor 04 — Projeto Executivo e de Fabricação Hidráulica (Água Gelada)",
+  "pranchas": [
+    {
+      "id": "0107-1.04",
+      "code": "DE-TUB-PC13124-0107-1.04",
+      "rev": "R02",
+      "pavimento": "Térreo",
+      "area": "Planta Executiva + 6 Fechamentos Típicos",
+      "title": "Planta Executiva Pavimento Térreo Água Gelada + Fechamentos de Máquinas",
+      "file": "./assets/projetos/dh-04/DE-TUB-PC13124-0107-1.04.pdf",
+      "tagRanges": [[300, 499], [1600, 2060]],
+      "vistas": [
+        { "id": "geral", "label": "Prancha Completa", "box": [0, 0, 1, 1] },
+        { "id": "planta-terreo", "label": "Planta Térreo", "box": [0.01, 0.02, 0.71, 0.96] },
+        { "id": "fech-fw-dh", "label": "Fan Wall Data Hall", "box": [0.70, 0.01, 0.10, 0.23] },
+        { "id": "fech-fw-sc", "label": "Fan Wall Super Core", "box": [0.78, 0.01, 0.10, 0.22] },
+        { "id": "fech-crah-rmu-44", "label": "CRAH RMU 4.4", "box": [0.70, 0.22, 0.10, 0.16] },
+        { "id": "fech-crah-rmu-45", "label": "CRAH RMU 4.5", "box": [0.78, 0.22, 0.10, 0.16] },
+        { "id": "fech-crah-rmu", "label": "CRAH RMU", "box": [0.70, 0.36, 0.10, 0.16] },
+        { "id": "fech-crah-pdu", "label": "CRAH PDU", "box": [0.78, 0.36, 0.10, 0.16] },
+        { "id": "fech-cdu", "label": "CDUs Futuros", "box": [0.73, 0.74, 0.14, 0.25] }
+      ]
+    },
+    {
+      "id": "0201-1.04",
+      "code": "DF-SPO-PC13124-0201-1.04",
+      "rev": "R00",
+      "pavimento": "Térreo",
+      "area": "Corredor Ger. RMU SLE + Fan Walls 07–12",
+      "title": "Térreo — Planta Corredor RMU/SLE, Cortes Corredor B e Fan Walls 07–12 (AAG/RAG)",
+      "file": "./assets/projetos/dh-04/DF-SPO-PC13124-0201-1.04.pdf",
+      "tagRanges": [[1820, 2060]],
+      "cadernoId": "0211-1.04",
+      "vistas": [
+        { "id": "geral", "label": "Prancha Completa", "box": [0, 0, 1, 1] },
+        { "id": "planta-corredor", "label": "Planta Corredor RMU/SLE", "box": [0.01, 0.01, 0.85, 0.51] },
+        { "id": "corredor-b-aag", "label": "Corte Corredor B (AAG)", "box": [0.04, 0.51, 0.82, 0.20] },
+        { "id": "corredor-b-rag", "label": "Corte Corredor B (RAG)", "box": [0.03, 0.69, 0.82, 0.14] },
+        { "id": "fw-07-09-aag", "label": "Fan Walls 07-09 AAG", "box": [0.02, 0.81, 0.22, 0.18] },
+        { "id": "fw-07-09-rag", "label": "Fan Walls 07-09 RAG", "box": [0.23, 0.81, 0.22, 0.18] },
+        { "id": "fw-10-12-aag", "label": "Fan Walls 10-12 AAG", "box": [0.45, 0.81, 0.21, 0.18] },
+        { "id": "fw-10-12-rag", "label": "Fan Walls 10-12 RAG", "box": [0.65, 0.81, 0.21, 0.18] }
+      ]
+    },
+    {
+      "id": "0201-3.04",
+      "code": "DF-SPO-PC13124-0201-3.04",
+      "rev": "R00",
+      "pavimento": "Cobertura",
+      "area": "Anel Principal + By Pass 1 e 2",
+      "title": "Cobertura — Planta Anel Principal + Detalhes By Pass 1 e 2",
+      "file": "./assets/projetos/dh-04/DF-SPO-PC13124-0201-3.04.pdf",
+      "tagRanges": [[1200, 1308]],
+      "cadernoId": "0211-3.04",
+      "vistas": [
+        { "id": "geral", "label": "Prancha Completa", "box": [0, 0, 1, 1] },
+        { "id": "planta-anel", "label": "Planta Anel Principal", "box": [0.09, 0.19, 0.68, 0.24] },
+        { "id": "bypass-1", "label": "By Pass 1", "box": [0.12, 0.49, 0.12, 0.18] },
+        { "id": "bypass-2", "label": "By Pass 2", "box": [0.26, 0.49, 0.12, 0.18] }
+      ]
+    },
+    {
+      "id": "0202-3.04",
+      "code": "DF-TUB-PC13124-0202-3.04",
+      "rev": "R00",
+      "pavimento": "Cobertura",
+      "area": "Super Core + Cortes L1–L3 + Shaft S1-04",
+      "title": "Cobertura — Planta Super Core, Cortes L1–L3, 3D By Pass e Shaft S1-04",
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0202-3.04.pdf",
+      "tagRanges": [[1100, 1209]],
+      "cadernoId": "0212-3.04",
+      "vistas": [
+        { "id": "geral", "label": "Prancha Completa", "box": [0, 0, 1, 1] },
+        { "id": "planta-sc", "label": "Planta Super Core", "box": [0.02, 0.01, 0.29, 0.98] },
+        { "id": "corte-l1", "label": "Corte L1", "box": [0.34, 0.06, 0.49, 0.18] },
+        { "id": "corte-l2", "label": "Corte L2", "box": [0.34, 0.27, 0.49, 0.18] },
+        { "id": "corte-l3", "label": "Corte L3", "box": [0.34, 0.47, 0.18, 0.22] },
+        { "id": "bypass-3d", "label": "3D By Pass", "box": [0.62, 0.49, 0.15, 0.20] },
+        { "id": "shaft-s1", "label": "Shaft S1-04", "box": [0.47, 0.70, 0.18, 0.23] }
+      ]
+    },
+    {
+      "id": "0203-3.04",
+      "code": "DF-TUB-PC13124-0203-3.04",
+      "rev": "R00",
+      "pavimento": "Cobertura",
+      "area": "Shafts Norte (N1 e N2)",
+      "title": "Cobertura — Planta Shafts Norte + Isométricos Shaft N1-04 e N2-04",
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0203-3.04.pdf",
+      "tagRanges": [[1400, 1447]],
+      "cadernoId": "0213-3.04",
+      "vistas": [
+        { "id": "geral", "label": "Prancha Completa", "box": [0, 0, 1, 1] },
+        { "id": "planta-norte", "label": "Planta Shafts Norte", "box": [0.02, 0.05, 0.85, 0.59] },
+        { "id": "shaft-n1", "label": "Shaft N1-04 (3D)", "box": [0.12, 0.68, 0.15, 0.23] },
+        { "id": "shaft-n2", "label": "Shaft N2-04 (3D)", "box": [0.65, 0.69, 0.16, 0.21] }
+      ]
+    },
+    {
+      "id": "0204-3.04",
+      "code": "DF-TUB-PC13124-0204-3.04",
+      "rev": "R00",
+      "pavimento": "Cobertura",
+      "area": "CAG Sul + Cortes L1–L6 + Shafts S1–S4",
+      "title": "Cobertura — Planta CAG Sul, Cortes L1–L6 e Isométricos Shafts S1–S4",
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0204-3.04.pdf",
+      "tagRanges": [[1500, 1599]],
+      "cadernoId": "0214-3.04",
+      "vistas": [
+        { "id": "geral", "label": "Prancha Completa", "box": [0, 0, 1, 1] },
+        { "id": "planta-cag-sul", "label": "Planta CAG Sul", "box": [0.03, 0.20, 0.70, 0.79] },
+        { "id": "corte-l1", "label": "Corte L1", "box": [0.22, 0.04, 0.30, 0.14] },
+        { "id": "corte-l2", "label": "Corte L2", "box": [0.22, 0.16, 0.30, 0.14] },
+        { "id": "corte-l3", "label": "Corte L3", "box": [0.20, 0.29, 0.36, 0.13] },
+        { "id": "corte-l4", "label": "Corte L4", "box": [0.20, 0.41, 0.36, 0.13] },
+        { "id": "corte-l5", "label": "Corte L5", "box": [0.56, 0.31, 0.26, 0.11] },
+        { "id": "corte-l6", "label": "Corte L6", "box": [0.56, 0.41, 0.26, 0.13] },
+        { "id": "shaft-s1", "label": "Shaft S1-04", "box": [0.56, 0.03, 0.15, 0.14] },
+        { "id": "shaft-s2", "label": "Shaft S2-04", "box": [0.71, 0.15, 0.15, 0.14] },
+        { "id": "shaft-s3", "label": "Shaft S3-04", "box": [0.56, 0.15, 0.15, 0.14] },
+        { "id": "shaft-s4", "label": "Shaft S4-04", "box": [0.71, 0.03, 0.15, 0.14] }
+      ]
+    }
+  ],
+  "cadernos": [
+    {
+      "id": "0211-3.04",
+      "code": "DF-TUB-PC13124-0211-3.04",
+      "rev": "R00",
+      "pavimento": "Cobertura",
+      "area": "Anel Principal",
+      "title": "Caderno de Spools — Cobertura Anel Principal",
+      "pages": 73,
+      "tagRanges": [[1200, 1308]],
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0211-3.04.pdf",
+      "pranchaId": "0201-3.04"
+    },
+    {
+      "id": "0212-3.04",
+      "code": "DF-TUB-PC13124-0212-3.04",
+      "rev": "R00",
+      "pavimento": "Cobertura",
+      "area": "Super Core",
+      "title": "Caderno de Spools — Cobertura Super Core",
+      "pages": 27,
+      "tagRanges": [[1100, 1209]],
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0212-3.04.pdf",
+      "pranchaId": "0202-3.04"
+    },
+    {
+      "id": "0213-3.04",
+      "code": "DF-TUB-PC13124-0213-3.04",
+      "rev": "R00",
+      "pavimento": "Cobertura",
+      "area": "CAG Norte / Shafts Norte",
+      "title": "Caderno de Spools — Cobertura CAG Norte",
+      "pages": 8,
+      "tagRanges": [[1400, 1447]],
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0213-3.04.pdf",
+      "pranchaId": "0203-3.04"
+    },
+    {
+      "id": "0214-3.04",
+      "code": "DF-TUB-PC13124-0214-3.04",
+      "rev": "R00",
+      "pavimento": "Cobertura",
+      "area": "CAG Sul",
+      "title": "Caderno de Spools — Cobertura CAG Sul",
+      "pages": 13,
+      "tagRanges": [[1500, 1599]],
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0214-3.04.pdf",
+      "pranchaId": "0204-3.04"
+    },
+    {
+      "id": "0211-1.04",
+      "code": "DF-TUB-PC13124-0211-1.04",
+      "rev": "R00",
+      "pavimento": "Térreo",
+      "area": "Corredor Ger. RMU SLE + Fan Walls 07–12",
+      "title": "Caderno de Spools — Térreo Corredor Ger. RMU SLE",
+      "pages": 103,
+      "tagRanges": [[1820, 2060]],
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0211-1.04.pdf",
+      "pranchaId": "0201-1.04"
+    },
+    {
+      "id": "0212-1.03",
+      "code": "DF-TUB-PC13124-0212-1.03",
+      "rev": "R00",
+      "pavimento": "Térreo",
+      "area": "Fan Wall 04A e Fan Wall 04B",
+      "title": "Caderno de Spools — Térreo Fan Wall 04A e 04B",
+      "pages": 111,
+      "tagRanges": [[300, 418], [1600, 1813]],
+      "file": "./assets/projetos/dh-04/DF-TUB-PC13124-0212-1.03.pdf",
+      "pranchaId": "0107-1.04"
+    }
+  ],
+  "cadernosSuporte": [
+    {
+      "id": "sup-0803-1.04",
+      "code": "DF-SUP-PC13124-0803-1.04",
+      "rev": "R00",
+      "pavimento": "Térreo",
+      "area": "Corredor Ger. | RMU | SLE — Setor 04",
+      "title": "Caderno de Suportes — Térreo Corredor Ger. | RMU | SLE (ST-0001 a ST-0036)",
+      "pages": 29,
+      "file": "./assets/projetos/dh-04/DF-SUP-PC13124-0803-1.04.pdf"
+    },
+    {
+      "id": "sup-0804-1.04",
+      "code": "DF-SUP-PC13124-0804-1.04",
+      "rev": "R00",
+      "pavimento": "Térreo",
+      "area": "Corredor FanWall A, B e PDU — Setor 04",
+      "title": "Caderno de Suportes — Térreo FanWall A, B e PDU (ST-0011 a ST-0025)",
+      "pages": 15,
+      "file": "./assets/projetos/dh-04/DF-SUP-PC13124-0804-1.04.pdf"
+    }
+  ]
+}
+
