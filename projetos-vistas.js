@@ -451,13 +451,56 @@
     return null;
   }
 
+  function getSupabaseStorageAuth() {
+    const baseUrl = (typeof supabaseUrl === 'string' && supabaseUrl) ? supabaseUrl.replace(/\/+$/, '') : '';
+    const apiKey = (typeof supabaseKey === 'string' && supabaseKey) ? supabaseKey : '';
+    if (!baseUrl || !apiKey) return null;
+    return {
+      baseUrl,
+      headers: {
+        apikey: apiKey,
+        Authorization: `Bearer ${apiKey}`
+      }
+    };
+  }
+
+  function encodeStoragePath(path) {
+    return String(path || '')
+      .split('/')
+      .filter(Boolean)
+      .map(seg => encodeURIComponent(seg))
+      .join('/');
+  }
+
   async function uploadCustomPdfToCloud(docObj) {
     if (!docObj || !docObj.arrayBuffer || navigator.onLine === false) return false;
     try {
-      const client = await getStorageClient(6000);
-      if (!client) return false;
       const path = docObj.storagePath || buildCustomPdfStoragePath(docObj);
       const blob = new Blob([docObj.arrayBuffer], { type: 'application/pdf' });
+      const auth = getSupabaseStorageAuth();
+      if (auth) {
+        const resp = await fetch(`${auth.baseUrl}/storage/v1/object/${CUSTOM_PDFS_BUCKET}/${encodeStoragePath(path)}`, {
+          method: 'POST',
+          headers: {
+            ...auth.headers,
+            'Content-Type': 'application/pdf',
+            'x-upsert': 'true',
+            'cache-control': '3600'
+          },
+          body: blob
+        });
+        if (!resp.ok) {
+          const detail = await resp.text().catch(() => '');
+          throw new Error(`Storage HTTP ${resp.status}: ${detail || resp.statusText}`);
+        }
+        docObj.storageBucket = CUSTOM_PDFS_BUCKET;
+        docObj.storagePath = path;
+        docObj.updatedAt = new Date().toISOString();
+        await saveCustomDocToIdb(docObj);
+        return true;
+      }
+      const client = await getStorageClient(6000);
+      if (!client) return false;
       const { data, error } = await client.storage.from(CUSTOM_PDFS_BUCKET).upload(path, blob, {
         contentType: 'application/pdf',
         cacheControl: '3600',
@@ -480,9 +523,19 @@
     if (navigator.onLine === false) {
       throw new Error('PDF salvo na nuvem, mas este aparelho está sem internet. Conecte-se para baixar ou clique em "Salvar Offline".');
     }
+    const bucket = docObj.storageBucket || CUSTOM_PDFS_BUCKET;
+    const auth = getSupabaseStorageAuth();
+    if (auth) {
+      const resp = await fetch(`${auth.baseUrl}/storage/v1/object/${bucket}/${encodeStoragePath(docObj.storagePath)}`, {
+        method: 'GET',
+        headers: auth.headers
+      });
+      if (resp.ok) return await resp.arrayBuffer();
+      const detail = await resp.text().catch(() => '');
+      throw new Error(`Falha ao baixar PDF da nuvem (HTTP ${resp.status}): ${detail || resp.statusText}`);
+    }
     const client = await getStorageClient(8000);
     if (!client) throw new Error('Serviço de arquivos na nuvem indisponível no momento.');
-    const bucket = docObj.storageBucket || CUSTOM_PDFS_BUCKET;
     const { data, error } = await client.storage.from(bucket).download(docObj.storagePath);
     if (error || !data) throw (error || new Error('Falha ao baixar PDF da nuvem.'));
     return await data.arrayBuffer();
@@ -491,9 +544,18 @@
   async function removeCustomPdfFromCloud(docObj) {
     if (!docObj?.storagePath || navigator.onLine === false) return;
     try {
+      const bucket = docObj.storageBucket || CUSTOM_PDFS_BUCKET;
+      const auth = getSupabaseStorageAuth();
+      if (auth) {
+        await fetch(`${auth.baseUrl}/storage/v1/object/${bucket}/${encodeStoragePath(docObj.storagePath)}`, {
+          method: 'DELETE',
+          headers: auth.headers
+        });
+        return;
+      }
       const client = await getStorageClient(5000);
       if (!client) return;
-      await client.storage.from(docObj.storageBucket || CUSTOM_PDFS_BUCKET).remove([docObj.storagePath]);
+      await client.storage.from(bucket).remove([docObj.storagePath]);
     } catch (e) {
       console.warn('ProjetosVistas: aviso ao remover PDF da nuvem:', e);
     }
@@ -725,17 +787,28 @@
 
   async function syncCustomDocsWithCloud({ silent = true } = {}) {
     if (customDocsSyncInFlight) return customDocsSyncInFlight;
-    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return { added: 0, updated: 0 };
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return { added: 0, updated: 0, uploaded: 0 };
     customDocsSyncInFlight = (async () => {
       try {
         const res = await pullCustomDocsRemote({ silent });
-        const hasUnsyncedDocs = customDocs.some(d => d && d.arrayBuffer && !d.storagePath)
-          || Array.from(revOverrides.values()).some(ov => ov && ov.arrayBuffer && !ov.storagePath);
+        const unsyncedCount = customDocs.filter(d => d && d.arrayBuffer && !d.storagePath).length
+          + Array.from(revOverrides.values()).filter(ov => ov && ov.arrayBuffer && !ov.storagePath).length;
         const hasLocalOverrides = Object.keys(getDocKindOverrides()).length > 0 || getHiddenDocIds().size > 0;
-        if (hasUnsyncedDocs || hasLocalOverrides) {
-          await pushCustomDocsIndexToCloud({ uploadPendingBinaries: true });
+        let uploaded = 0;
+        if (unsyncedCount > 0 || hasLocalOverrides) {
+          const ok = await pushCustomDocsIndexToCloud({ uploadPendingBinaries: true });
+          if (ok && unsyncedCount > 0) {
+            const remaining = customDocs.filter(d => d && d.arrayBuffer && !d.storagePath).length
+              + Array.from(revOverrides.values()).filter(ov => ov && ov.arrayBuffer && !ov.storagePath).length;
+            uploaded = Math.max(0, unsyncedCount - remaining);
+            if (uploaded > 0 && typeof toast === 'function') {
+              toast(`☁️ ${uploaded} PDF(s) enviado(s) para a nuvem! Agora já aparecem no tablet e em outros aparelhos.`);
+            } else if (!silent && remaining > 0 && typeof toast === 'function') {
+              toast(`Não foi possível enviar ${remaining} PDF(s) para a nuvem. Verifique a conexão.`, true);
+            }
+          }
         }
-        return res;
+        return { ...res, uploaded };
       } finally {
         customDocsSyncInFlight = null;
       }
@@ -5891,11 +5964,15 @@
       if (!allDocs.length) {
         return `<p class="pv-empty-note" style="padding:24px 8px;">Nenhum PDF cadastrado ainda. Use <b>📤 Subir PDF</b> para adicionar pranchas ou cadernos de qualquer DH.</p>`;
       }
-      return allDocs.map(d => `
+      return allDocs.map(d => {
+        const cloudBadge = d.isManifest
+          ? '📦 Projeto fixo'
+          : (d.storagePath ? '☁️ Na nuvem' : '📱 Só neste aparelho');
+        return `
         <div class="pv-pdf-row" data-pdf-id="${escHtml(d.id)}">
           <div class="pv-pdf-info">
             <strong>${escHtml(d.code)}</strong>
-            <small>${escHtml(d.dhCode || d.dhId)} · ${escHtml(d.pavimento || 'Térreo')}</small>
+            <small>${escHtml(d.dhCode || d.dhId)} · ${escHtml(d.pavimento || 'Térreo')} · ${cloudBadge}</small>
           </div>
           <select class="pv-pdf-kind-sel" data-pdf-kind="${escHtml(d.id)}" title="Alterar categoria do arquivo">
             ${Object.entries(kindLabels).map(([k, lbl]) => `<option value="${k}" ${d.kind === k ? 'selected' : ''}>${lbl}</option>`).join('')}
@@ -5903,7 +5980,8 @@
           <button type="button" class="pv-btn small primary" data-pdf-open="${escHtml(d.id)}">Abrir</button>
           <button type="button" class="pv-btn small" data-pdf-del="${escHtml(d.id)}" style="color:#b91c1c;border-color:#fca5a5;">🗑️ Excluir</button>
         </div>
-      `).join('');
+      `;
+      }).join('');
     };
 
     overlay.innerHTML = `
@@ -5911,14 +5989,37 @@
         <div class="pv-card-head" style="margin-bottom:10px;">
           <div>
             <h3 style="margin:0;font-size:15px;">📂 Meus Arquivos PDF (${allDocs.length})</h3>
-            <small style="color:#64748b;">Troque a aba (Tubos / Suportes / Cadernos) ou exclua qualquer arquivo.</small>
+            <small style="color:#64748b;">Troque a aba (Tubos / Suportes / Cadernos), sincronize com a nuvem ou exclua qualquer arquivo.</small>
           </div>
-          <button type="button" class="pv-card-x" id="pvPdfsClose" aria-label="Fechar">×</button>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button type="button" class="pv-btn small" id="pvPdfsSyncCloud" title="Enviar PDFs locais e baixar novos PDFs da nuvem">☁️ Sincronizar Nuvem</button>
+            <button type="button" class="pv-card-x" id="pvPdfsClose" aria-label="Fechar">×</button>
+          </div>
         </div>
         <div class="pv-pdfs-list">${renderRows()}</div>
       </div>
     `;
     overlay.hidden = false;
+
+    const syncModalBtn = $('pvPdfsSyncCloud');
+    if (syncModalBtn) {
+      syncModalBtn.onclick = async () => {
+        syncModalBtn.disabled = true;
+        syncModalBtn.textContent = '⏳ Sincronizando…';
+        try {
+          const res = await syncCustomDocsWithCloud({ silent: false });
+          if (typeof toast === 'function' && !res?.added && !res?.updated && !res?.uploaded) {
+            toast('☁️ Todos os PDFs já estão sincronizados com a nuvem!');
+          }
+          openManagePdfsModal();
+        } finally {
+          if ($('pvPdfsSyncCloud')) {
+            $('pvPdfsSyncCloud').disabled = false;
+            $('pvPdfsSyncCloud').textContent = '☁️ Sincronizar Nuvem';
+          }
+        }
+      };
+    }
 
     $('pvPdfsClose').onclick = () => { overlay.hidden = true; };
     overlay.onclick = ev => { if (ev.target === overlay) overlay.hidden = true; };
