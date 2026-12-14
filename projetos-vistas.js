@@ -120,6 +120,10 @@
     return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
   }
 
+  function stripTagInstanceSuffix(raw) {
+    return String(raw || '').replace(/\s*#\d+$/, '').trim();
+  }
+
   function todayLocalStr() {
     if (typeof getLocalDateStr === 'function') return getLocalDateStr();
     const d = new Date();
@@ -400,8 +404,108 @@
   const CUSTOM_PDFS_META_KEY = 'obraflow_custom_pdfs_index_v1';
   const CUSTOM_PDFS_BUCKET = 'spool-drawings';
   const DELETED_CUSTOM_DOCS_KEY = 'obraflow_proj_deleted_custom_docs_v1';
+  const PDF_CHUNK_BYTES = 360 * 1024; // ~480 KB em base64 por linha no app_metadata
   let customDocsCloudLoaded = false;
   let customDocsSyncInFlight = null;
+  let storageBucketUnavailable = false;
+
+  function uint8ToBase64(bytes) {
+    let binary = '';
+    const sliceSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += sliceSize) {
+      const chunk = bytes.subarray(i, i + sliceSize);
+      binary += String.fromCharCode.apply(null, chunk);
+    }
+    return btoa(binary);
+  }
+
+  function base64ToUint8(b64) {
+    const binary = atob(b64);
+    const len = binary.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+
+  async function uploadCustomPdfViaMetadataChunks(docObj) {
+    if (typeof supabaseRestRequest !== 'function' || !docObj?.arrayBuffer) return false;
+    const bytes = new Uint8Array(docObj.arrayBuffer);
+    const total = Math.max(1, Math.ceil(bytes.length / PDF_CHUNK_BYTES));
+    const safeId = sanitizeStorageSegment(docObj.id || ('doc-' + Date.now()));
+    const prefix = `obraflow_pdf_blob_${safeId}_c`;
+    const batchSize = 4;
+    for (let start = 0; start < total; start += batchSize) {
+      const batch = [];
+      for (let i = start; i < Math.min(total, start + batchSize); i++) {
+        const slice = bytes.subarray(i * PDF_CHUNK_BYTES, Math.min(bytes.length, (i + 1) * PDF_CHUNK_BYTES));
+        const b64 = uint8ToBase64(slice);
+        batch.push(
+          supabaseRestRequest('app_metadata?on_conflict=key', {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates' },
+            body: JSON.stringify({
+              key: `${prefix}${i}`,
+              value: {
+                v: 1,
+                docId: docObj.id,
+                i,
+                total,
+                b64
+              }
+            }),
+            queueOffline: false,
+            timeoutMs: 30000
+          })
+        );
+      }
+      await Promise.all(batch);
+    }
+    docObj.storageType = 'app_metadata_chunks';
+    docObj.storageBucket = 'app_metadata';
+    docObj.storagePath = `app_metadata_chunks:${safeId}`;
+    docObj.storagePrefix = prefix;
+    docObj.storageChunks = total;
+    docObj.storageBytes = bytes.length;
+    docObj.updatedAt = new Date().toISOString();
+    await saveCustomDocToIdb(docObj);
+    return true;
+  }
+
+  async function downloadCustomPdfViaMetadataChunks(docObj) {
+    if (typeof supabaseRestRequest !== 'function') throw new Error('Conexão com Supabase indisponível.');
+    const prefix = docObj.storagePrefix || (`obraflow_pdf_blob_${String(docObj.storagePath || '').replace(/^app_metadata_chunks:/, '')}_c`);
+    const total = Number(docObj.storageChunks) || 1;
+    const parts = new Array(total);
+    let totalBytes = 0;
+    const batchSize = 4;
+    for (let start = 0; start < total; start += batchSize) {
+      const batch = [];
+      for (let i = start; i < Math.min(total, start + batchSize); i++) {
+        batch.push(
+          supabaseRestRequest(`app_metadata?key=eq.${encodeURIComponent(`${prefix}${i}`)}&select=value`, {
+            method: 'GET',
+            queueOffline: false,
+            flushPending: false,
+            timeoutMs: 25000
+          }).then(rows => {
+            const b64 = Array.isArray(rows) && rows[0]?.value?.b64 ? rows[0].value.b64 : '';
+            if (!b64) throw new Error(`Parte ${i + 1}/${total} do PDF não encontrada na nuvem.`);
+            const chunk = base64ToUint8(b64);
+            parts[i] = chunk;
+            totalBytes += chunk.length;
+          })
+        );
+      }
+      await Promise.all(batch);
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of parts) {
+      merged.set(part, offset);
+      offset += part.length;
+    }
+    return merged.buffer;
+  }
 
   function getDeletedCustomDocIds() {
     try {
@@ -474,46 +578,47 @@
 
   async function uploadCustomPdfToCloud(docObj) {
     if (!docObj || !docObj.arrayBuffer || navigator.onLine === false) return false;
-    try {
-      const path = docObj.storagePath || buildCustomPdfStoragePath(docObj);
-      const blob = new Blob([docObj.arrayBuffer], { type: 'application/pdf' });
-      const auth = getSupabaseStorageAuth();
-      if (auth) {
-        const resp = await fetch(`${auth.baseUrl}/storage/v1/object/${CUSTOM_PDFS_BUCKET}/${encodeStoragePath(path)}`, {
-          method: 'POST',
-          headers: {
-            ...auth.headers,
-            'Content-Type': 'application/pdf',
-            'x-upsert': 'true',
-            'cache-control': '3600'
-          },
-          body: blob
-        });
-        if (!resp.ok) {
+    // 1) Tenta bucket Supabase Storage se disponível
+    if (!storageBucketUnavailable) {
+      try {
+        const path = (docObj.storageType !== 'app_metadata_chunks' && docObj.storagePath)
+          ? docObj.storagePath
+          : buildCustomPdfStoragePath(docObj);
+        const blob = new Blob([docObj.arrayBuffer], { type: 'application/pdf' });
+        const auth = getSupabaseStorageAuth();
+        if (auth) {
+          const resp = await fetch(`${auth.baseUrl}/storage/v1/object/${CUSTOM_PDFS_BUCKET}/${encodeStoragePath(path)}`, {
+            method: 'POST',
+            headers: {
+              ...auth.headers,
+              'Content-Type': 'application/pdf',
+              'x-upsert': 'true',
+              'cache-control': '3600'
+            },
+            body: blob
+          });
+          if (resp.ok) {
+            docObj.storageType = 'supabase_storage';
+            docObj.storageBucket = CUSTOM_PDFS_BUCKET;
+            docObj.storagePath = path;
+            docObj.updatedAt = new Date().toISOString();
+            await saveCustomDocToIdb(docObj);
+            return true;
+          }
           const detail = await resp.text().catch(() => '');
-          throw new Error(`Storage HTTP ${resp.status}: ${detail || resp.statusText}`);
+          if (resp.status === 404 || /NoSuchBucket|Bucket not found/i.test(detail)) {
+            storageBucketUnavailable = true;
+          }
         }
-        docObj.storageBucket = CUSTOM_PDFS_BUCKET;
-        docObj.storagePath = path;
-        docObj.updatedAt = new Date().toISOString();
-        await saveCustomDocToIdb(docObj);
-        return true;
+      } catch (e) {
+        console.warn('ProjetosVistas: Storage indisponível, usando sincronização via app_metadata:', e);
       }
-      const client = await getStorageClient(6000);
-      if (!client) return false;
-      const { data, error } = await client.storage.from(CUSTOM_PDFS_BUCKET).upload(path, blob, {
-        contentType: 'application/pdf',
-        cacheControl: '3600',
-        upsert: true
-      });
-      if (error) throw error;
-      docObj.storageBucket = CUSTOM_PDFS_BUCKET;
-      docObj.storagePath = data?.path || path;
-      docObj.updatedAt = new Date().toISOString();
-      await saveCustomDocToIdb(docObj);
-      return true;
+    }
+    // 2) Fallback automático garantido via chunks no app_metadata (não depende de bucket)
+    try {
+      return await uploadCustomPdfViaMetadataChunks(docObj);
     } catch (e) {
-      console.warn('ProjetosVistas: aviso ao enviar PDF para a nuvem:', docObj?.code || docObj?.id, e);
+      console.warn('ProjetosVistas: falha ao enviar PDF para a nuvem:', docObj?.code || docObj?.id, e);
       return false;
     }
   }
@@ -522,6 +627,9 @@
     if (!docObj?.storagePath) return null;
     if (navigator.onLine === false) {
       throw new Error('PDF salvo na nuvem, mas este aparelho está sem internet. Conecte-se para baixar ou clique em "Salvar Offline".');
+    }
+    if (docObj.storageType === 'app_metadata_chunks' || String(docObj.storagePath).startsWith('app_metadata_chunks:')) {
+      return await downloadCustomPdfViaMetadataChunks(docObj);
     }
     const bucket = docObj.storageBucket || CUSTOM_PDFS_BUCKET;
     const auth = getSupabaseStorageAuth();
@@ -544,6 +652,16 @@
   async function removeCustomPdfFromCloud(docObj) {
     if (!docObj?.storagePath || navigator.onLine === false) return;
     try {
+      if (docObj.storageType === 'app_metadata_chunks' || String(docObj.storagePath).startsWith('app_metadata_chunks:')) {
+        if (typeof supabaseRestRequest === 'function' && docObj.storagePrefix) {
+          await supabaseRestRequest(`app_metadata?key=like.${encodeURIComponent(docObj.storagePrefix + '*')}`, {
+            method: 'DELETE',
+            queueOffline: false,
+            timeoutMs: 12000
+          });
+        }
+        return;
+      }
       const bucket = docObj.storageBucket || CUSTOM_PDFS_BUCKET;
       const auth = getSupabaseStorageAuth();
       if (auth) {
@@ -986,18 +1104,21 @@
   }
 
   function getSpoolGeomKind(tag) {
+    const baseTag = stripTagInstanceSuffix(tag);
     const tk = normalizeTag(tag);
-    const sp = findSpoolByTag(tag);
+    const baseTk = normalizeTag(baseTag);
+    const sp = findSpoolByTag(tag) || (baseTag !== tag ? findSpoolByTag(baseTag) : null);
     // 1) Se o usuário marcou explicitamente como Derivação ('branch') no Controle de Spools -> respeita!
     if (sp && sp.type === 'branch') return 'derivation';
     // 2) BOM (Lista de Materiais) do Caderno de Fabricação -> fonte exata de engenharia!
     //    (Tem prioridade sobre sp.type === 'straight', pois o Controle de Spools define type='straight' por padrão em todos os spools.)
     if (cadernoGeomCache[tk]) return cadernoGeomCache[tk];
+    if (cadernoGeomCache[baseTk]) return cadernoGeomCache[baseTk];
     // 3) Se o diâmetro cadastrado é <= 4" (fechamento de máquina / ramal de Fan Wall ou CRAH) -> derivação!
     const diamIn = parseDiameterInches(sp?.diameter);
     if (diamIn !== null && diamIn <= 4.1) return 'derivation';
     // 4) Se a mesma TAG repete >= 3 vezes na mesma prancha (padrão de fechamento típico de Fan Wall / CRAH) -> derivação!
-    const occCount = pranchaTags.filter(t => normalizeTag(t.tag) === tk).length;
+    const occCount = pranchaTags.filter(t => normalizeTag(t.baseTag || stripTagInstanceSuffix(t.tag)) === baseTk).length;
     if (occCount >= 3) return 'derivation';
     // 5) Fallback: descrição/notas (não usa sp.area para não confundir corredor de Fan Wall com derivação)
     const txt = `${sp?.part || ''} ${sp?.notes || ''}`;
@@ -1263,18 +1384,22 @@
 
     if (typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return null;
     const loc = resolveUniversalSector(areaName || curDoc?.area || '', curDoc);
+    const baseTag = stripTagInstanceSuffix(tag);
+    const baseSpool = baseTag && baseTag !== String(tag).trim() ? findSpoolByTag(baseTag, dhCode) : null;
     const newItem = {
       id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
       number: String(tag).trim(),
-      part: '',
+      part: baseSpool?.part || '',
       dh: dhNorm,
       area: loc.area,
       sectorName: loc.sectorName,
       subArea: loc.subArea || '',
-      diameter: '',
-      lengthMeters: null,
+      diameter: baseSpool?.diameter || '',
+      lengthMeters: baseSpool?.lengthMeters ?? null,
+      type: baseSpool?.type || undefined,
+      cadernoPage: baseSpool?.cadernoPage || undefined,
       status: 'not-started',
-      notes: `Cadastrado via Prancha (${dhNorm})`,
+      notes: baseSpool ? `Instância individual da TAG ${baseTag} · Prancha (${dhNorm})` : `Cadastrado via Prancha (${dhNorm})`,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -1444,7 +1569,7 @@
     const prefGroup = extractDocGroupKey(prefCode); // ex: 0201-3.04
     const prefPavSuffix = (prefCode.match(/(\d\.\d{2})/) || [])[1] || '';
     const prefCopySuffix = (prefCode.match(/(\(\d+\))\s*$/) || [])[1] || '';
-    const numTag = parseInt(String(tag || '').replace(/\D/g, ''), 10);
+    const numTag = parseInt(stripTagInstanceSuffix(tag).replace(/\D/g, ''), 10);
 
     const scoreCad = (c) => {
       let sc = 0;
@@ -1486,7 +1611,7 @@
       return prioritized[0];
     }
     if (!cadernos.length) return null;
-    const num = parseInt(String(tag).replace(/\D/g, ''), 10);
+    const num = parseInt(stripTagInstanceSuffix(tag).replace(/\D/g, ''), 10);
     if (Number.isFinite(num)) {
       const match = cadernos.find(c =>
         Array.isArray(c.tagRanges) && c.tagRanges.some(([min, max]) => num >= min && num <= max)
@@ -1501,7 +1626,7 @@
   }
 
   function findPranchaForTag(tag) {
-    const num = parseInt(String(tag).replace(/\D/g, ''), 10);
+    const num = parseInt(stripTagInstanceSuffix(tag).replace(/\D/g, ''), 10);
     const pranchas = getPranchasList();
     if (!pranchas.length) return null;
     if (Number.isFinite(num)) {
@@ -2065,6 +2190,15 @@
     const VALVE_TAG_RE = /\b(?:VBO|VEF|VBL|VRE|VGV|VGL|VRT|VMO|VPC|VPR|VAG)-[A-Z0-9]+(?:[.-][A-Z0-9]+)+\b/gi;
     const valveTags = [];
     const seenValves = [];
+    // Deduplica apenas caixas realmente coincidentes/sobrepostas (ex.: texto + anotação SHX no mesmo ponto),
+    // sem eliminar TAGs vizinhas distintas com o mesmo número (ex.: dois tubos 1574 próximos um do outro).
+    const isSameTagPosition = (p, x, y, w, h) => {
+      const dx = Math.abs(p.xPct - x);
+      const dy = Math.abs(p.yPct - y);
+      if (Math.hypot(dx, dy) < 0.0022) return true;
+      return dx < ((p.wPct || 0.006) + (w || 0.006)) * 0.42
+        && dy < ((p.hPct || 0.004) + (h || 0.004)) * 0.42;
+    };
 
     const ranges = (Array.isArray(prancha?.tagRanges) && !revOverrides.has(String(prancha?.id || ''))) ? prancha.tagRanges : null;
     const knownSpoolTags = new Set(
@@ -2204,9 +2338,9 @@
           const segH = isVertical ? (hPct / Math.max(1, matches.length)) : hPct;
           const tokXPct = (!isVertical && matches.length > 1) ? Math.min(0.99, xPct - wPct * 0.5 + segW * (idx + 0.5)) : xPct;
           const tokYPct = (isVertical && matches.length > 1) ? Math.min(0.99, yPct - hPct * 0.5 + segH * (idx + 0.5)) : yPct;
-          const dup = seenPositions.some(p => p.baseTag === code && Math.hypot(p.xPct - tokXPct, p.yPct - tokYPct) < 0.006);
+          const dup = seenPositions.some(p => p.baseTag === code && isSameTagPosition(p, tokXPct, tokYPct, segW, segH));
           if (dup) return;
-          seenPositions.push({ baseTag: code, xPct: tokXPct, yPct: tokYPct });
+          seenPositions.push({ baseTag: code, xPct: tokXPct, yPct: tokYPct, wPct: Math.max(0.004, segW), hPct: Math.max(0.004, segH) });
           pranchaTags.push({
             tag: code,
             baseTag: code,
@@ -2229,9 +2363,9 @@
           const segH = isVertical ? (hPct / Math.max(1, vMatches.length)) : hPct;
           const tokXPct = (!isVertical && vMatches.length > 1) ? Math.min(0.99, xPct - wPct * 0.5 + segW * (vIdx + 0.5)) : xPct;
           const tokYPct = (isVertical && vMatches.length > 1) ? Math.min(0.99, yPct - hPct * 0.5 + segH * (vIdx + 0.5)) : yPct;
-          const dup = seenValves.some(p => p.tag === vCode && Math.hypot(p.xPct - tokXPct, p.yPct - tokYPct) < 0.008);
+          const dup = seenValves.some(p => p.tag === vCode && isSameTagPosition(p, tokXPct, tokYPct, segW, segH));
           if (dup) return;
-          seenValves.push({ tag: vCode, xPct: tokXPct, yPct: tokYPct });
+          seenValves.push({ tag: vCode, xPct: tokXPct, yPct: tokYPct, wPct: Math.max(0.006, segW), hPct: Math.max(0.004, segH) });
           valveTags.push({
             tag: vCode,
             baseTag: vCode,
@@ -2254,16 +2388,17 @@
         if (!isLikelySpoolTag(clean)) return;
         const tokW = wPct / Math.max(1, tokens.length);
         const tokXPct = tokens.length > 1 ? Math.min(0.99, xPct - wPct * 0.5 + tokW * (idx + 0.5)) : xPct;
-        // Deduplica etiquetas muito próximas com o mesmo número
-        const dup = seenPositions.some(p => p.tag === clean && Math.hypot(p.xPct - tokXPct, p.yPct - yPct) < 0.008);
+        // Deduplica apenas etiquetas realmente sobrepostas no mesmo ponto (não descarta tubos vizinhos com mesmo número!)
+        const boxW = Math.max(0.006, tokW);
+        const dup = seenPositions.some(p => p.tag === clean && isSameTagPosition(p, tokXPct, yPct, boxW, hPct));
         if (dup) return;
-        seenPositions.push({ tag: clean, xPct: tokXPct, yPct });
+        seenPositions.push({ tag: clean, xPct: tokXPct, yPct, wPct: boxW, hPct });
         pranchaTags.push({
           tag: clean,
           baseTag: clean,
           xPct: tokXPct,
           yPct,
-          wPct: Math.max(0.006, tokW),
+          wPct: boxW,
           hPct,
           raw
         });
@@ -2275,9 +2410,9 @@
       pranchaTags = valveTags;
     }
 
-    // Em Pranchas de Suportes, o mesmo tipo (ex.: ST-0012) repete várias vezes -> numera cada suporte individualmente (#1, #2, #3...)
-    // para que você consiga marcar CADA suporte individualmente na prancha!
-    if (supportMode && pranchaTags.length) {
+    // Quando o mesmo número de TAG/tubo/suporte repete na prancha (ex.: vários tubos 1574 ou suportes ST-0012),
+    // numera cada ocorrência individualmente (#1, #2, #3...) para permitir marcar CADA um separadamente!
+    if (pranchaTags.length) {
       const counts = new Map();
       pranchaTags.forEach(t => counts.set(t.baseTag, (counts.get(t.baseTag) || 0) + 1));
       // Ordena da esquerda para direita / cima para baixo para numeração estável
@@ -2298,7 +2433,7 @@
       if (!m || m.deleted || m.kind !== 'tag-pin' || m.pranchaKey !== pKey || !m.tag) return;
       pranchaTags.push({
         tag: m.tag,
-        baseTag: m.tag,
+        baseTag: stripTagInstanceSuffix(m.tag),
         xPct: m.xPct,
         yPct: m.yPct,
         wPct: m.wPct || 0.022,
@@ -2798,7 +2933,7 @@
   }
 
   async function lookupSpoolInfoInCadernos(tag) {
-    const cleanTag = normalizeTag(tag);
+    const cleanTag = normalizeTag(stripTagInstanceSuffix(tag));
     if (!cleanTag) return null;
     if (spoolInfoCache.has(cleanTag)) return spoolInfoCache.get(cleanTag);
     if (spoolLookupInFlight.has(cleanTag)) return spoolLookupInFlight.get(cleanTag);
@@ -2900,19 +3035,18 @@
     const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
     const caderno = findCadernoForTag(tag);
     const isSup = isSupportMode();
-    const baseCode = normalizeSupportCode(String(tag).replace(/\s*#\d+$/, ''));
+    const baseTagStr = stripTagInstanceSuffix(tag);
+    const baseCode = isSup ? normalizeSupportCode(baseTagStr) : normalizeTag(baseTagStr);
     const sameTypeItems = isSup
-      ? pranchaTags.filter(t => normalizeSupportCode(t.baseTag || String(t.tag).replace(/\s*#\d+$/, '')) === baseCode)
-      : [];
+      ? pranchaTags.filter(t => normalizeSupportCode(t.baseTag || stripTagInstanceSuffix(t.tag)) === baseCode)
+      : pranchaTags.filter(t => normalizeTag(t.baseTag || stripTagInstanceSuffix(t.tag)) === baseCode);
     const sameTypeCount = sameTypeItems.length;
-    const sameTypeInstalled = isSup
-      ? sameTypeItems.filter(t => {
-        const rec = findSpoolByTag(t.tag);
-        return rec && rec.status === 'installed';
-      }).length
-      : 0;
+    const sameTypeInstalled = sameTypeItems.filter(t => {
+      const rec = findSpoolByTag(t.tag);
+      return rec && rec.status === 'installed';
+    }).length;
     const cachedSupInfo = isSup ? supportInfoCache.get(baseCode) : null;
-    const cachedSpoolInfo = !isSup ? spoolInfoCache.get(normalizeTag(tag)) : null;
+    const cachedSpoolInfo = !isSup ? spoolInfoCache.get(baseCode) : null;
     const techHtml = isSup
       ? renderSupportTechHtml(cachedSupInfo, sp)
       : renderSpoolTechHtml(cachedSpoolInfo, sp);
@@ -2940,7 +3074,7 @@
       ` : ''}
       <dl class="pv-card-dl">
         <dt>DH</dt><dd>${escHtml(dhCode)}</dd>
-        ${isSup ? `<dt>Tipo no Caderno</dt><dd><b>${escHtml(baseCode)}</b> (${sameTypeCount} un. na prancha · ${sameTypeInstalled} inst.)</dd>` : ''}
+        ${isSup ? `<dt>Tipo no Caderno</dt><dd><b>${escHtml(baseCode)}</b> (${sameTypeCount} un. na prancha · ${sameTypeInstalled} inst.)</dd>` : (sameTypeCount > 1 ? `<dt>Mesmo N° na Prancha</dt><dd><b>${escHtml(baseTagStr)}</b> (${sameTypeCount} un. separadas · ${sameTypeInstalled} inst.)</dd>` : '')}
         ${isSup && sp?.supportType ? `<dt>Fixação Tipo</dt><dd>${sp.supportType === 'movable' ? '↔️ Móvel' : '🔒 Fixo'}</dd>` : ''}
         <dt>Área / Setor</dt><dd>${escHtml(sector)}</dd>
         ${!isSup && !cachedSpoolInfo && sp?.diameter ? `<dt>Diâmetro</dt><dd>${escHtml(sp.diameter)}</dd>` : ''}
@@ -3161,7 +3295,8 @@
 
   function focusTagOnPrancha(tag) {
     const norm = normalizeTag(tag);
-    const found = pranchaTags.find(t => normalizeTag(t.tag) === norm);
+    const found = pranchaTags.find(t => normalizeTag(t.tag) === norm)
+      || pranchaTags.find(t => normalizeTag(t.baseTag || stripTagInstanceSuffix(t.tag)) === norm);
     if (!found) {
       setStatusMsg(`TAG ${tag} não encontrada nesta prancha.`);
       return;

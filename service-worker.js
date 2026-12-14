@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'datacenter-omnia-';
-const APP_VERSION = '20261214_suportes_cloud_v162';
+const APP_VERSION = '20261214_tags_individuais_v164';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${APP_VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${APP_VERSION}`;
 const PROJECTS_CACHE = `${CACHE_PREFIX}projetos-v2`;
