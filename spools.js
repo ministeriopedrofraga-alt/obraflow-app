@@ -95,82 +95,135 @@ function spoolLengthText(spool, prefix = 'Comprimento: ') {
   return length === null ? '' : `${prefix}${formatSpoolMeters(length)}`;
 }
 
-// Normalização inteligente de setores (reconhece variações de digitação na planilha)
+// Ordem universal oficial dos setores da obra (usada nos filtros, mapa visual e planilhas)
+const SPOOL_SECTOR_ORDER = [
+  'gerador',
+  'supercore',
+  'fw-a',
+  'fw-b',
+  'corredor-pdu',
+  'rmus',
+  'eletricas',
+  'cag',
+  'cobertura'
+];
+
+// Normalização universal de setores (reconhece variações de planilha, pranchas e cadernos)
 function normalizeSector(rawSec) {
   if (!rawSec) return '';
   const s = String(rawSec).toLowerCase().trim();
-  if (/pdu/.test(s)) return 'corredor-pdu';
-  if (/gerador/.test(s)) return 'gerador';
-  if (/el[eé]tric/.test(s)) return 'eletricas';
-  if (/cag|chiller|gelada|central.*[aá]gua/.test(s)) return 'cag';
-  if (/fw.*a|fan.*wall.*a|cws|aag/.test(s)) return 'fw-a';
-  if (/fw.*b|fan.*wall.*b|cwr|rag/.test(s)) return 'fw-b';
-  if (/cobertura/.test(s)) return 'cobertura';
-  if (/supercore/.test(s)) return 'supercore';
-  if (/rmu/.test(s)) return 'rmus';
+  if (!s) return '';
+  if (SPOOL_SECTORS[s]) return s;
+  if (/super\s*core/.test(s)) return 'supercore';
+  if (/corredor\s*ger\.?|gerador|0201-1\.0|0211-1\.0|0803-1\.0/.test(s)) return 'gerador';
+  if (/fan\s*wall.*(?:0?\d)?a\b|\bfw[\s_-]*a\b|11\s*-\s*fan\s*wall\s*0?4a|1151\s*-\s*fanwall/.test(s)) return 'fw-a';
+  if (/fan\s*wall.*(?:0?\d)?b\b|\bfw[\s_-]*b\b|12\s*-\s*fan\s*wall\s*0?4b|1152\s*-\s*fanwall|corridor\s*side\s*b/.test(s)) return 'fw-b';
+  if (/\bpdu\b/.test(s)) return 'corredor-pdu';
+  if (/\brmu\b|trafo/.test(s)) return 'rmus';
+  if (/el[eé]tric|\bsle\b|mvsg|\bidf\b|riser|\bsub[\s._-]*[0-9z]/.test(s)) return 'eletricas';
+  if (/\bcag\b|chiller|gelada|central.*[aá]gua/.test(s)) return 'cag';
+  if (/cobertura|3\.0\d|anel\s*principal|shaft/.test(s)) return 'cobertura';
+  const hasAag = /\b(?:cws|aag)\b/.test(s);
+  const hasRag = /\b(?:cwr|rag)\b/.test(s);
+  if (hasAag && !hasRag) return 'fw-a';
+  if (hasRag && !hasAag) return 'fw-b';
+  if (/fan\s*wall|0212-1\.0|0804-1\.0/.test(s)) return 'fw-a';
   return s;
 }
 
-// Setores Oficiais da Obra Atualizados com Cobertura, Corredor Gerador, Corredor PDU, Salas Elétricas e CAG
+// Setores Oficiais da Obra (Mapa universal compartilhado por Spools, Suportes e Projetos 2D/3D)
 const SPOOL_SECTORS = {
-  'cobertura': { id: 'cobertura', name: 'Cobertura', icon: '🏗️', line: 'Cobertura — Tubulações & Suportes Superiores' },
+  'gerador': { id: 'gerador', name: 'Corredor Gerador', icon: '⚙️', line: 'Tubulações & Resfriamento dos Geradores' },
+  'supercore': { id: 'supercore', name: 'SUPERCORE', icon: '⚡', line: 'Barramento Principal & Prumadas' },
   'fw-a': { id: 'fw-a', name: 'Corredor FW A', icon: '🏢', line: 'Alimentação AAG (Água Gelada CWS)' },
   'fw-b': { id: 'fw-b', name: 'Corredor FW B', icon: '🏢', line: 'Retorno RAG (Água Gelada CWR)' },
-  'gerador': { id: 'gerador', name: 'Corredor Gerador', icon: '⚙️', line: 'Tubulações & Resfriamento dos Geradores' },
   'corredor-pdu': { id: 'corredor-pdu', name: 'Corredor PDU', icon: '⚡', line: 'Corredor de Distribuição Elétrica (PDU)' },
+  'rmus': { id: 'rmus', name: 'Salas RMUs', icon: '🔌', line: 'Distribuição Elétrica & Refrigeração' },
   'eletricas': { id: 'eletricas', name: 'Salas Elétricas', icon: '💡', line: 'Alimentação & Infra Elétrica' },
   'cag': { id: 'cag', name: 'CAG', icon: '❄️', line: 'Central de Água Gelada (Chillers & Bombas)' },
-  'supercore': { id: 'supercore', name: 'SUPERCORE', icon: '⚡', line: 'Barramento Principal & Prumadas' },
-  'rmus': { id: 'rmus', name: 'Salas RMUs', icon: '🔌', line: 'Distribuição Elétrica & Refrigeração' }
+  'cobertura': { id: 'cobertura', name: 'Cobertura', icon: '🏗️', line: 'Cobertura — Tubulações & Suportes Superiores' }
 };
 
-// A lista exibida nos filtros vem exclusivamente dos spools cadastrados/importados.
-// Este mapa serve apenas para apresentar nomes e ícones conhecidos, sem criar setores.
+function spoolIsRawPranchaSectorLabel(label) {
+  const txt = String(label || '').trim();
+  if (!txt) return false;
+  return /^(?:t[eé]rreo|cobertura)\s*[·—-]/i.test(txt)
+    || /corredor\s*ger\.?\s*(?:\||rmu)|fan\s*walls?\s*\d|planta\s+executiva|fechamentos\s+t[íi]picos|cortes\s+l\d|anel\s+principal\s*\+|by\s*pass\s*\d|projeto\s+hidr[aá]ulico|caderno\s+de\s+|prancha\s+de\s+|enviado\s+pelo\s+usu/i.test(txt);
+}
+
+function spoolSanitizeSubArea(rawSubArea) {
+  const txt = String(rawSubArea || '').trim();
+  if (!txt) return '';
+  if (spoolIsRawPranchaSectorLabel(txt) || spoolIsPlaceholderSector(txt)) return '';
+  return txt;
+}
+
+function spoolResolveCanonicalSector(rawArea, rawSectorName = '') {
+  const rawName = String(rawSectorName || '').trim();
+  const rawId = String(rawArea || '').trim();
+  // Se o nome gravado veio de título de prancha (ex: "Térreo · Corredor Ger. RMU SLE + Fan Walls 07–12"),
+  // reclassifica a partir dele para corrigir eventuais mapeamentos antigos (ex: "rmus" em vez de "gerador").
+  const candidate = spoolIsRawPranchaSectorLabel(rawName)
+    ? normalizeSector(rawName)
+    : (normalizeSector(rawId) || normalizeSector(rawName));
+  const official = SPOOL_SECTORS[candidate];
+  if (official) {
+    return { id: official.id, name: official.name, icon: official.icon, line: official.line, isOfficial: true };
+  }
+  const fallbackId = candidate || rawId;
+  const fallbackName = (!spoolIsRawPranchaSectorLabel(rawName) && rawName) ? rawName : fallbackId;
+  return { id: fallbackId, name: fallbackName, icon: '📍', line: 'Setor informado na planilha', isOfficial: false };
+}
+
+// Retorna sempre o nome limpo/universal do setor (nunca deixa título de prancha sobrescrever setor oficial).
 function spoolSectorDisplayName(spool) {
   if (!spool) return '';
-  const exactSpreadsheetName = String(spool.sectorName || '').trim();
-  if (exactSpreadsheetName) return exactSpreadsheetName;
-  const sectorId = String(spool.area || '').trim();
-  return SPOOL_SECTORS[sectorId]?.name || sectorId;
+  return spoolResolveCanonicalSector(spool.area, spool.sectorName).name;
+}
+
+function spoolIsPlaceholderSector(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return true;
+  return /^(?:enviado\s+pelo\s+usu[áa]rio|projeto\s+de\s+suportes?|prancha\s+de\s+suportes?|caderno\s+de\s+suportes?|projeto\s+hidr[áa]ulico|sem\s+setor)$/.test(s);
 }
 
 function spoolGetAvailableSectors(items = spoolDb) {
   const sectorsById = new Map();
-  const sectorsWithExactName = new Set();
 
   (Array.isArray(items) ? items : []).forEach(spool => {
-    const id = String(spool?.area || '').trim();
-    if (!id) return;
+    const resolved = spoolResolveCanonicalSector(spool?.area, spool?.sectorName);
+    if (!resolved.id) return;
+    if (!resolved.isOfficial && (spoolIsPlaceholderSector(resolved.id) || spoolIsPlaceholderSector(resolved.name))) return;
 
-    const exactSpreadsheetName = String(spool?.sectorName || '').trim();
-    const existing = sectorsById.get(id);
-    if (existing) {
-      if (exactSpreadsheetName && !sectorsWithExactName.has(id)) {
-        existing.name = exactSpreadsheetName;
-        sectorsWithExactName.add(id);
-      }
-      return;
-    }
-
-    const knownMeta = SPOOL_SECTORS[id] || {};
-    sectorsById.set(id, {
-      id,
-      name: spoolSectorDisplayName(spool),
-      icon: knownMeta.icon || '📍',
-      line: knownMeta.line || 'Setor informado na planilha'
+    if (sectorsById.has(resolved.id)) return;
+    sectorsById.set(resolved.id, {
+      id: resolved.id,
+      name: resolved.name,
+      icon: resolved.icon,
+      line: resolved.line
     });
-    if (exactSpreadsheetName) sectorsWithExactName.add(id);
   });
 
-  return Array.from(sectorsById.values());
+  return Array.from(sectorsById.values()).sort((a, b) => {
+    const idxA = SPOOL_SECTOR_ORDER.indexOf(a.id);
+    const idxB = SPOOL_SECTOR_ORDER.indexOf(b.id);
+    if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+    if (idxA !== -1) return -1;
+    if (idxB !== -1) return 1;
+    return a.name.localeCompare(b.name, 'pt-BR');
+  });
 }
 
 function spoolGetSectorMeta(sectorId, items = spoolDb) {
   if (sectorId === 'all') {
     return { id: 'all', name: 'Todos os Setores da Obra', icon: '🌐' };
   }
-  return spoolGetAvailableSectors(items).find(sector => sector.id === sectorId)
-    || { id: sectorId, name: SPOOL_SECTORS[sectorId]?.name || sectorId || 'Setor', icon: SPOOL_SECTORS[sectorId]?.icon || '📍' };
+  const normalizedId = normalizeSector(sectorId);
+  if (SPOOL_SECTORS[normalizedId]) {
+    return SPOOL_SECTORS[normalizedId];
+  }
+  return spoolGetAvailableSectors(items).find(sector => sector.id === normalizedId || sector.id === sectorId)
+    || { id: normalizedId || sectorId, name: sectorId || 'Setor', icon: '📍' };
 }
 
 // Árvore Hierárquica de Áreas e Subtipos (Preparada para os ramos e sub-áreas da obra)
@@ -285,7 +338,8 @@ function spoolResolveCircuit(spool) {
 }
 
 function spoolCanonicalSubArea(value, sectorId = '') {
-  const valueKey = spoolTextKey(value);
+  const cleanValue = spoolSanitizeSubArea(value);
+  const valueKey = spoolTextKey(cleanValue);
   if (!valueKey) return '';
 
   const trees = sectorId && SPOOL_AREA_TREE[sectorId]
@@ -312,7 +366,7 @@ function spoolGetAvailableSubAreas(items = spoolDb, sectorId = 'all') {
   (Array.isArray(items) ? items : []).forEach(spool => {
     if (sectorId !== 'all' && spool?.area !== sectorId) return;
 
-    const name = String(spool?.subArea || '').trim();
+    const name = spoolSanitizeSubArea(spool?.subArea);
     if (!name) return;
 
     const id = spoolCanonicalSubArea(name, spool.area);
@@ -1559,7 +1613,13 @@ function spoolLoadAll() {
       if (Array.isArray(parsed) && parsed.length > 0) {
         list = parsed.map(s => {
           s.dh = normalizeDh(s.dh);
-          s.area = normalizeSector(s.area);
+          const rawSectorName = String(s.sectorName || '').trim();
+          const resolvedSector = spoolResolveCanonicalSector(s.area, rawSectorName);
+          s.subArea = spoolSanitizeSubArea(s.subArea);
+          s.area = resolvedSector.id;
+          if (resolvedSector.isOfficial) {
+            s.sectorName = resolvedSector.name;
+          }
           s.number = String(s.number || '').trim();
           const normalizedLength = spoolLengthMeters(s);
           if (normalizedLength !== null) s.lengthMeters = normalizedLength;
@@ -1611,13 +1671,30 @@ function spoolSaveAll(spools, options = {}) {
     spoolDb = spoolStampChangedRecords(nextSpools, previousSpools);
     spoolQueueChangedOperationalRecords(previousSpools, spoolDb);
     spoolTrackDeletedRecords('spools', previousSpools, spoolDb);
-    localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
+    const writeSpoolsLocal = () => {
+      localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
+    };
+    try {
+      writeSpoolsLocal();
+    } catch (quotaErr) {
+      // Se o localStorage estiver cheio (QuotaExceededError com 4500+ spools), libera backups/caches pesados e regrava!
+      try {
+        localStorage.removeItem(SPOOL_BACKUP_STORE_KEY);
+        localStorage.removeItem('obraflow_spool_geom_cache_v1');
+        localStorage.removeItem('obraflow_spool_geom_cache_v2');
+        localStorage.removeItem('obraflow_proj_caderno_geom_v1');
+        localStorage.removeItem(SPOOL_LOG_KEY);
+        writeSpoolsLocal();
+      } catch (retryErr) {
+        console.error('Erro ao salvar spools no localStorage mesmo após limpeza:', retryErr);
+      }
+    }
     const navCount = document.getElementById('navSpoolCount');
     if (navCount) navCount.textContent = spoolDb.length + spoolSupportDb.length;
     spoolMarkSyncPending();
     // Varias marcacoes seguidas geram um unico envio consolidado. O salvamento
     // local acima continua imediato, inclusive sem internet.
-    spoolScheduleRemoteSync();
+    spoolScheduleRemoteSync(typeof options.syncDelayMs === 'number' ? options.syncDelayMs : 350);
     return true;
   } catch (e) {
     console.error('Erro ao salvar spools:', e);
@@ -1761,10 +1838,26 @@ function spoolSyncRemote(spools) {
         spoolSupportDb = mergedSupports;
         spoolIsoDb = mergedIsometrics;
         spoolDeletedState = mergedDeletedState;
-        localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
-        localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolSupportDb));
-        localStorage.setItem(SPOOL_ISO_STORE_KEY, JSON.stringify(spoolIsoDb));
-        localStorage.setItem(SPOOL_DELETED_STORE_KEY, JSON.stringify(spoolDeletedState));
+        const persistSynced = () => {
+          localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
+          localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolSupportDb));
+          localStorage.setItem(SPOOL_ISO_STORE_KEY, JSON.stringify(spoolIsoDb));
+          localStorage.setItem(SPOOL_DELETED_STORE_KEY, JSON.stringify(spoolDeletedState));
+        };
+        try {
+          persistSynced();
+        } catch (quotaErr) {
+          try {
+            localStorage.removeItem(SPOOL_BACKUP_STORE_KEY);
+            localStorage.removeItem('obraflow_spool_geom_cache_v1');
+            localStorage.removeItem('obraflow_spool_geom_cache_v2');
+            localStorage.removeItem('obraflow_proj_caderno_geom_v1');
+            localStorage.removeItem(SPOOL_LOG_KEY);
+            persistSynced();
+          } catch (retryErr) {
+            console.warn('Spools sincronizados no Supabase, mas localStorage está cheio:', retryErr);
+          }
+        }
         if (!localRecoverySnapshot || spoolPendingRecoverySnapshot?.id === localRecoverySnapshot.id) {
           spoolPendingRecoverySnapshot = null;
         }
@@ -2380,9 +2473,18 @@ function spoolProgressScopeLabel() {
   const typeFilters = [...new Set(spoolProgressTypeFilters())];
   if (typeFilters.length === 1) labels.push(typeLabels[typeFilters[0]] || typeFilters[0]);
   else if (typeFilters.length > 1) labels.push('Classificações combinadas');
-  if (spoolDiameterFilter !== 'all') labels.push(`Ø ${spoolDiameterFilter}`);
-  if (spoolActiveSubArea !== 'all') {
-    labels.push(spoolSubAreaDisplayName(spoolActiveSubArea, spoolDb, spoolActiveSector));
+  const activeDias = spoolMultiFilters.diameter.length
+    ? spoolMultiFilters.diameter
+    : (spoolDiameterFilter !== 'all' ? [spoolDiameterFilter] : []);
+  if (activeDias.length === 1) labels.push(`Ø ${activeDias[0]}`);
+  else if (activeDias.length > 1) labels.push(`${activeDias.length} diâmetros`);
+  const activeSubs = spoolMultiFilters.subarea.length
+    ? spoolMultiFilters.subarea
+    : (spoolActiveSubArea !== 'all' ? [spoolActiveSubArea] : []);
+  if (activeSubs.length === 1) {
+    labels.push(spoolSubAreaDisplayName(activeSubs[0], spoolDb, spoolActiveSector));
+  } else if (activeSubs.length > 1) {
+    labels.push(`${activeSubs.length} subáreas`);
   }
   if (spoolSearchTerm.trim()) labels.push(`Busca: "${spoolSearchTerm.trim()}"`);
   return labels.length ? labels.join(' · ') : 'Todos os tipos';
@@ -2510,8 +2612,8 @@ function spoolRenderKindFilter() {
           <option value="planta3d" ${spoolControlView === 'planta3d' ? 'selected' : ''}>📐 Projetos 2D & 3D (Fiel ao Projeto)</option>
         </select>
         ${spoolControlView !== 'planta3d'
-          ? `<button type="button" class="button button-dark compact" onclick="spoolSelectControlView('planta3d')" title="Abrir plantas 2D vetoriais fiéis ao projeto com TAGs clicáveis, cadernos e 3D">📐 Projetos 2D / 3D</button>`
-          : `<button type="button" class="button button-outline compact" onclick="spoolSelectControlView('spools')">🧵 Voltar para Lista</button>`}
+      ? `<button type="button" class="button button-dark compact" onclick="spoolSelectControlView('planta3d')" title="Abrir plantas 2D vetoriais fiéis ao projeto com TAGs clicáveis, cadernos e 3D">📐 Projetos 2D / 3D</button>`
+      : `<button type="button" class="button button-outline compact" onclick="spoolSelectControlView('spools')">🧵 Voltar para Lista</button>`}
       </div>
     </div>
   `;
@@ -2570,6 +2672,9 @@ function spoolClassifySupportLocation(rawAmbiente = '', docCode = '', fallbackAr
   } else if (/fan\s*wall.*(?:0?\d)?b\b|\bfw[\s_-]*b\b|12\s*-\s*fan\s*wall\s*0?4b|1152\s*-\s*fanwall|corridor\s*side\s*b/.test(combined)) {
     area = 'fw-b';
     sectorName = 'Corredor FW B';
+  } else if (/corredor\s*ger\.?|gerador/.test(combined)) {
+    area = 'gerador';
+    sectorName = 'Corredor Gerador';
   } else if (/\bpdu\b/.test(combined)) {
     area = 'corredor-pdu';
     sectorName = 'Corredor PDU';
@@ -2638,6 +2743,35 @@ function spoolDeduplicateSupports(list) {
     });
   });
   return Array.from(map.values());
+}
+
+function spoolNormalizeSpoolsInPlace() {
+  if (!Array.isArray(spoolDb) || !spoolDb.length) return false;
+  let changed = false;
+  for (const item of spoolDb) {
+    if (!item || !item.number) continue;
+    const rawSectorName = String(item.sectorName || '').trim();
+    const resolved = spoolResolveCanonicalSector(item.area, rawSectorName);
+    if (!resolved.id) continue;
+
+    const cleanSubArea = spoolSanitizeSubArea(item.subArea);
+    if (String(item.subArea || '') !== cleanSubArea) {
+      item.subArea = cleanSubArea;
+      changed = true;
+    }
+    if (item.area !== resolved.id) {
+      item.area = resolved.id;
+      changed = true;
+    }
+    if (resolved.isOfficial && item.sectorName !== resolved.name) {
+      item.sectorName = resolved.name;
+      changed = true;
+    }
+  }
+  if (changed) {
+    try { localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb)); } catch (_) { }
+  }
+  return changed;
 }
 
 function spoolNormalizeSupportsInPlace() {
@@ -3152,13 +3286,13 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
         </div>
         <div class="spool-sup-type-list">
           ${sec.types.map(t => {
-    const isChipActive = spoolActiveSector === sec.id && spoolAuxTypeFilter === t.code;
-    const isCodeActive = spoolActiveSector === 'all' && spoolAuxTypeFilter === t.code;
-    const classLabel = t.fixed && t.movable
-      ? `Fixo: ${t.fixed} · Móvel: ${t.movable}`
-      : (t.movable ? `Móvel (${t.movable})` : `Fixo (${t.fixed})`);
-    const tip = `${t.code} em ${sec.name} — ${t.total} un. (${classLabel}) · Pendente: ${t.pending} · Recebido: ${t.received} · Instalado: ${t.installed}`;
-    return `
+      const isChipActive = spoolActiveSector === sec.id && spoolAuxTypeFilter === t.code;
+      const isCodeActive = spoolActiveSector === 'all' && spoolAuxTypeFilter === t.code;
+      const classLabel = t.fixed && t.movable
+        ? `Fixo: ${t.fixed} · Móvel: ${t.movable}`
+        : (t.movable ? `Móvel (${t.movable})` : `Fixo (${t.fixed})`);
+      const tip = `${t.code} em ${sec.name} — ${t.total} un. (${classLabel}) · Pendente: ${t.pending} · Recebido: ${t.received} · Instalado: ${t.installed}`;
+      return `
               <button type="button"
                 class="spool-sup-type-chip ${isChipActive || isCodeActive ? 'active' : ''} ${t.movable && !t.fixed ? 'is-movable' : ''}"
                 onclick="spoolSelectAuxSectorAndType('${esc(sec.id)}','${esc(t.code)}')"
@@ -3169,7 +3303,7 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
                 ${t.installed > 0 ? `<span class="spool-sup-type-done">${t.installed}✓</span>` : ''}
               </button>
             `;
-  }).join('')}
+    }).join('')}
         </div>
       </div>
     `;
@@ -3842,6 +3976,9 @@ function renderSpools() {
     } else if (window.Planta3D) {
       window.Planta3D.mount(document.getElementById('planta3dHost'));
     }
+    if (!spoolAutoSpoolsSynced) {
+      spoolEnsureProjectSpoolsLoaded();
+    }
     return;
   }
 
@@ -3850,21 +3987,39 @@ function renderSpools() {
     return;
   }
 
+  spoolNormalizeSpoolsInPlace();
   const todayStr = getLocalDateStr();
   const filterDate = spoolSelectedDate || todayStr;
-  const availableSectors = spoolGetAvailableSectors(spoolGetAllControlItems());
+  // Usa exclusivamente os spools reais (filtrados pelos DHs ativos) para que o dropdown
+  // de Setor da Obra nunca misture setores exclusivos de Suportes ou rótulos vazios.
+  const spoolsForSectorOptions = spoolDb.filter(s => {
+    const matchDh = spoolActiveDh === 'ALL' || normalizeDh(s.dh) === normalizeDh(spoolActiveDh);
+    const matchMultiDh = !spoolMultiFilters.dh.length || spoolMultiFilters.dh.some(dh => normalizeDh(s.dh) === normalizeDh(dh));
+    return matchDh && matchMultiDh;
+  });
+  const availableSectors = spoolGetAvailableSectors(spoolsForSectorOptions);
+  const availableSectorIds = new Set(availableSectors.map(sector => sector.id));
+
+  // Remove setores selecionados que não existem mais na base atual de spools
+  if (spoolMultiFilters.sector.length) {
+    spoolMultiFilters.sector = spoolMultiFilters.sector.filter(id => availableSectorIds.has(id));
+  }
 
   // Um setor salvo de uma planilha antiga não pode manter a tela vazia depois
   // que outra planilha, com setores diferentes, substituir a base.
-  if (spoolActiveSector !== 'all' && !availableSectors.some(sector => sector.id === spoolActiveSector)) {
+  if (spoolActiveSector !== 'all' && !availableSectorIds.has(spoolActiveSector)) {
     spoolActiveSector = 'all';
     spoolActiveSubArea = 'all';
     localStorage.setItem('obraflow_spool_active_sector', 'all');
     localStorage.setItem('obraflow_spool_active_subarea', 'all');
   }
 
-  const availableSubAreas = spoolGetAvailableSubAreas(spoolGetAllControlItems(), spoolActiveSector);
-  const allAvailableSubAreas = spoolGetAvailableSubAreas(spoolGetAllControlItems(), 'all');
+  const availableSubAreas = spoolGetAvailableSubAreas(spoolsForSectorOptions, spoolActiveSector);
+  const allAvailableSubAreas = spoolGetAvailableSubAreas(spoolsForSectorOptions, 'all');
+  const availableSubAreaIds = new Set(allAvailableSubAreas.map(sub => sub.id));
+  if (spoolMultiFilters.subarea.length) {
+    spoolMultiFilters.subarea = spoolMultiFilters.subarea.filter(sub => availableSubAreaIds.has(spoolCanonicalSubArea(sub, 'all')));
+  }
   const activeSubAreaKey = spoolCanonicalSubArea(spoolActiveSubArea, spoolActiveSector);
   if (spoolActiveSubArea !== 'all' && !availableSubAreas.some(sub => sub.id === activeSubAreaKey)) {
     spoolActiveSubArea = 'all';
@@ -4291,7 +4446,9 @@ function spoolRenderSectorMap(items, sectors) {
     const stats = statusTotals(list);
     const progress = list.length ? Math.round((stats.installed / list.length) * 100) : 0;
     const sectorId = isOverview ? 'all' : sector.id;
-    const isActive = spoolActiveSector === sectorId;
+    const isActive = isOverview
+      ? (spoolActiveSector === 'all' && !spoolMultiFilters.sector.length)
+      : (spoolActiveSector === sectorId || spoolMultiFilters.sector.includes(sectorId));
     const title = isOverview ? 'Visão geral' : sector.name;
     const iconText = isOverview ? '🌐' : (sector.icon || '📍');
     const statusButton = (status, count, label, cssClass) => {
@@ -4334,8 +4491,14 @@ function spoolRenderSectorMap(items, sectors) {
 
   const sectorCards = sectors.map(sector => ({
     sector,
-    items: progressItems.filter(item => item.area === sector.id)
+    items: progressItems.filter(item => spoolResolveCanonicalSector(item.area, item.sectorName).id === sector.id)
   })).filter(entry => entry.items.length);
+
+  const dhScopeLabel = spoolMultiFilters.dh.length === 1
+    ? spoolMultiFilters.dh[0]
+    : spoolMultiFilters.dh.length > 1
+      ? spoolMultiFilters.dh.join(', ')
+      : (spoolActiveDh === 'ALL' ? 'Todos os Data Halls' : spoolActiveDh);
 
   return `
     <section class="spool-visual-map" aria-labelledby="spoolVisualMapTitle">
@@ -4344,7 +4507,7 @@ function spoolRenderSectorMap(items, sectors) {
           <span class="spool-map-eyebrow">VISÃO DA OBRA</span>
           <h3 id="spoolVisualMapTitle">Mapa visual por setor</h3>
         </div>
-        <span class="spool-map-scope">${spoolActiveDh === 'ALL' ? 'Todos os Data Halls' : esc(spoolActiveDh)} · ${progressItems.length} spools</span>
+        <span class="spool-map-scope">${esc(dhScopeLabel)} · ${progressItems.length} spools</span>
       </div>
       <div class="spool-map-context"><strong>Avanço calculado em:</strong> ${esc(spoolProgressScopeLabel())}</div>
       <div class="spool-map-grid">
@@ -5415,6 +5578,7 @@ function spoolSetItemStatus(spoolId, newStatus) {
   const now = new Date().toISOString();
 
   item.status = newStatus;
+  item.updatedAt = now;
   const user = (window.currentUser?.name) || 'Pedro Alves';
   if (newStatus !== 'returned') {
     item.returnedDate = '';
@@ -9122,14 +9286,16 @@ async function spoolEnsureProjectSpoolsLoaded() {
     spoolAutoSpoolsSynced = true;
     spoolAutoImportingSpools = false;
     if (res && (res.added > 0 || res.updated > 0)) {
-      if (window.location.hash === '#spools' && spoolControlView === 'spools') {
+      if (window.location.hash === '#spools') {
         renderSpools();
       }
       const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
       toast(`✅ ${res.added} spool(s) cadastrado(s) automaticamente dos projetos${keptMsg}!`);
-    } else if (window.location.hash === '#spools' && spoolControlView === 'spools') {
+    } else if (window.location.hash === '#spools') {
       const b = document.getElementById('spoolSyncBadge');
-      if (b && b.textContent.startsWith('⏳')) renderSpools();
+      if (b && b.textContent.startsWith('⏳')) {
+        b.textContent = `Online (${spoolDb.length} spools)`;
+      }
     }
   } catch (err) {
     console.warn('Auto-leitura de spools dos projetos falhou:', err);
@@ -9163,6 +9329,10 @@ async function spoolEnsureProjectSupportsLoaded() {
 }
 
 window.spoolClassifySupportLocation = spoolClassifySupportLocation;
+window.spoolResolveCanonicalSector = spoolResolveCanonicalSector;
+window.spoolIsRawPranchaSectorLabel = spoolIsRawPranchaSectorLabel;
+window.spoolSanitizeSubArea = spoolSanitizeSubArea;
+window.spoolNormalizeSpoolsInPlace = spoolNormalizeSpoolsInPlace;
 window.spoolSetAuxDh = spoolSetAuxDh;
 window.spoolSetAuxSector = spoolSetAuxSector;
 window.spoolSetAuxSubArea = spoolSetAuxSubArea;

@@ -2441,7 +2441,10 @@ function updateOfflineSyncStatus(state = {}) {
   const spoolPending = typeof window.spoolPendingSyncCount === 'function'
     ? Number(window.spoolPendingSyncCount() || 0)
     : 0;
-  const pending = Number(state.pending || 0) + spoolPending;
+  const projetosPending = typeof window.ProjetosVistas?.getPendingSyncCount === 'function'
+    ? Number(window.ProjetosVistas.getPendingSyncCount() || 0)
+    : 0;
+  const pending = Number(state.pending || 0) + spoolPending + projetosPending;
   const online = state.online !== false;
   button.classList.toggle('offline', !online);
   button.classList.toggle('pending', pending > 0);
@@ -2494,7 +2497,8 @@ async function synchronizeAfterReconnect({ notify = false } = {}) {
       syncWorkforceFromSupabase(),
       typeof window.syncDailyWorkReportsFromSupabase === 'function' ? window.syncDailyWorkReportsFromSupabase() : Promise.resolve(),
       typeof syncRadiosFromSupabase === 'function' ? syncRadiosFromSupabase() : Promise.resolve(),
-      typeof syncSpoolProjectsFromSupabase === 'function' ? syncSpoolProjectsFromSupabase() : Promise.resolve()
+      typeof syncSpoolProjectsFromSupabase === 'function' ? syncSpoolProjectsFromSupabase() : Promise.resolve(),
+      typeof window.ProjetosVistas?.syncMarkups === 'function' ? window.ProjetosVistas.syncMarkups() : Promise.resolve()
     ]);
     return result;
   })().finally(() => {

@@ -17117,6 +17117,58 @@ body.sidebar-collapsed .pv-edge-left {
   background: #cbd5e1;
   cursor: grab;
   user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+.pv-touch-zoom {
+  position: absolute;
+  right: 12px;
+  bottom: 44px;
+  z-index: 26;
+  display: none;
+  align-items: center;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.86);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.32);
+  color: #f8fafc;
+}
+.pv-touch-zoom button {
+  min-width: 38px;
+  height: 38px;
+  padding: 0 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 9px;
+  background: rgba(30, 41, 59, 0.92);
+  color: #ffffff;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.pv-touch-zoom button:active {
+  background: #10b981;
+  border-color: #10b981;
+}
+.pv-touch-zoom span {
+  min-width: 48px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 800;
+  color: #e2e8f0;
+  padding: 0 2px;
+}
+.pv-shell.bars-collapsed .pv-touch-zoom {
+  display: inline-flex;
+}
+@media (pointer: coarse), (max-width: 1180px) {
+  .pv-touch-zoom {
+    display: inline-flex;
+  }
 }
 .pv-viewport.is-grabbing { cursor: grabbing; }
 .pv-viewport.is-mark { cursor: crosshair; }
@@ -17545,13 +17597,15 @@ body.sidebar-collapsed .pv-edge-left {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y pinch-zoom;
   background: #cbd5e1;
   padding: 18px;
-  display: flex;
-  justify-content: center;
-  align-items: flex-start;
+  display: block;
 }
 .pv-cad-canvas-wrap canvas {
+  display: block;
+  margin: 0 auto;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.25);
   background: #ffffff;
 }
@@ -17600,10 +17654,62 @@ body.sidebar-collapsed .pv-edge-left {
 }
 @keyframes pvSpin { to { transform: rotate(360deg); } }
 
+@media (max-width: 1180px) {
+  .pv-shell {
+    height: calc(100dvh - 84px);
+    min-height: 500px;
+  }
+  .pv-shell.is-fullscreen {
+    height: 100dvh;
+  }
+  .pv-topbar {
+    padding: 6px 10px;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .pv-top-left, .pv-top-right {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+  }
+  .pv-subbar {
+    padding: 6px 10px;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .pv-tools-grp {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+  }
+  .pv-select {
+    max-width: 240px;
+    flex-shrink: 0;
+  }
+  .pv-vistas-bar {
+    padding: 5px 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .pv-mark-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .pv-mark-bar button, .pv-mark-bar span {
+    flex-shrink: 0;
+  }
+}
+
 @media (max-width: 960px) {
   .pv-prancha-layout {
     grid-template-columns: 1fr;
-    grid-template-rows: 1fr 240px;
+    grid-template-rows: 1fr minmax(170px, 30vh);
+  }
+  .pv-prancha-layout.side-collapsed {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 0;
   }
   .pv-side { border-left: 0; border-top: 1px solid #cbd5e1; }
 }

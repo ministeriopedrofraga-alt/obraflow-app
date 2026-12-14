@@ -1,7 +1,8 @@
 const CACHE_PREFIX = 'datacenter-omnia-';
-const APP_VERSION = '20261214_planta_pdf_pag1_v140';
+const APP_VERSION = '20261214_suportes_cloud_v161';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${APP_VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${APP_VERSION}`;
+const PROJECTS_CACHE = `${CACHE_PREFIX}projetos-v2`;
 
 const APP_SHELL = [
   '/',
@@ -20,6 +21,8 @@ const APP_SHELL = [
   `/app.js?v=${APP_VERSION}`,
   '/exceljs.min.js',
   '/assets/workforce-seed.json',
+  '/assets/projetos/catalog.json',
+  '/assets/projetos/dh-04/manifest.json',
   '/assets/heating-cooling-logo.png',
   '/assets/heating-cooling-logo.jpg',
   '/assets/afonso-franca-logo.png',
@@ -39,6 +42,10 @@ const OPTIONAL_LIBRARIES = [
   'https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js'
 ];
 
+function isCacheableResponse(response) {
+  return Boolean(response && (response.status === 200 || response.type === 'opaque'));
+}
+
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(SHELL_CACHE);
@@ -52,24 +59,24 @@ self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
     await Promise.all(keys
-      .filter(key => key.startsWith(CACHE_PREFIX) && ![SHELL_CACHE, RUNTIME_CACHE].includes(key))
+      .filter(key => key.startsWith(CACHE_PREFIX) && ![SHELL_CACHE, RUNTIME_CACHE, PROJECTS_CACHE].includes(key))
       .map(key => caches.delete(key)));
     await self.clients.claim();
   })());
 });
 
-async function networkFirst(request, fallbackUrl = '') {
-  const cache = await caches.open(RUNTIME_CACHE);
+async function networkFirst(request, fallbackUrl = '', cacheName = RUNTIME_CACHE) {
+  const cache = await caches.open(cacheName);
   try {
     // Ignora o cache HTTP do navegador nos arquivos essenciais. A copia do
     // Cache Storage abaixo continua garantindo o funcionamento offline.
     const response = await fetch(request, { cache: 'no-store' });
-    if (response && (response.ok || response.type === 'opaque')) {
+    if (isCacheableResponse(response)) {
       cache.put(request, response.clone()).catch(() => { });
     }
     return response;
   } catch (error) {
-    const cached = await caches.match(request);
+    const cached = await caches.match(request) || await caches.match(request, { ignoreSearch: true });
     if (cached) return cached;
     if (fallbackUrl) {
       const fallback = await caches.match(fallbackUrl, { ignoreSearch: true });
@@ -79,12 +86,12 @@ async function networkFirst(request, fallbackUrl = '') {
   }
 }
 
-async function cacheFirst(request) {
-  const cached = await caches.match(request);
+async function cacheFirst(request, cacheName = RUNTIME_CACHE) {
+  const cached = await caches.match(request) || await caches.match(request, { ignoreSearch: true });
   if (cached) return cached;
   const response = await fetch(request);
-  if (response && (response.ok || response.type === 'opaque')) {
-    const cache = await caches.open(RUNTIME_CACHE);
+  if (isCacheableResponse(response)) {
+    const cache = await caches.open(cacheName);
     cache.put(request, response.clone()).catch(() => { });
   }
   return response;
@@ -103,6 +110,16 @@ self.addEventListener('fetch', event => {
   }
 
   if (url.origin === self.location.origin) {
+    // Catálogo e manifestos dos projetos: rede primeiro (pega novos PDFs) com fallback offline
+    if (url.pathname.startsWith('/assets/projetos/') && url.pathname.endsWith('.json')) {
+      event.respondWith(networkFirst(request, '', PROJECTS_CACHE));
+      return;
+    }
+    // Pranchas, cadernos PDF e plantas 3D ficam no cache persistente de projetos
+    if (url.pathname.startsWith('/assets/projetos/') || url.pathname.startsWith('/assets/plantas/')) {
+      event.respondWith(cacheFirst(request, PROJECTS_CACHE));
+      return;
+    }
     // Scripts e estilos precisam consultar a rede para que o aplicativo PWA
     // instalado receba o deploy atual mesmo quando a chave ?v for esquecida.
     if (['script', 'style', 'worker'].includes(request.destination)) {
@@ -113,7 +130,14 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  if (['script', 'style', 'font'].includes(request.destination)) {
+  // Bibliotecas externas versionadas (pdf.js, pdf.worker.js, xlsx, qrcode):
+  // cacheFirst garante abertura offline mesmo para Web Workers (destination === 'worker' ou '')
+  if (OPTIONAL_LIBRARIES.includes(request.url)) {
+    event.respondWith(cacheFirst(request, SHELL_CACHE));
+    return;
+  }
+
+  if (['script', 'style', 'font', 'worker'].includes(request.destination)) {
     event.respondWith(networkFirst(request));
   }
 });

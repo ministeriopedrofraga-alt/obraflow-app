@@ -23,7 +23,7 @@
       dh: 'DH 04',
       level: 'cobertura',
       label: '⬆️ Cobertura (De Cima) — DH 04 Completa · 4 DWGs Unificados (TAGs 1100–1599)',
-      url: 'assets/plantas/dh-04-cobertura.json',
+      url: 'assets/plantas/dh-04-cobertura.json?v=2',
       type: 'json'
     }
   ];
@@ -750,13 +750,13 @@
           } else {
             put(big ? body : lo, cx, b + d / 2, cz, a, drawLen, d, d);
           }
-          // Juntas esféricas somente em trechos reais de tubo (evita as "bolonas" em niples/conexões curtas)
-          if (detail && big && len > d * 1.5) {
+          // Juntas esféricas nas conexões/curvas (fechamento suave sem degrau em joelhos e cotovelos)
+          if (detail && big && len >= 0.04) {
             for (const [px, pz] of [[x1, z1], [x2, z2]]) {
               const key = Math.round(px * 50) + ',' + Math.round(pz * 50);
               if (!jset.has(key)) {
                 jset.add(key);
-                put(jt, px, b + d / 2, pz, 0, d * 1.02, d * 1.02, d * 1.02);
+                put(jt, px, b + d / 2, pz, 0, d * 1.01, d * 1.01, d * 1.01);
               }
             }
           }
@@ -793,9 +793,9 @@
         }
       }
 
-      // Fecha automaticamente vãos colineares curtos (<= 0.38m) entre pontas abertas de tubos (válvulas/uniões/niples)
+      // Fecha automaticamente vãos colineares curtos (<= 0.65m) entre pontas abertas de tubos (válvulas/uniões/niples)
       if (L.kind === 'tubo' && pipeEnds.length > 1) {
-        const cellSz = 0.45;
+        const cellSz = 0.70;
         const grid = new Map();
         pipeEnds.forEach((p, idx) => {
           const gx = Math.floor(p.x / cellSz), gz = Math.floor(p.z / cellSz);
@@ -809,7 +809,7 @@
           if (usedEnd[aIdx]) continue;
           const A = pipeEnds[aIdx];
           const gx = Math.floor(A.x / cellSz), gz = Math.floor(A.z / cellSz);
-          let bestIdx = -1, bestDist = 0.38;
+          let bestIdx = -1, bestDist = 0.65;
           for (let ox = -1; ox <= 1; ox++) {
             for (let oz = -1; oz <= 1; oz++) {
               const candList = grid.get((gx + ox) + ',' + (gz + oz));
@@ -2829,7 +2829,7 @@
     await new Promise(r => setTimeout(r, 30));
     try {
       if (dwgFiles.length) {
-        const mod = await import('./dwg-converter.js');
+        const mod = await import('./dwg-converter.js?v=2');
         const converted = await mod.convertDwgFilesTo3D(dwgFiles, msg => setBusy(msg));
         activePlantId = 'custom-' + dwgFiles[0].name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
         const dhGuess = /04\b|1\.04|3\.04/i.test(dwgFiles[0].name) ? 'DH 04' : (/07\b|1\.07|3\.07/i.test(dwgFiles[0].name) ? 'DH 07' : sideDh);
@@ -2906,8 +2906,21 @@
         const pg = await pdf.getPage(1);
         await loadPdfPageTo3D(pg, plant.label, plant.tagRanges || null);
       } else {
-        const resp = await fetch(plant.url);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        let resp = null;
+        const absUrl = new URL(plant.url, window.location.href).href;
+        if (typeof caches !== 'undefined') {
+          try {
+            const pCache = await caches.open('datacenter-omnia-projetos-v2');
+            resp = await pCache.match(absUrl) || await caches.match(absUrl);
+          } catch (_) { }
+        }
+        if (!resp) {
+          resp = await fetch(absUrl);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          if (typeof caches !== 'undefined' && resp.status === 200) {
+            caches.open('datacenter-omnia-projetos-v2').then(c => c.put(absUrl, resp.clone())).catch(() => { });
+          }
+        }
         const data = await resp.json();
         loadProjectData(data);
       }

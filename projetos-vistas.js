@@ -6,10 +6,16 @@
   'use strict';
 
   const CATALOG_URL = './assets/projetos/catalog.json';
-  const PDFJS_CDN = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js';
-  const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+  const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+  const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const PROJECTS_CACHE_NAME = 'datacenter-omnia-projetos-v2';
+  const CATALOG_CACHE_KEY = 'obraflow_proj_catalog_cache_v1';
+  const MANIFEST_CACHE_PREFIX = 'obraflow_proj_manifest_cache_v1_';
   const MARKUPS_STORE_KEY = 'obraflow_prancha_markups_v1';
+  const MARKUPS_PENDING_SYNC_KEY = 'obraflow_prancha_markups_pending_v1';
   const MARKUPS_META_KEY = 'prancha_2d_markups_v1';
+  const HIDDEN_DOCS_KEY = 'obraflow_proj_hidden_docs_v1';
+  const DOC_KIND_OVERRIDES_KEY = 'obraflow_proj_doc_kind_overrides_v1';
 
   const STATUS_META = {
     'not-started': { label: 'Pendente', icon: '⚪', css: '#64748b', bg: '#f1f5f9', border: '#94a3b8', stroke: '#94a3b8' },
@@ -26,12 +32,16 @@
   let catalog = null;
   let manifests = new Map(); // dhId -> manifest JSON
   let customDocs = []; // PDFs avulsos carregados pelo usuário na sessão
+  let revOverrides = new Map(); // docId -> revisão substituta salva no IndexedDB (preserva ID e marcações)
   let activeDhId = localStorage.getItem('obraflow_proj_dh_v1') || 'dh-04';
   let activeMode = 'pranchas'; // Abre sempre na Vista 2D fiel ao projeto por padrão
   let activePranchaId = null;
   let activeCadernoId = null;
   let isFullscreen = false;
-  let sideCollapsed = localStorage.getItem('obraflow_proj_side_collapsed_v1') === 'true';
+  const _savedSideCollapsed = localStorage.getItem('obraflow_proj_side_collapsed_v1');
+  let sideCollapsed = _savedSideCollapsed !== null
+    ? _savedSideCollapsed === 'true'
+    : (typeof window !== 'undefined' && window.innerWidth <= 1180);
   let barsCollapsed = false;
 
   // Estado da Prancha (PDF vetorial + hotspots)
@@ -78,6 +88,9 @@
   let cadernoPageTags = [];
   let cadernoTagIndexCache = new Map(); // fileKey -> Map(tag -> pageNum)
   let supportInfoCache = new Map(); // baseCode (ex: ST-0011) -> { code, cadernoId, cadernoCode, page, numPages, diameter, structure, fixation, environments, totalQty, heightNote }
+  let spoolInfoCache = new Map(); // normalized tag (ex: 8000) -> { tag, cadernoId, cadernoCode, dhId, page, numPages, diameter, lengthMm, lengthMeters, qty, extremidades, material, tubes, connections, ambiente, source, priority }
+  let spoolCadernoIndexedKeys = new Set(); // fileKeys já indexados por completo para spools
+  let spoolLookupInFlight = new Map(); // cleanTag -> Promise
   let supportCadernoIndexedKeys = new Set(); // fileKeys já indexados por completo
   let supportLookupInFlight = new Map(); // baseCode -> Promise
   let cadernoIndexing = false;
@@ -160,7 +173,15 @@
     try {
       localStorage.setItem(MARKUPS_STORE_KEY, JSON.stringify(markupsMap));
     } catch (e) {
-      console.warn('ProjetosVistas: falha ao salvar marcações localmente', e);
+      try {
+        localStorage.removeItem('obraflow_spool_backups_v1');
+        localStorage.removeItem('obraflow_spool_geom_cache_v1');
+        localStorage.removeItem('obraflow_spool_geom_cache_v2');
+        localStorage.removeItem('obraflow_proj_caderno_geom_v1');
+        localStorage.setItem(MARKUPS_STORE_KEY, JSON.stringify(markupsMap));
+      } catch (retryErr) {
+        console.warn('ProjetosVistas: falha ao salvar marcações localmente', retryErr);
+      }
     }
   }
 
@@ -176,12 +197,31 @@
     return merged;
   }
 
+  function hasPendingMarkupsSync() {
+    try { return localStorage.getItem(MARKUPS_PENDING_SYNC_KEY) === '1'; } catch (_) { return false; }
+  }
+
+  function setPendingMarkupsSync(pending) {
+    try {
+      if (pending) localStorage.setItem(MARKUPS_PENDING_SYNC_KEY, '1');
+      else localStorage.removeItem(MARKUPS_PENDING_SYNC_KEY);
+    } catch (_) { }
+    try { window.ObraflowOfflineSync?.refresh?.(); } catch (_) { }
+  }
+
+  let markupsSyncInFlight = null;
+
   async function pullMarkupsRemote() {
     if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return;
+    if (hasPendingMarkupsSync()) {
+      await syncMarkupsNow();
+      return;
+    }
     try {
       const rows = await supabaseRestRequest(`app_metadata?key=eq.${MARKUPS_META_KEY}&select=value`, {
         method: 'GET',
         queueOffline: false,
+        flushPending: false,
         timeoutMs: 12000
       });
       const remoteVal = Array.isArray(rows) && rows[0]?.value?.markups ? rows[0].value.markups : null;
@@ -196,16 +236,15 @@
     }
   }
 
-  function scheduleMarkupsSync() {
-    saveMarkupsLocal();
-    if (markupsSyncTimer) clearTimeout(markupsSyncTimer);
-    markupsSyncTimer = setTimeout(async () => {
-      markupsSyncTimer = null;
-      if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return;
+  async function syncMarkupsNow() {
+    if (markupsSyncInFlight) return markupsSyncInFlight;
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return false;
+    markupsSyncInFlight = (async () => {
       try {
         const rows = await supabaseRestRequest(`app_metadata?key=eq.${MARKUPS_META_KEY}&select=value`, {
           method: 'GET',
           queueOffline: false,
+          flushPending: false,
           timeoutMs: 12000
         });
         const remoteVal = Array.isArray(rows) && rows[0]?.value?.markups ? rows[0].value.markups : {};
@@ -226,13 +265,41 @@
           queueOffline: false,
           timeoutMs: 15000
         });
+        markupsLoadedRemote = true;
+        setPendingMarkupsSync(false);
+        renderPranchaMarkups();
+        return true;
       } catch (e) {
-        console.warn('ProjetosVistas: falha ao sincronizar marcações no Supabase:', e);
+        console.warn('ProjetosVistas: falha ao sincronizar marcações no Supabase (ficarão salvas offline):', e);
+        return false;
+      } finally {
+        markupsSyncInFlight = null;
       }
+    })();
+    return markupsSyncInFlight;
+  }
+
+  function scheduleMarkupsSync() {
+    saveMarkupsLocal();
+    setPendingMarkupsSync(true);
+    if (markupsSyncTimer) clearTimeout(markupsSyncTimer);
+    if (navigator.onLine === false) return;
+    markupsSyncTimer = setTimeout(() => {
+      markupsSyncTimer = null;
+      syncMarkupsNow();
     }, 900);
   }
 
   loadMarkupsLocal();
+  window.addEventListener('online', () => {
+    if (hasPendingMarkupsSync()) syncMarkupsNow();
+    else if (rootContainer) pullMarkupsRemote();
+    if (rootContainer) syncCustomDocsWithCloud({ silent: true }).catch(() => { });
+    updateOfflineCacheBtnUi();
+  });
+  window.addEventListener('offline', () => {
+    updateOfflineCacheBtnUi();
+  });
 
   /* ================= Persistência Local de PDFs Enviados (IndexedDB) ================= */
   const CUSTOM_PDF_DB = 'obraflow_custom_pdfs_v1';
@@ -265,8 +332,14 @@
       });
       const existingIds = new Set(customDocs.map(d => d.id));
       for (const r of rows) {
-        if (!r || !r.id || existingIds.has(r.id)) continue;
+        if (!r || !r.id) continue;
+        if (r.isRevOverride && r.targetId) {
+          revOverrides.set(String(r.targetId), r);
+          continue;
+        }
+        if (existingIds.has(r.id)) continue;
         const nm = String(r.code || r.file || '');
+        const isSpoolCadernoCode = /(?:^|[-_\s])021[1-46](?:[-_.\s]|$)|caderno/i.test(nm);
         // Auto-classifica DF-SUP (Desenho de Fabricação = Caderno de Suportes) e DE-SUP (Desenho Executivo = Prancha de Suportes)
         if (/DF[\s_-]*SUP/i.test(nm) && r.kind !== 'caderno-suporte') {
           r.kind = 'caderno-suporte';
@@ -275,6 +348,14 @@
         } else if (r.kind === 'prancha' && /suport|sup[-_ ]|fixa[cç]|hanger|apoio/i.test(nm)) {
           r.kind = (r.pages > 1) ? 'caderno-suporte' : 'suporte';
           r.area = r.kind === 'caderno-suporte' ? 'Caderno de Suportes' : 'Prancha de Suportes';
+          saveCustomDocToIdb(r);
+        } else if (r.kind === 'prancha' && isSpoolCadernoCode) {
+          r.kind = 'caderno';
+          r.area = 'Enviado pelo usuário';
+          saveCustomDocToIdb(r);
+        } else if (r.kind === 'caderno' && (!r.pages || r.pages === 1) && !isSpoolCadernoCode) {
+          r.kind = 'prancha';
+          r.area = 'Enviado pelo usuário';
           saveCustomDocToIdb(r);
         }
         customDocs.push(r);
@@ -313,6 +394,353 @@
     } catch (e) {
       console.warn('ProjetosVistas: aviso ao excluir PDF do IndexedDB:', e);
     }
+  }
+
+  /* ================= Sincronização na Nuvem de PDFs Enviados (Supabase Storage + app_metadata) ================= */
+  const CUSTOM_PDFS_META_KEY = 'obraflow_custom_pdfs_index_v1';
+  const CUSTOM_PDFS_BUCKET = 'spool-drawings';
+  const DELETED_CUSTOM_DOCS_KEY = 'obraflow_proj_deleted_custom_docs_v1';
+  let customDocsCloudLoaded = false;
+  let customDocsSyncInFlight = null;
+
+  function getDeletedCustomDocIds() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(DELETED_CUSTOM_DOCS_KEY) || '[]');
+      return new Set(Array.isArray(arr) ? arr.map(String) : []);
+    } catch (_) {
+      return new Set();
+    }
+  }
+
+  function addDeletedCustomDocId(docId) {
+    if (!docId) return;
+    const set = getDeletedCustomDocIds();
+    set.add(String(docId));
+    safeLocalSet(DELETED_CUSTOM_DOCS_KEY, JSON.stringify(Array.from(set)));
+  }
+
+  function sanitizeStorageSegment(str) {
+    return String(str || 'doc')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'doc';
+  }
+
+  function buildCustomPdfStoragePath(docObj) {
+    const idPart = sanitizeStorageSegment(docObj?.id || ('doc-' + Date.now()));
+    if (docObj?.isRevOverride) {
+      return `projetos-vistas/revs/${idPart}.pdf`;
+    }
+    const dhPart = sanitizeStorageSegment(docObj?.dhId || activeDhId || 'dh-04');
+    return `projetos-vistas/${dhPart}/${idPart}.pdf`;
+  }
+
+  async function getStorageClient(timeoutMs = 6000) {
+    if (typeof waitForSupabaseClient === 'function') {
+      try {
+        const c = await waitForSupabaseClient(timeoutMs);
+        if (c?.storage) return c;
+      } catch (_) { }
+    }
+    if (typeof getSupabase === 'function') {
+      const c = getSupabase();
+      if (c?.storage) return c;
+    }
+    return null;
+  }
+
+  async function uploadCustomPdfToCloud(docObj) {
+    if (!docObj || !docObj.arrayBuffer || navigator.onLine === false) return false;
+    try {
+      const client = await getStorageClient(6000);
+      if (!client) return false;
+      const path = docObj.storagePath || buildCustomPdfStoragePath(docObj);
+      const blob = new Blob([docObj.arrayBuffer], { type: 'application/pdf' });
+      const { data, error } = await client.storage.from(CUSTOM_PDFS_BUCKET).upload(path, blob, {
+        contentType: 'application/pdf',
+        cacheControl: '3600',
+        upsert: true
+      });
+      if (error) throw error;
+      docObj.storageBucket = CUSTOM_PDFS_BUCKET;
+      docObj.storagePath = data?.path || path;
+      docObj.updatedAt = new Date().toISOString();
+      await saveCustomDocToIdb(docObj);
+      return true;
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao enviar PDF para a nuvem:', docObj?.code || docObj?.id, e);
+      return false;
+    }
+  }
+
+  async function downloadCustomPdfFromCloud(docObj) {
+    if (!docObj?.storagePath) return null;
+    if (navigator.onLine === false) {
+      throw new Error('PDF salvo na nuvem, mas este aparelho está sem internet. Conecte-se para baixar ou clique em "Salvar Offline".');
+    }
+    const client = await getStorageClient(8000);
+    if (!client) throw new Error('Serviço de arquivos na nuvem indisponível no momento.');
+    const bucket = docObj.storageBucket || CUSTOM_PDFS_BUCKET;
+    const { data, error } = await client.storage.from(bucket).download(docObj.storagePath);
+    if (error || !data) throw (error || new Error('Falha ao baixar PDF da nuvem.'));
+    return await data.arrayBuffer();
+  }
+
+  async function removeCustomPdfFromCloud(docObj) {
+    if (!docObj?.storagePath || navigator.onLine === false) return;
+    try {
+      const client = await getStorageClient(5000);
+      if (!client) return;
+      await client.storage.from(docObj.storageBucket || CUSTOM_PDFS_BUCKET).remove([docObj.storagePath]);
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao remover PDF da nuvem:', e);
+    }
+  }
+
+  function serializeCustomDocMeta(doc) {
+    if (!doc || !doc.id) return null;
+    const { arrayBuffer, ...rest } = doc;
+    return {
+      ...rest,
+      updatedAt: doc.updatedAt || new Date().toISOString()
+    };
+  }
+
+  async function fetchRemoteCustomDocsIndex() {
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return null;
+    try {
+      const rows = await supabaseRestRequest(`app_metadata?key=eq.${CUSTOM_PDFS_META_KEY}&select=value`, {
+        method: 'GET',
+        queueOffline: false,
+        flushPending: false,
+        timeoutMs: 8000
+      });
+      return (Array.isArray(rows) && rows[0]?.value && typeof rows[0].value === 'object') ? rows[0].value : null;
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao consultar índice de PDFs na nuvem:', e);
+      return null;
+    }
+  }
+
+  async function applyRemoteCustomDocsIndex(remoteVal) {
+    if (!remoteVal || typeof remoteVal !== 'object') return { added: 0, updated: 0 };
+    let added = 0;
+    let updated = 0;
+
+    // 1) Merge de IDs excluídos
+    const deletedSet = getDeletedCustomDocIds();
+    if (Array.isArray(remoteVal.deletedIds)) {
+      let delChanged = false;
+      for (const id of remoteVal.deletedIds) {
+        if (!deletedSet.has(String(id))) {
+          deletedSet.add(String(id));
+          delChanged = true;
+        }
+      }
+      if (delChanged) safeLocalSet(DELETED_CUSTOM_DOCS_KEY, JSON.stringify(Array.from(deletedSet)));
+    }
+    for (let i = customDocs.length - 1; i >= 0; i--) {
+      if (deletedSet.has(String(customDocs[i].id))) {
+        const rem = customDocs.splice(i, 1)[0];
+        deleteCustomDocFromIdb(rem.id);
+        updated++;
+      }
+    }
+
+    // 2) Merge de hiddenIds (arquivos do manifest ocultados)
+    if (Array.isArray(remoteVal.hiddenIds) && remoteVal.hiddenIds.length) {
+      const hidden = getHiddenDocIds();
+      let hChanged = false;
+      for (const id of remoteVal.hiddenIds) {
+        if (!hidden.has(String(id))) {
+          hidden.add(String(id));
+          hChanged = true;
+        }
+      }
+      if (hChanged) safeLocalSet(HIDDEN_DOCS_KEY, JSON.stringify(Array.from(hidden)));
+    }
+
+    // 3) Merge de kindOverrides (arquivos do manifest movidos entre abas)
+    if (remoteVal.kindOverrides && typeof remoteVal.kindOverrides === 'object') {
+      const localOv = getDocKindOverrides();
+      let ovChanged = false;
+      for (const [docId, kind] of Object.entries(remoteVal.kindOverrides)) {
+        if (kind && !localOv[docId]) {
+          localOv[docId] = kind;
+          ovChanged = true;
+          updated++;
+        }
+      }
+      if (ovChanged) safeLocalSet(DOC_KIND_OVERRIDES_KEY, JSON.stringify(localOv));
+    }
+
+    // 4) Merge de customDocs remotos
+    if (Array.isArray(remoteVal.docs)) {
+      for (const rd of remoteVal.docs) {
+        if (!rd || !rd.id || deletedSet.has(String(rd.id))) continue;
+        const existing = customDocs.find(d => String(d.id) === String(rd.id));
+        if (existing) {
+          const remoteTime = Date.parse(rd.updatedAt || '') || 0;
+          const localTime = Date.parse(existing.updatedAt || '') || 0;
+          if (!existing.storagePath && rd.storagePath) {
+            existing.storagePath = rd.storagePath;
+            existing.storageBucket = rd.storageBucket || CUSTOM_PDFS_BUCKET;
+          }
+          if (remoteTime > localTime) {
+            existing.kind = rd.kind || existing.kind;
+            existing.area = rd.area || existing.area;
+            existing.rev = rd.rev || existing.rev;
+            existing.pavimento = rd.pavimento || existing.pavimento;
+            existing.title = rd.title || existing.title;
+            existing.pages = rd.pages || existing.pages;
+            existing.dhId = rd.dhId || existing.dhId;
+            existing.dhCode = rd.dhCode || existing.dhCode;
+            if (rd.storagePath && rd.storagePath !== existing.storagePath) {
+              existing.storagePath = rd.storagePath;
+              existing.storageBucket = rd.storageBucket || CUSTOM_PDFS_BUCKET;
+              existing.arrayBuffer = null;
+            }
+            existing.updatedAt = rd.updatedAt;
+            await saveCustomDocToIdb(existing);
+            updated++;
+          }
+        } else {
+          const merged = { ...rd, arrayBuffer: null };
+          customDocs.push(merged);
+          if (merged.dhId && merged.dhCode) ensureDhInCatalog(merged.dhId, merged.dhCode);
+          await saveCustomDocToIdb(merged);
+          added++;
+        }
+      }
+    }
+
+    // 5) Merge de revOverrides remotos
+    if (Array.isArray(remoteVal.revOverrides)) {
+      for (const rov of remoteVal.revOverrides) {
+        if (!rov || !rov.targetId) continue;
+        const key = String(rov.targetId);
+        const existing = revOverrides.get(key);
+        const remoteTime = Date.parse(rov.updatedAt || '') || 0;
+        const localTime = Date.parse(existing?.updatedAt || '') || 0;
+        if (!existing || remoteTime > localTime) {
+          const keepBuf = existing && existing.storagePath === rov.storagePath ? existing.arrayBuffer : null;
+          const merged = { ...rov, isRevOverride: true, arrayBuffer: keepBuf };
+          revOverrides.set(key, merged);
+          await saveCustomDocToIdb(merged);
+          updated++;
+        }
+      }
+    }
+
+    return { added, updated };
+  }
+
+  async function pushCustomDocsIndexToCloud({ uploadPendingBinaries = true } = {}) {
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return false;
+    try {
+      if (uploadPendingBinaries) {
+        for (const doc of customDocs) {
+          if (doc && doc.arrayBuffer && !doc.storagePath) {
+            await uploadCustomPdfToCloud(doc);
+          }
+        }
+        for (const ov of revOverrides.values()) {
+          if (ov && ov.arrayBuffer && !ov.storagePath) {
+            await uploadCustomPdfToCloud(ov);
+          }
+        }
+      }
+
+      // Mescla com índice remoto atual antes de sobrescrever
+      const remoteVal = await fetchRemoteCustomDocsIndex();
+      if (remoteVal) {
+        await applyRemoteCustomDocsIndex(remoteVal);
+      }
+
+      const deletedSet = getDeletedCustomDocIds();
+      const docsPayload = customDocs
+        .filter(d => d && d.id && d.storagePath && !deletedSet.has(String(d.id)))
+        .map(serializeCustomDocMeta)
+        .filter(Boolean);
+      const revPayload = Array.from(revOverrides.values())
+        .filter(ov => ov && ov.targetId && ov.storagePath)
+        .map(serializeCustomDocMeta)
+        .filter(Boolean);
+
+      await supabaseRestRequest('app_metadata?on_conflict=key', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates' },
+        body: JSON.stringify({
+          key: CUSTOM_PDFS_META_KEY,
+          value: {
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            updatedBy: window.currentUser?.name || 'Operador',
+            docs: docsPayload,
+            revOverrides: revPayload,
+            kindOverrides: getDocKindOverrides(),
+            hiddenIds: Array.from(getHiddenDocIds()),
+            deletedIds: Array.from(deletedSet)
+          }
+        }),
+        queueOffline: false,
+        timeoutMs: 15000
+      });
+      return true;
+    } catch (e) {
+      console.warn('ProjetosVistas: falha ao sincronizar índice de PDFs na nuvem:', e);
+      return false;
+    }
+  }
+
+  async function pullCustomDocsRemote({ silent = true } = {}) {
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return { added: 0, updated: 0 };
+    const remoteVal = await fetchRemoteCustomDocsIndex();
+    customDocsCloudLoaded = true;
+    if (!remoteVal) return { added: 0, updated: 0 };
+    const res = await applyRemoteCustomDocsIndex(remoteVal);
+    if ((res.added > 0 || res.updated > 0) && rootContainer) {
+      updateManagePdfsBadge();
+      if (isSheet2dMode()) {
+        renderPranchaSidebarList();
+        const list = getActiveSheetList();
+        if (!activePranchaId && list.length) {
+          await loadPrancha(list[0].id);
+        }
+      } else if (isAnyCadernoMode()) {
+        renderCadernoSelector();
+        const list = getCadernosList();
+        if (!activeCadernoId && list.length) {
+          await loadCaderno(list[0].id);
+        }
+      }
+      if (!silent && typeof toast === 'function') {
+        toast(`☁️ ${res.added + res.updated} projeto(s) sincronizado(s) da nuvem!`);
+      }
+    }
+    return res;
+  }
+
+  async function syncCustomDocsWithCloud({ silent = true } = {}) {
+    if (customDocsSyncInFlight) return customDocsSyncInFlight;
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return { added: 0, updated: 0 };
+    customDocsSyncInFlight = (async () => {
+      try {
+        const res = await pullCustomDocsRemote({ silent });
+        const hasUnsyncedDocs = customDocs.some(d => d && d.arrayBuffer && !d.storagePath)
+          || Array.from(revOverrides.values()).some(ov => ov && ov.arrayBuffer && !ov.storagePath);
+        const hasLocalOverrides = Object.keys(getDocKindOverrides()).length > 0 || getHiddenDocIds().size > 0;
+        if (hasUnsyncedDocs || hasLocalOverrides) {
+          await pushCustomDocsIndexToCloud({ uploadPendingBinaries: true });
+        }
+        return res;
+      } finally {
+        customDocsSyncInFlight = null;
+      }
+    })();
+    return customDocsSyncInFlight;
   }
 
   function detectDhFromFilename(fileName) {
@@ -415,9 +843,8 @@
     cadernoGeomScannedFiles.add(fKey);
     try {
       const pdfjs = await ensurePdfJs();
-      const src = cad.arrayBuffer ? { data: cad.arrayBuffer.slice(0) } : cad.file;
       setBusy(`Lendo Retos (Anel) × Derivações/Fechamentos no caderno ${cad.code}…`);
-      const doc = await pdfjs.getDocument(src).promise;
+      const doc = await loadPdfDocument(pdfjs, cad);
       // Conexões que caracterizam curva/redução/fechamento (NÃO inclui TEE MEC ou MEIA LUVA acoplados em tubos retos do anel)
       const fittingDerivRe = /\b(CURVA|ELBOW|JOELHO|REDU[CÇ][AÃ]O|REDUCER|WELDOLET|SOCKOLET|DERIVA[CÇ][AÃ]O|LATERAL|RAMAL|FECHAMENTO|CAVALETE|T[EÊ]\s+(?:DE\s+)?(?:REDU|IGUAL|SOLD|90|RANH)|TEE\s+(?:RED|EQUAL|90|WELD))\b/i;
       let count = 0;
@@ -571,20 +998,80 @@
     return entry?.dhCode || 'DH 04';
   }
 
+  function getHiddenDocIds() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(HIDDEN_DOCS_KEY) || '[]');
+      return new Set(Array.isArray(arr) ? arr.map(String) : []);
+    } catch (_) {
+      return new Set();
+    }
+  }
+
+  function hideDocId(docId) {
+    const set = getHiddenDocIds();
+    set.add(String(docId));
+    safeLocalSet(HIDDEN_DOCS_KEY, JSON.stringify(Array.from(set)));
+  }
+
+  function getDocKindOverrides() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(DOC_KIND_OVERRIDES_KEY) || '{}');
+      return (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function setDocKindOverride(docId, kind) {
+    const obj = getDocKindOverrides();
+    obj[String(docId)] = kind;
+    safeLocalSet(DOC_KIND_OVERRIDES_KEY, JSON.stringify(obj));
+  }
+
+  function getAllManifestDocs(dhIdFilter = null) {
+    const hidden = getHiddenDocIds();
+    const overrides = getDocKindOverrides();
+    const out = [];
+    const entries = dhIdFilter
+      ? [[dhIdFilter, manifests.get(dhIdFilter)]]
+      : Array.from(manifests.entries());
+    for (const [dhId, m] of entries) {
+      if (!m) continue;
+      const dhCode = m.dhCode || dhId.toUpperCase();
+      const buckets = [
+        ['prancha', m.pranchas],
+        ['suporte', m.suportes],
+        ['caderno', m.cadernos],
+        ['caderno-suporte', m.cadernosSuporte]
+      ];
+      for (const [defaultKind, arr] of buckets) {
+        if (!Array.isArray(arr)) continue;
+        for (const item of arr) {
+          if (!item || !item.id || hidden.has(String(item.id))) continue;
+          const kind = overrides[String(item.id)] || defaultKind;
+          out.push({ ...item, dhId, dhCode, kind, isManifest: true });
+        }
+      }
+    }
+    return out;
+  }
+
+  function getAllManagedDocs() {
+    return [...getAllManifestDocs(), ...customDocs];
+  }
+
   function getActiveManifest() {
     return manifests.get(activeDhId) || null;
   }
 
   function getPranchasList() {
-    const m = getActiveManifest();
-    const base = Array.isArray(m?.pranchas) ? m.pranchas : [];
+    const base = getAllManifestDocs(activeDhId).filter(d => d.kind === 'prancha');
     const custom = customDocs.filter(d => d.kind === 'prancha' && d.dhId === activeDhId);
     return [...base, ...custom];
   }
 
   function getSuportesList() {
-    const m = getActiveManifest();
-    const base = Array.isArray(m?.suportes) ? m.suportes : [];
+    const base = getAllManifestDocs(activeDhId).filter(d => d.kind === 'suporte');
     const custom = customDocs.filter(d => d.kind === 'suporte' && d.dhId === activeDhId);
     return [...base, ...custom];
   }
@@ -598,9 +1085,8 @@
   }
 
   function getCadernosList() {
-    const m = getActiveManifest();
     if (isAnySupportMode()) {
-      const base = Array.isArray(m?.cadernosSuporte) ? m.cadernosSuporte : [];
+      const base = getAllManifestDocs(activeDhId).filter(d => d.kind === 'caderno-suporte');
       const baseCodes = new Set(base.map(c => stripCopySuffix(c.code)));
       let custom = customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId);
       if (!custom.length && !base.length) {
@@ -609,9 +1095,8 @@
       custom = custom.filter(d => !baseCodes.has(stripCopySuffix(d.code)));
       return [...base, ...custom];
     }
-    const base = Array.isArray(m?.cadernos) ? m.cadernos : [];
-    const baseCodes = new Set(base.map(c => stripCopySuffix(c.code)));
-    const custom = customDocs.filter(d => d.kind === 'caderno' && d.dhId === activeDhId && !baseCodes.has(stripCopySuffix(d.code)));
+    const base = getAllManifestDocs(activeDhId).filter(d => d.kind === 'caderno');
+    const custom = customDocs.filter(d => d.kind === 'caderno' && d.dhId === activeDhId);
     return [...base, ...custom];
   }
 
@@ -630,20 +1115,68 @@
     return sameDh || exact[0];
   }
 
+  function resolveUniversalSector(rawAreaName = '', docObj = null) {
+    const cleanRaw = String(rawAreaName || '').trim();
+    const safeSubArea = (sectorName) => {
+      const sanitized = typeof window.spoolSanitizeSubArea === 'function'
+        ? window.spoolSanitizeSubArea(cleanRaw)
+        : (/^(?:t[eé]rreo|cobertura)\s*[·—-]/i.test(cleanRaw)
+          || /corredor\s*ger\.?\s*(?:\||rmu)|fan\s*walls?\s*\d|planta\s+executiva|fechamentos\s+t[íi]picos|cortes\s+l\d|anel\s+principal\s*\+|by\s*pass\s*\d|projeto\s+hidr[aá]ulico|caderno\s+de\s+|prancha\s+de\s+|enviado\s+pelo\s+usu/i.test(cleanRaw)
+          ? ''
+          : cleanRaw);
+      return sanitized && sanitized !== sectorName ? sanitized : '';
+    };
+    if (docObj) {
+      const classified = classifySpoolSectorFromDoc(docObj, cleanRaw);
+      if (classified && classified.area) {
+        const sectorName = classified.sectorName || classified.area;
+        return {
+          area: classified.area,
+          sectorName,
+          subArea: safeSubArea(sectorName)
+        };
+      }
+    }
+    if (typeof window.spoolResolveCanonicalSector === 'function') {
+      const resolved = window.spoolResolveCanonicalSector(cleanRaw, cleanRaw);
+      if (resolved && resolved.id) {
+        const sectorName = resolved.name || resolved.id;
+        return {
+          area: resolved.id,
+          sectorName,
+          subArea: safeSubArea(sectorName)
+        };
+      }
+    }
+    const norm = typeof normalizeSector === 'function' ? normalizeSector(cleanRaw) : cleanRaw;
+    return {
+      area: norm || 'cobertura',
+      sectorName: cleanRaw || 'Cobertura',
+      subArea: ''
+    };
+  }
+
   function ensureSpoolForTag(tag, areaName = '', dhCode = getActiveDhCode()) {
     let existing = findSpoolByTag(tag, dhCode);
     if (existing) return existing;
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    const curDoc = (typeof getActiveSheetList === 'function' ? getActiveSheetList().find(p => p.id === activePranchaId) : null)
+      || (typeof getActiveCadernoList === 'function' ? getActiveCadernoList().find(c => c.id === activeCadernoId) : null)
+      || null;
 
     if (isAnySupportMode()) {
       if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) return null;
+      const loc = typeof window.spoolClassifySupportLocation === 'function'
+        ? window.spoolClassifySupportLocation(areaName || '', curDoc?.code || '', curDoc?.area || '')
+        : resolveUniversalSector(areaName || curDoc?.area || 'Suportes', curDoc);
       const newSup = {
         id: 'support-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
         kind: 'support',
         number: String(tag).trim(),
         dh: dhNorm,
-        area: typeof normalizeSector === 'function' ? normalizeSector(areaName || 'Suportes') : (areaName || 'Suportes'),
-        sectorName: areaName || 'Projeto de Suportes',
+        area: loc.area,
+        sectorName: loc.sectorName,
+        subArea: loc.subArea || '',
         supportType: 'fixed',
         status: 'not-started',
         notes: `Cadastrado via Prancha de Suportes (${dhNorm})`,
@@ -656,13 +1189,15 @@
     }
 
     if (typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return null;
+    const loc = resolveUniversalSector(areaName || curDoc?.area || '', curDoc);
     const newItem = {
       id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
       number: String(tag).trim(),
       part: '',
       dh: dhNorm,
-      area: areaName || 'Projeto Hidráulico',
-      sectorName: areaName || 'Projeto Hidráulico',
+      area: loc.area,
+      sectorName: loc.sectorName,
+      subArea: loc.subArea || '',
       diameter: '',
       lengthMeters: null,
       status: 'not-started',
@@ -729,10 +1264,11 @@
         : item;
       liveItem.installedDate = targetDate;
       liveItem.statusDate = targetDate;
+      liveItem.updatedAt = new Date().toISOString();
       if (isPrevInstalled && liveItem.receivedDate === todayLocalStr()) {
         liveItem.receivedDate = targetDate;
       }
-      if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb);
+      if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb, { syncDelayMs: 150 });
       if (typeof renderSpools === 'function') renderSpools();
     }
     // Se já houver marcação manual de tubo vinculada a esta TAG, sincroniza o status dela (sem traçar tubos automaticamente)
@@ -797,6 +1333,71 @@
     });
   }
 
+  function getAllSpoolCadernosPrioritized(preferredPrancha = null, tag = '') {
+    const all = [];
+    const seen = new Set();
+    const pushUnique = (c, dhIdFallback = activeDhId, isCustom = false) => {
+      if (!c || !c.id || seen.has(c.id)) return;
+      seen.add(c.id);
+      all.push({ ...c, dhId: c.dhId || dhIdFallback, _isCustom: isCustom });
+    };
+
+    // 1) Cadernos enviados pelo usuário (ativos primeiro, mais recentes primeiro — inclui revisões (002), etc.)
+    const customCads = customDocs.filter(d =>
+      d.kind === 'caderno'
+      || (d.kind === 'prancha' && (d.pages > 1 || /caderno|-021\d-/i.test(String(d.code || d.file || ''))))
+    );
+    [...customCads].reverse().forEach(c => {
+      if ((c.dhId || activeDhId) === activeDhId) pushUnique(c, c.dhId || activeDhId, true);
+    });
+    // 2) Cadernos do manifest do DH ativo
+    getAllManifestDocs(activeDhId)
+      .filter(d => d.kind === 'caderno')
+      .forEach(c => pushUnique(c, activeDhId, false));
+    // 3) Cadernos enviados em outros DHs (fallback caso o usuário tenha subido sob outro DH)
+    [...customCads].reverse().forEach(c => {
+      if ((c.dhId || activeDhId) !== activeDhId) pushUnique(c, c.dhId || activeDhId, true);
+    });
+    // 4) Cadernos de outros manifests carregados
+    for (const [dhId] of manifests.entries()) {
+      if (dhId === activeDhId) continue;
+      getAllManifestDocs(dhId)
+        .filter(d => d.kind === 'caderno')
+        .forEach(c => pushUnique(c, dhId, false));
+    }
+
+    const prefCode = String(preferredPrancha?.code || '').toUpperCase();
+    const prefDh = preferredPrancha?.dhId || activeDhId;
+    const prefGroup = extractDocGroupKey(prefCode); // ex: 0201-3.04
+    const prefPavSuffix = (prefCode.match(/(\d\.\d{2})/) || [])[1] || '';
+    const prefCopySuffix = (prefCode.match(/(\(\d+\))\s*$/) || [])[1] || '';
+    const numTag = parseInt(String(tag || '').replace(/\D/g, ''), 10);
+
+    const scoreCad = (c) => {
+      let sc = 0;
+      const cCode = String(c.code || '').toUpperCase();
+      if (c.kind === 'caderno') sc += 10;
+      if (c.dhId === prefDh) sc += 8;
+      if (Number.isFinite(numTag) && Array.isArray(c.tagRanges) && !revOverrides.has(String(c.id))) {
+        if (c.tagRanges.some(([min, max]) => numTag >= min && numTag <= max)) sc += 25;
+      }
+      if (preferredPrancha?.cadernoId && c.id === preferredPrancha.cadernoId) sc += 15;
+      if (prefCopySuffix && cCode.includes(prefCopySuffix)) sc += 20;
+      if (c._isCustom) sc += 12;
+      if (prefGroup && extractDocGroupKey(cCode) === prefGroup) sc += 10;
+      if (prefPavSuffix && cCode.includes(prefPavSuffix)) sc += 6;
+      return sc;
+    };
+
+    return all.sort((a, b) => scoreCad(b) - scoreCad(a));
+  }
+
+  function clearSpoolCadernoCaches() {
+    spoolInfoCache.clear();
+    spoolCadernoIndexedKeys.clear();
+    spoolLookupInFlight.clear();
+  }
+
   function findCadernoForTag(tag) {
     const cadernos = getCadernosList();
     if (isAnySupportMode()) {
@@ -843,6 +1444,229 @@
     return pranchas[0];
   }
 
+  /* ================= Cache Offline de PDFs & Projetos ================= */
+  let offlineCacheState = { cached: 0, total: 0, downloading: false, startedAuto: false };
+  let activeOfflinePrecachePromise = null;
+
+  function toAbsUrl(relOrAbs) {
+    try { return new URL(relOrAbs, window.location.href).href; } catch (_) { return String(relOrAbs || ''); }
+  }
+
+  async function openProjectsCache() {
+    if (typeof caches === 'undefined') return null;
+    try { return await caches.open(PROJECTS_CACHE_NAME); } catch (_) { return null; }
+  }
+
+  async function fetchPdfArrayBufferCached(url) {
+    const absUrl = toAbsUrl(url);
+    const cache = await openProjectsCache();
+    if (cache) {
+      const hit = await cache.match(absUrl, { ignoreSearch: true }) || await caches.match(absUrl, { ignoreSearch: true });
+      if (hit) {
+        return await hit.arrayBuffer();
+      }
+    }
+    if (navigator.onLine === false) {
+      throw new Error('PDF não baixado para uso offline. Conecte-se à internet e clique em "Salvar Offline" para gravar as pranchas e cadernos.');
+    }
+    const resp = await fetch(absUrl);
+    if (!resp.ok) throw new Error(`Falha HTTP ${resp.status} ao carregar PDF`);
+    if (cache && resp.status === 200) {
+      cache.put(absUrl, resp.clone()).catch(() => { });
+      setTimeout(() => refreshOfflineCacheStatus(), 200);
+    }
+    return await resp.arrayBuffer();
+  }
+
+  async function loadPdfDocument(pdfjs, docObj) {
+    if (!docObj) throw new Error('Documento PDF inválido.');
+    const revOv = revOverrides.get(String(docObj.id || ''));
+    if (revOv) {
+      if (!revOv.arrayBuffer && revOv.storagePath) {
+        const buf = await downloadCustomPdfFromCloud(revOv);
+        if (buf) {
+          revOv.arrayBuffer = buf;
+          await saveCustomDocToIdb(revOv);
+        }
+      }
+      if (revOv.arrayBuffer) {
+        return await pdfjs.getDocument({ data: new Uint8Array(revOv.arrayBuffer.slice(0)) }).promise;
+      }
+    }
+    if (!docObj.arrayBuffer && docObj.storagePath) {
+      const buf = await downloadCustomPdfFromCloud(docObj);
+      if (buf) {
+        docObj.arrayBuffer = buf;
+        await saveCustomDocToIdb(docObj);
+      }
+    }
+    if (docObj.arrayBuffer) {
+      return await pdfjs.getDocument({ data: new Uint8Array(docObj.arrayBuffer.slice(0)) }).promise;
+    }
+    if (!docObj.file) throw new Error('Arquivo PDF não informado.');
+    const buf = await fetchPdfArrayBufferCached(docObj.file);
+    return await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise;
+  }
+
+  async function collectAllProjectAssetUrls() {
+    const urls = new Set();
+    urls.add(toAbsUrl(CATALOG_URL));
+    urls.add(toAbsUrl('./assets/plantas/dh-04-cobertura.json'));
+    urls.add(toAbsUrl('./assets/plantas/dh-07.json'));
+    const cat = await ensureCatalog();
+    for (const dh of (cat?.dhs || [])) {
+      if (!dh?.manifestUrl) continue;
+      urls.add(toAbsUrl(dh.manifestUrl));
+      const mf = await ensureManifest(dh.id);
+      if (!mf) continue;
+      for (const list of [mf.pranchas, mf.cadernos, mf.suportes, mf.cadernosSuporte]) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          if (item?.file) urls.add(toAbsUrl(item.file));
+        }
+      }
+    }
+    return Array.from(urls);
+  }
+
+  function updateOfflineCacheBtnUi() {
+    const btn = $('pvOfflineCacheBtn');
+    if (!btn) return;
+    const { cached, total, downloading } = offlineCacheState;
+    const online = navigator.onLine !== false;
+    if (downloading) {
+      btn.textContent = `⏳ Baixando offline (${cached}/${total})…`;
+      btn.title = 'Baixando pranchas, cadernos e plantas 3D para uso sem internet';
+      btn.disabled = true;
+      return;
+    }
+    btn.disabled = false;
+    if (total > 0 && cached >= total) {
+      btn.textContent = online ? `✅ Offline (${cached}/${total})` : `📴 Offline (${cached}/${total})`;
+      btn.title = 'Todas as pranchas, cadernos e plantas 3D estão salvos para abrir, pesquisar e marcar sem internet.';
+    } else if (!online) {
+      btn.textContent = `📴 Offline (${cached}/${total || '?'})`;
+      btn.title = `${cached} de ${total} arquivos salvos neste aparelho. Conecte-se à internet para baixar o restante.`;
+    } else {
+      btn.textContent = total > 0 ? `⬇️ Salvar Offline (${cached}/${total})` : '⬇️ Salvar Offline';
+      btn.title = 'Baixar todas as pranchas e cadernos para abrir, pesquisar e marcar sem internet.';
+    }
+  }
+
+  async function refreshOfflineCacheStatus() {
+    const cache = await openProjectsCache();
+    if (!cache) return offlineCacheState;
+    const urls = await collectAllProjectAssetUrls();
+    let cachedCount = 0;
+    for (const u of urls) {
+      const hit = await cache.match(u, { ignoreSearch: true }) || await caches.match(u, { ignoreSearch: true });
+      if (hit) cachedCount++;
+    }
+    offlineCacheState.cached = cachedCount;
+    offlineCacheState.total = urls.length;
+    updateOfflineCacheBtnUi();
+    return offlineCacheState;
+  }
+
+  async function precacheAllProjectsOffline({ silent = false } = {}) {
+    if (activeOfflinePrecachePromise) return activeOfflinePrecachePromise;
+    if (navigator.onLine === false) {
+      await refreshOfflineCacheStatus();
+      if (!silent && typeof toast === 'function') {
+        toast(`Sem internet. ${offlineCacheState.cached} de ${offlineCacheState.total} arquivos de projeto já estão prontos offline.`, true);
+      }
+      return offlineCacheState;
+    }
+    activeOfflinePrecachePromise = (async () => {
+      const cache = await openProjectsCache();
+      if (!cache) return offlineCacheState;
+      const urls = await collectAllProjectAssetUrls();
+      offlineCacheState.total = urls.length;
+      offlineCacheState.downloading = true;
+      let cachedCount = 0;
+      const missing = [];
+      for (const u of urls) {
+        const hit = await cache.match(u, { ignoreSearch: true });
+        if (hit) cachedCount++;
+        else missing.push(u);
+      }
+      offlineCacheState.cached = cachedCount;
+      updateOfflineCacheBtnUi();
+
+      // Garante também o pdf.js e o worker no cache de shell/projetos
+      if (typeof caches !== 'undefined') {
+        for (const libUrl of [PDFJS_CDN, PDFJS_WORKER]) {
+          try {
+            const hit = await caches.match(libUrl);
+            if (!hit) {
+              const r = await fetch(libUrl);
+              if (r && (r.status === 200 || r.type === 'opaque')) await cache.put(libUrl, r);
+            }
+          } catch (_) { }
+        }
+      }
+
+      for (const u of missing) {
+        if (navigator.onLine === false) break;
+        try {
+          const resp = await fetch(u);
+          if (resp && resp.status === 200) {
+            await cache.put(u, resp);
+            cachedCount++;
+            offlineCacheState.cached = cachedCount;
+            updateOfflineCacheBtnUi();
+          }
+        } catch (err) {
+          console.warn('ProjetosVistas: falha ao salvar arquivo offline:', u, err);
+        }
+      }
+      // Baixa também PDFs customizados / revisões salvos na nuvem para o IndexedDB local
+      for (const doc of customDocs) {
+        if (navigator.onLine === false) break;
+        if (doc && !doc.arrayBuffer && doc.storagePath) {
+          try {
+            const buf = await downloadCustomPdfFromCloud(doc);
+            if (buf) {
+              doc.arrayBuffer = buf;
+              await saveCustomDocToIdb(doc);
+            }
+          } catch (err) {
+            console.warn('ProjetosVistas: falha ao baixar PDF da nuvem para offline:', doc.code, err);
+          }
+        }
+      }
+      for (const ov of revOverrides.values()) {
+        if (navigator.onLine === false) break;
+        if (ov && !ov.arrayBuffer && ov.storagePath) {
+          try {
+            const buf = await downloadCustomPdfFromCloud(ov);
+            if (buf) {
+              ov.arrayBuffer = buf;
+              await saveCustomDocToIdb(ov);
+            }
+          } catch (err) {
+            console.warn('ProjetosVistas: falha ao baixar revisão da nuvem para offline:', ov.file, err);
+          }
+        }
+      }
+      offlineCacheState.downloading = false;
+      updateOfflineCacheBtnUi();
+      if (!silent && typeof toast === 'function') {
+        if (cachedCount >= urls.length) {
+          toast(`Projetos prontos para uso sem internet (${cachedCount}/${urls.length} arquivos salvos).`);
+        } else {
+          toast(`${cachedCount} de ${urls.length} arquivos salvos para uso offline.`, true);
+        }
+      }
+      return offlineCacheState;
+    })().finally(() => {
+      offlineCacheState.downloading = false;
+      activeOfflinePrecachePromise = null;
+      updateOfflineCacheBtnUi();
+    });
+    return activeOfflinePrecachePromise;
+  }
+
   /* ================= Carregamento de pdf.js e Catálogo ================= */
   function loadScript(src) {
     return new Promise((resolve, reject) => {
@@ -881,15 +1705,22 @@
       const r = await fetch(CATALOG_URL, { cache: 'no-cache' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       catalog = await r.json();
+      safeLocalSet(CATALOG_CACHE_KEY, JSON.stringify(catalog));
     } catch (e) {
-      console.warn('ProjetosVistas: falha ao carregar catalog.json', e);
-      catalog = {
-        version: 1,
-        dhs: [
-          { id: 'dh-04', dhCode: 'DH 04', label: 'DH 04 — Setor 04', manifestUrl: './assets/projetos/dh-04/manifest.json', planta3dId: null },
-          { id: 'dh-07', dhCode: 'DH 07', label: 'DH 07 — Maquete 3D', manifestUrl: null, planta3dId: 'dh-07' }
-        ]
-      };
+      console.warn('ProjetosVistas: usando catálogo offline de backup', e);
+      try {
+        const cached = localStorage.getItem(CATALOG_CACHE_KEY);
+        if (cached) catalog = JSON.parse(cached);
+      } catch (_) { }
+      if (!catalog) {
+        catalog = {
+          version: 1,
+          dhs: [
+            { id: 'dh-04', dhCode: 'DH 04', label: 'DH 04 — Setor 04', manifestUrl: './assets/projetos/dh-04/manifest.json', planta3dId: null },
+            { id: 'dh-07', dhCode: 'DH 07', label: 'DH 07 — Maquete 3D', manifestUrl: null, planta3dId: 'dh-07' }
+          ]
+        };
+      }
     }
     return catalog;
   }
@@ -903,9 +1734,29 @@
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const data = await r.json();
       manifests.set(dhId, data);
+      safeLocalSet(MANIFEST_CACHE_PREFIX + dhId, JSON.stringify(data));
       return data;
     } catch (e) {
-      console.warn('ProjetosVistas: falha ao carregar manifesto de', dhId, e);
+      console.warn('ProjetosVistas: tentando manifesto offline de', dhId, e);
+      try {
+        const cached = localStorage.getItem(MANIFEST_CACHE_PREFIX + dhId);
+        if (cached) {
+          const data = JSON.parse(cached);
+          manifests.set(dhId, data);
+          return data;
+        }
+      } catch (_) { }
+      try {
+        const cache = await openProjectsCache();
+        const absUrl = toAbsUrl(entry.manifestUrl);
+        const hit = (cache && await cache.match(absUrl, { ignoreSearch: true })) || (typeof caches !== 'undefined' && await caches.match(absUrl, { ignoreSearch: true }));
+        if (hit) {
+          const data = await hit.json();
+          manifests.set(dhId, data);
+          safeLocalSet(MANIFEST_CACHE_PREFIX + dhId, JSON.stringify(data));
+          return data;
+        }
+      } catch (_) { }
       return null;
     }
   }
@@ -943,8 +1794,7 @@
 
     try {
       const pdfjs = await ensurePdfJs();
-      const src = prancha.arrayBuffer ? { data: prancha.arrayBuffer.slice(0) } : prancha.file;
-      const doc = await pdfjs.getDocument(src).promise;
+      const doc = await loadPdfDocument(pdfjs, prancha);
       if (token !== pranchaRenderToken) return;
 
       pranchaPdfDoc = doc;
@@ -1034,18 +1884,25 @@
     await page.render({ canvasContext: ctx, viewport: vp }).promise;
     if (token !== pranchaRenderToken) return;
 
-    // Extrai todos os textos vetoriais da prancha e identifica TAGs de spool automaticamente
-    const textContent = await page.getTextContent();
+    // Extrai todos os textos vetoriais e anotações AutoCAD SHX da prancha para identificar TAGs automaticamente
+    const [textContent, annotations] = await Promise.all([
+      page.getTextContent(),
+      page.getAnnotations().catch(() => [])
+    ]);
     if (token !== pranchaRenderToken) return;
 
-    extractTagsAndHeadingsFromText(textContent, vp, prancha);
+    extractTagsAndHeadingsFromText(textContent, vp, prancha, annotations);
     renderPranchaHotspots();
     renderPranchaMarkups();
     renderPranchaTagsPanel();
     ensurePranchaCadernosScanned();
     fitPranchaToViewport();
 
-    setStatusMsg(`${prancha.code} · ${pranchaTags.length} TAGs · 🔵 Azul = Instalado Hoje · 🟢 Verde = Instalado Anterior · Use 🖍️ Marcar Tubo ou ⬜ Cavalete para pintar trechos.`);
+    if (pranchaTags.length === 0) {
+      setStatusMsg(`⚠️ ${prancha.code}: nenhuma TAG selecionável detectada no PDF (texto vetorizado/SHX ou sem camada de texto). Use 🖍️ Marcar Tubo para pintar os trechos.`);
+    } else {
+      setStatusMsg(`${prancha.code} · ${pranchaTags.length} TAGs · 🔵 Azul = Instalado Hoje · 🟢 Verde = Instalado Anterior · Use 🖍️ Marcar Tubo ou ⬜ Cavalete para pintar trechos.`);
+    }
   }
 
   function clearHiResOverlay() {
@@ -1061,12 +1918,13 @@
   function scheduleHiResViewportRender() {
     clearHiResOverlay();
     if (!pranchaPdfPage || !isSheet2dMode()) return;
-    // Só precisa do overlay HD quando o zoom ultrapassa a resolução do canvas base
-    if (pranchaZoom <= 0.95) return;
+    // Renderiza overlay vetorial HD sempre que o zoom ultrapassar a nitidez real do canvas base (considerando DPR do tablet)
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (pranchaZoom * dpr <= 1.05) return;
     hiResTimer = setTimeout(() => {
       hiResTimer = null;
       renderHiResViewportTile();
-    }, 150);
+    }, 160);
   }
 
   async function renderHiResViewportTile() {
@@ -1126,24 +1984,37 @@
     return m ? `${m[1]}-${m[2]}` : up;
   }
 
-  function extractTagsAndHeadingsFromText(textContent, vp, prancha) {
+  function extractTagsAndHeadingsFromText(textContent, vp, prancha, annotations = []) {
     pranchaTags = [];
     pranchaTextItems = [];
     const seenPositions = [];
     const supportMode = isSupportMode();
+    const VALVE_TAG_RE = /\b(?:VBO|VEF|VBL|VRE|VGV|VGL|VRT|VMO|VPC|VPR|VAG)-[A-Z0-9]+(?:[.-][A-Z0-9]+)+\b/gi;
+    const valveTags = [];
+    const seenValves = [];
 
-    const ranges = Array.isArray(prancha?.tagRanges) ? prancha.tagRanges : null;
+    const ranges = (Array.isArray(prancha?.tagRanges) && !revOverrides.has(String(prancha?.id || ''))) ? prancha.tagRanges : null;
+    const knownSpoolTags = new Set(
+      (typeof spoolDb !== 'undefined' && Array.isArray(spoolDb) ? spoolDb : [])
+        .map(s => normalizeTag(s?.number))
+        .filter(Boolean)
+    );
     const isLikelySpoolTag = (txt) => {
       if (!/^\d{4}$/.test(txt)) return false;
       const n = parseInt(txt, 10);
-      // Ignora anos comuns de legenda (2020..2030) e escalas/cotas improváveis quando fora das faixas
+      // Ignora anos comuns de legenda (2020..2035) e códigos de carimbo
       if (n >= 2020 && n <= 2035) return false;
+      if (txt === '9900' || txt === '3931') return false;
       if (ranges && ranges.length) {
         return ranges.some(([min, max]) => n >= min && n <= max);
       }
+      if (knownSpoolTags.has(txt)) return true;
       return n >= 100 && n <= 9999;
     };
 
+    // Constrói lista normalizada de caixas de texto e mescla fragmentos adjacentes
+    // (AutoCAD/Revit frequentemente exporta TAGs como caracteres separados: "8","0","2","5" ou "80","25")
+    const rawBoxes = [];
     for (const item of textContent.items || []) {
       const raw = String(item.str || '').trim();
       if (!raw) continue;
@@ -1154,7 +2025,7 @@
       const bx = tx[0] / runLen, by = tx[1] / runLen;
       const ax = tx[2] / ascLen, ay = tx[3] / ascLen;
       const fontH = ascLen;
-      const wPx = Math.max(fontH * 1.6, (item.width || 10) * (vp.scale || 1));
+      const wPx = Math.max(fontH * Math.min(1.6, Math.max(0.55, raw.length * 0.55)), (item.width || 6) * (vp.scale || 1));
       const isVertical = Math.abs(by) > Math.abs(bx);
 
       const x0 = tx[4], y0 = tx[5];
@@ -1163,7 +2034,78 @@
       const x3 = x1 + ax * fontH, y3 = y1 + ay * fontH;
       const minX = Math.min(x0, x1, x2, x3), maxX = Math.max(x0, x1, x2, x3);
       const minY = Math.min(y0, y1, y2, y3), maxY = Math.max(y0, y1, y2, y3);
+      rawBoxes.push({ raw, minX, maxX, minY, maxY, fontH, isVertical });
+    }
 
+    // Inclui textos de anotações PDF (AutoCAD SHX Text exportado com PDFSHX=1)
+    for (const annot of (Array.isArray(annotations) ? annotations : [])) {
+      const raw = String(annot?.contentsObj?.str ?? annot?.contents ?? annot?.fieldValue ?? '').trim();
+      if (!raw || !Array.isArray(annot?.rect) || annot.rect.length !== 4) continue;
+      let rect;
+      try {
+        rect = vp.convertToViewportRectangle(annot.rect);
+      } catch (_) {
+        continue;
+      }
+      if (!Array.isArray(rect) || rect.length !== 4) continue;
+      const minX = Math.min(rect[0], rect[2]);
+      const maxX = Math.max(rect[0], rect[2]);
+      const minY = Math.min(rect[1], rect[3]);
+      const maxY = Math.max(rect[1], rect[3]);
+      const bw = Math.max(2, maxX - minX);
+      const bh = Math.max(2, maxY - minY);
+      const isVertical = bh > bw * 1.4;
+      const fontH = Math.max(4, Math.min(bw, bh));
+      rawBoxes.push({ raw, minX, maxX, minY, maxY, fontH, isVertical });
+    }
+
+    // Mescla fragmentos curtos adjacentes na mesma linha (horizontal) ou coluna (vertical)
+    const mergedBoxes = [];
+    const fragCandidates = rawBoxes.filter(b => b.raw.length <= 4 && /^[A-Za-z0-9\-/]+$/.test(b.raw));
+    const mergeGroup = (list, vertical) => {
+      const sorted = list.slice().sort((a, b) => vertical
+        ? (Math.round(((a.minX + a.maxX) * 0.5) / Math.max(3, a.fontH * 0.7)) - Math.round(((b.minX + b.maxX) * 0.5) / Math.max(3, b.fontH * 0.7))) || (a.minY - b.minY)
+        : (Math.round(((a.minY + a.maxY) * 0.5) / Math.max(3, a.fontH * 0.7)) - Math.round(((b.minY + b.maxY) * 0.5) / Math.max(3, b.fontH * 0.7))) || (a.minX - b.minX)
+      );
+      let cur = null;
+      const flush = () => {
+        if (cur && cur.parts > 1 && cur.raw.length >= 4 && cur.raw.length <= 12) {
+          mergedBoxes.push(cur);
+        }
+        cur = null;
+      };
+      for (const b of sorted) {
+        if (!cur) {
+          cur = { ...b, parts: 1 };
+          continue;
+        }
+        const fh = Math.max(cur.fontH, b.fontH, 4);
+        const aligned = vertical
+          ? Math.abs(((cur.minX + cur.maxX) * 0.5) - ((b.minX + b.maxX) * 0.5)) <= fh * 0.75
+          : Math.abs(((cur.minY + cur.maxY) * 0.5) - ((b.minY + b.maxY) * 0.5)) <= fh * 0.75;
+        const gap = vertical ? (b.minY - cur.maxY) : (b.minX - cur.maxX);
+        if (aligned && gap >= -fh * 0.6 && gap <= fh * 0.95 && (cur.raw.length + b.raw.length) <= 12) {
+          cur.raw += b.raw;
+          cur.minX = Math.min(cur.minX, b.minX);
+          cur.maxX = Math.max(cur.maxX, b.maxX);
+          cur.minY = Math.min(cur.minY, b.minY);
+          cur.maxY = Math.max(cur.maxY, b.maxY);
+          cur.fontH = fh;
+          cur.parts++;
+        } else {
+          flush();
+          cur = { ...b, parts: 1 };
+        }
+      }
+      flush();
+    };
+    mergeGroup(fragCandidates.filter(b => !b.isVertical), false);
+    mergeGroup(fragCandidates.filter(b => b.isVertical), true);
+
+    const allBoxes = rawBoxes.concat(mergedBoxes);
+
+    for (const box of allBoxes) {
+      const { raw, minX, maxX, minY, maxY, isVertical } = box;
       const xPct = ((minX + maxX) * 0.5) / vp.width;
       const yPct = ((minY + maxY) * 0.5) / vp.height;
       const wPct = Math.max(0.004, Math.min(0.08, ((maxX - minX) * 1.15) / vp.width));
@@ -1175,7 +2117,7 @@
       if (xPct > 0.80 && yPct > 0.84) continue;
 
       // Guarda títulos de vistas para busca inteligente de Cortes/Shafts/Fechamentos (fora do carimbo)
-      if (raw.length >= 3 && /(CORTE|SHAFT|BY\s*PASS|FAN\s*WALL|CRAH|CDU|PLANTA|FECHAMENTO|CORREDOR|SUPER\s*CORE|CAG|ANEL)/i.test(raw)) {
+      if (!box.parts && raw.length >= 3 && /(CORTE|SHAFT|BY\s*PASS|FAN\s*WALL|CRAH|CDU|PLANTA|FECHAMENTO|CORREDOR|SUPER\s*CORE|CAG|ANEL)/i.test(raw)) {
         pranchaTextItems.push({ str: raw.toUpperCase(), xPct, yPct });
       }
 
@@ -1205,11 +2147,37 @@
         continue;
       }
 
-      // Modo Tubos/Spools: detecta TAGs de 4 dígitos (ignorando cotas com vírgula/ponto como 5,183 ou 1.900)
+      // Modo Tubos/Spools: coleta também TAGs de válvulas (VBO-..., VEF-...) para plantas executivas sem spool
+      const vMatches = raw.match(VALVE_TAG_RE);
+      if (vMatches && vMatches.length) {
+        vMatches.forEach((vm, vIdx) => {
+          const vCode = vm.toUpperCase();
+          const segW = isVertical ? wPct : (wPct / Math.max(1, vMatches.length));
+          const segH = isVertical ? (hPct / Math.max(1, vMatches.length)) : hPct;
+          const tokXPct = (!isVertical && vMatches.length > 1) ? Math.min(0.99, xPct - wPct * 0.5 + segW * (vIdx + 0.5)) : xPct;
+          const tokYPct = (isVertical && vMatches.length > 1) ? Math.min(0.99, yPct - hPct * 0.5 + segH * (vIdx + 0.5)) : yPct;
+          const dup = seenValves.some(p => p.tag === vCode && Math.hypot(p.xPct - tokXPct, p.yPct - tokYPct) < 0.008);
+          if (dup) return;
+          seenValves.push({ tag: vCode, xPct: tokXPct, yPct: tokYPct });
+          valveTags.push({
+            tag: vCode,
+            baseTag: vCode,
+            isValve: true,
+            xPct: tokXPct,
+            yPct: tokYPct,
+            wPct: Math.max(0.006, segW),
+            hPct: Math.max(0.004, segH),
+            raw
+          });
+        });
+      }
+
+      // Modo Tubos/Spools: detecta TAGs de 4 dígitos (aceita também SP-8025, 8025-1, 8025A; ignora cotas decimais como 5,183 ou 1.900)
       const tokens = raw.split(/\s+/);
       tokens.forEach((tok, idx) => {
         if (/[.,]/.test(tok)) return;
-        const clean = tok.replace(/[^0-9]/g, '');
+        const m4 = tok.match(/^(?:SP[-_]?|S[-_]?)?(\d{4})(?:[-/][0-9A-Za-z]{1,2}|[A-Za-z])?$/i);
+        const clean = m4 ? m4[1] : tok.replace(/[^0-9]/g, '');
         if (!isLikelySpoolTag(clean)) return;
         const tokW = wPct / Math.max(1, tokens.length);
         const tokXPct = tokens.length > 1 ? Math.min(0.99, xPct - wPct * 0.5 + tokW * (idx + 0.5)) : xPct;
@@ -1229,6 +2197,11 @@
       });
     }
 
+    // Em plantas executivas (DE-TUB) ou pranchas sem números de spool, usa as TAGs de válvulas (VBO/VEF...) detectadas
+    if (!supportMode && valveTags.length && (pranchaTags.length === 0 || /^DE-TUB/i.test(String(prancha?.code || '')))) {
+      pranchaTags = valveTags;
+    }
+
     // Em Pranchas de Suportes, o mesmo tipo (ex.: ST-0012) repete várias vezes -> numera cada suporte individualmente (#1, #2, #3...)
     // para que você consiga marcar CADA suporte individualmente na prancha!
     if (supportMode && pranchaTags.length) {
@@ -1245,6 +2218,22 @@
         }
       });
     }
+
+    // Restaura TAGs marcadas manualmente nesta prancha (útil para PDFs com texto 100% vetorizado/SHX sem anotações)
+    const pKey = getActivePranchaKey();
+    Object.values(markupsMap || {}).forEach(m => {
+      if (!m || m.deleted || m.kind !== 'tag-pin' || m.pranchaKey !== pKey || !m.tag) return;
+      pranchaTags.push({
+        tag: m.tag,
+        baseTag: m.tag,
+        xPct: m.xPct,
+        yPct: m.yPct,
+        wPct: m.wPct || 0.022,
+        hPct: m.hPct || 0.014,
+        raw: m.tag,
+        isManualPin: true
+      });
+    });
   }
 
   function renderPranchaHotspots() {
@@ -1304,6 +2293,498 @@
     showTagInspectorCard(tag, areaName);
   }
 
+  function parseMmNumber(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    let cleaned = s;
+    if (/^\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+      cleaned = cleaned.replace(/,/g, '');
+    } else if (/^\d{1,3}(?:\.\d{3})+$/.test(cleaned)) {
+      cleaned = cleaned.replace(/\./g, '');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
+    const n = parseFloat(cleaned);
+    return (Number.isFinite(n) && n > 0 && n < 50000) ? Math.round(n) : null;
+  }
+
+  function formatMmBr(mm) {
+    const n = Number(mm);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    return Math.round(n).toLocaleString('pt-BR');
+  }
+
+  function normalizeDiamToken(raw) {
+    return String(raw || '')
+      .replace(/\s+/g, ' ')
+      .replace(/(?:''|”|″|POL\.?)/gi, '"')
+      .trim()
+      .replace(/([^"])$/, '$1"');
+  }
+
+  function parseSpoolTableRowsFromPage(visualRows, fullText) {
+    const hits = [];
+    const pageHasRanhur = /TABELA\s+DE\s+TUBOS\s+RANHURAD|TUBOS\s+RANHURADOS/i.test(fullText);
+    const hasTableHeader = (visualRows || []).some(r =>
+      /\bTAG\b/i.test(r) && /(?:DI[ÂA]METRO|DESCRI[CÇ][AÃ]O|AMBIENTE|SETOR|QTD|COMPR)/i.test(r)
+    );
+    const strictRowRe = /^(.*?)\b(\d{3,5})\s+(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(?:"|''|”|″|POL\.?)\s+([\d.,]+)\s+(\d{1,4})\s+(TUBO.+)$/i;
+    const flexRowRe = /^(.*?)\b(\d{4})\b\s+(\d+(?:\s+\d+\/\d+|\s*\/\s*\d+|\.\d+)?\s*(?:"|''|”|″|POL\.?)|DN\s*\d{2,3})\s*(.*)$/i;
+
+    for (const row of (visualRows || [])) {
+      if (/\bTAG\b.*\bDI[ÂA]METRO\b/i.test(row)) continue;
+      const m = row.match(strictRowRe);
+      if (m) {
+        const tag = normalizeTag(m[2]);
+        const nTag = parseInt(tag, 10);
+        if (!pageHasRanhur && nTag >= 2020 && nTag <= 2035) continue;
+        const diameter = normalizeDiamToken(m[3]);
+        const lengthMm = parseMmNumber(m[4]);
+        const qty = parseInt(m[5], 10) || 1;
+        const material = m[6].replace(/\s+/g, ' ').trim();
+        const lengthMeters = lengthMm ? +(lengthMm / 1000).toFixed(2) : null;
+        const prefix = m[1].replace(/\s+/g, ' ').trim();
+        const ambiente = prefix
+          .replace(/^(?:SETOR\s*\d+|GERAL|DH\s*\d+)\s*/i, '')
+          .replace(/\s*-\s*SETOR\s*\d+\s*$/i, '')
+          .trim();
+        const extremidades = pageHasRanhur
+          ? 'Ranhurado'
+          : (/PONTA\s*RETA/i.test(material) ? 'Ponta Reta' : (/BISEL/i.test(material) ? 'Bisel' : (/ROSC/i.test(material) ? 'Rosqueado' : '')));
+
+        hits.push({
+          tag,
+          diameter,
+          lengthMm,
+          lengthMeters,
+          qty,
+          extremidades,
+          material,
+          tubes: [{ diameter, lengthMm, extremidades, material }],
+          connections: [],
+          ambiente,
+          source: 'table',
+          priority: 50
+        });
+        continue;
+      }
+
+      // Fallback flexível de linha de tabela (aceita DN, sem QTD ou sem prefixo TUBO)
+      const fm = row.match(flexRowRe);
+      if (!fm) continue;
+      const tag = normalizeTag(fm[2]);
+      const nTag = parseInt(tag, 10);
+      if ((nTag >= 2020 && nTag <= 2035) || tag === '9900' || tag === '3931') continue;
+      if (!hasTableHeader && !pageHasRanhur && !/(?:TUBO|ASTM|SCH|PONTA|CURVA|REDU|CHILLER|CORREDOR|GERADOR|FAN\s*WALL|SUPER\s*CORE|RAG|AAG)/i.test(row)) {
+        continue;
+      }
+      const rawDiam = fm[3].trim();
+      const diameter = /^DN\s*\d+/i.test(rawDiam) ? rawDiam.toUpperCase().replace(/\s+/g, ' ') : normalizeDiamToken(rawDiam);
+      const tail = (fm[4] || '').trim();
+      let lengthMm = null;
+      let qty = 1;
+      let material = tail;
+      const lqM = tail.match(/^(\d{1,3}(?:[.,]\d{3})|\d{2,5})\s+(\d{1,3})\b\s*(.*)$/);
+      if (lqM) {
+        lengthMm = parseMmNumber(lqM[1]);
+        qty = parseInt(lqM[2], 10) || 1;
+        material = (lqM[3] || '').trim();
+      } else {
+        const lOnly = tail.match(/^(\d{1,3}(?:[.,]\d{3})|\d{2,5})\b\s*(.*)$/);
+        if (lOnly) {
+          lengthMm = parseMmNumber(lOnly[1]);
+          material = (lOnly[2] || '').trim();
+        }
+      }
+      const prefix = fm[1].replace(/\s+/g, ' ').trim();
+      const ambiente = prefix
+        .replace(/^(?:SETOR\s*\d+|GERAL|DH\s*\d+)\s*/i, '')
+        .replace(/\s*-\s*SETOR\s*\d+\s*$/i, '')
+        .trim();
+      const extremidades = pageHasRanhur
+        ? 'Ranhurado'
+        : (/PONTA\s*RETA/i.test(material) ? 'Ponta Reta' : (/BISEL/i.test(material) ? 'Bisel' : (/ROSC/i.test(material) ? 'Rosqueado' : '')));
+
+      hits.push({
+        tag,
+        diameter,
+        lengthMm,
+        lengthMeters: lengthMm ? +(lengthMm / 1000).toFixed(2) : null,
+        qty,
+        extremidades,
+        material,
+        tubes: [{ diameter, lengthMm, extremidades, material }],
+        connections: [],
+        ambiente,
+        source: 'table',
+        priority: 45
+      });
+    }
+    return hits;
+  }
+
+  function parseIndividualSpoolFromPage(visualRows, fullText) {
+    const rows = Array.isArray(visualRows) ? visualRows : [];
+    const clean = String(fullText || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+
+    // 1) Identifica a TAG do spool nesta ficha individual
+    let tag = '';
+    const mHeader = clean.match(/\b(\d{3,5})\s*[_-]\s*(?:TUBOS|CONEX[ÕO]ES)\s+DOS\s+SPOOLS/i);
+    if (mHeader) {
+      tag = normalizeTag(mHeader[1]);
+    }
+    if (!tag) {
+      const mSpoolNo = clean.match(/(?:SPOOL\s*(?:N[oº°]?\.?|#)?|TAG)\s*[:\-]?\s*(\d{3,5})\b/i);
+      if (mSpoolNo) tag = normalizeTag(mSpoolNo[1]);
+    }
+    if (!tag) {
+      for (let i = 0; i < rows.length; i++) {
+        if (/SPOOL\s*No\.?\s*:?/i.test(rows[i])) {
+          const sameLine = rows[i].match(/SPOOL\s*No\.?\s*:?\s*(\d{3,5})\b/i);
+          if (sameLine) { tag = normalizeTag(sameLine[1]); break; }
+          for (let j = i + 1; j <= Math.min(rows.length - 1, i + 3); j++) {
+            const nextM = rows[j].match(/\b(\d{3,5})\b/);
+            if (nextM) {
+              const n = parseInt(nextM[1], 10);
+              if (!(n >= 2020 && n <= 2035) && nextM[1] !== '9900' && nextM[1] !== '3931' && nextM[1] !== '02731') {
+                tag = normalizeTag(nextM[1]);
+                break;
+              }
+            }
+          }
+          if (tag) break;
+        }
+      }
+    }
+    if (!tag) return null;
+
+    // 2) Localiza blocos visuais de TUBOS e CONEXÕES
+    const tubHeaderIdx = rows.findIndex(r => /TUBOS\s+DOS\s+SPOOLS/i.test(r));
+    const conHeaderIdx = rows.findIndex(r => /CONEX[ÕO]ES\s+DOS\s+SPOOLS/i.test(r));
+    const isFooterRow = (r) => /^(?:HEATING|COOLING|Obra:|Rua:|Cep:|Tel\.|Email:|ISO\s*A4|SPOOL\s*No)/i.test(r.trim());
+    const isColHeaderRow = (r) => /Item\s*No\.?/i.test(r) && /Descri[çc][ãa]o/i.test(r);
+
+    const tubes = [];
+    if (tubHeaderIdx >= 0) {
+      const tubEnd = conHeaderIdx > tubHeaderIdx ? conHeaderIdx : rows.length;
+      const tubRowRe = /^(?:0?\d{1,2}\s+)?(.+?)\s+(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(?:"|''|”|″|POL\.?)\s+([\d.,]+)(?:\s+\(?([A-ZÀ-Úa-zà-ú0-9\/\-\s]+?)\)?)?$/i;
+      for (let i = tubHeaderIdx + 1; i < tubEnd; i++) {
+        const r = rows[i].trim();
+        if (!r || isColHeaderRow(r)) continue;
+        if (isFooterRow(r)) break;
+        const tm = r.match(tubRowRe);
+        if (tm) {
+          const mat = tm[1].replace(/\s+/g, ' ').trim();
+          const diam = normalizeDiamToken(tm[2]);
+          const lenMm = parseMmNumber(tm[3]);
+          const ext = (tm[4] || '').replace(/[()]/g, '').replace(/\s+/g, ' ').trim();
+          tubes.push({ diameter: diam, lengthMm: lenMm, extremidades: ext, material: mat });
+        }
+      }
+    }
+
+    const connections = [];
+    if (conHeaderIdx >= 0) {
+      const conEnd = tubHeaderIdx > conHeaderIdx ? tubHeaderIdx : rows.length;
+      for (let i = conHeaderIdx + 1; i < conEnd; i++) {
+        const r = rows[i].trim();
+        if (!r || isColHeaderRow(r)) continue;
+        if (isFooterRow(r)) break;
+        if (!/^\d{1,2}\s+/.test(r)) continue;
+        let body = r.replace(/^\d{1,2}\s+/, '').trim();
+        let qtyStr = '';
+        const qM = body.match(/\s+(\d{1,3})$/);
+        if (qM) {
+          qtyStr = qM[1];
+          body = body.slice(0, qM.index).trim();
+        }
+        const diams = [];
+        body = body.replace(/(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(?:"|''|”|″)/g, (_, d) => {
+          diams.push(normalizeDiamToken(d));
+          return '';
+        }).replace(/\s+/g, ' ').trim();
+        const descClean = body.replace(/^HC_/i, '').replace(/\s+/g, ' ').trim();
+        const diamLabel = diams.length ? ` (${diams.join(' × ')})` : '';
+        const qtyPrefix = qtyStr ? `${qtyStr}× ` : '';
+        const formatted = `${qtyPrefix}${descClean}${diamLabel}`.trim();
+        if (formatted && !connections.includes(formatted) && connections.length < 8) {
+          connections.push(formatted);
+        }
+      }
+    }
+
+    // Fallback se a tabela de tubos não casou por linha visual
+    if (!tubes.length) {
+      const tubIdx = clean.search(/TUBOS\s+DOS\s+SPOOLS/i);
+      const conIdx = clean.search(/CONEX[ÕO]ES\s+DOS\s+SPOOLS/i);
+      const tubBlock = tubIdx >= 0
+        ? clean.slice(tubIdx, conIdx > tubIdx ? conIdx : Math.min(clean.length, tubIdx + 550))
+        : clean;
+      const fallbackM = tubBlock.match(/(TUBO[^"]*?)\s+(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(?:"|''|”|″|POL\.?)\s+([\d.,]+)(?:\s+\(?([A-ZÀ-Úa-zà-ú0-9\/\-]+)\)?)?/i);
+      if (fallbackM) {
+        tubes.push({
+          material: fallbackM[1].trim(),
+          diameter: normalizeDiamToken(fallbackM[2]),
+          lengthMm: parseMmNumber(fallbackM[3]),
+          extremidades: (fallbackM[4] || '').replace(/[()]/g, '').trim()
+        });
+      } else {
+        const dM = tubBlock.match(/(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(?:"|''|”|″|POL\.?)\s+([\d.,]{2,6})\b/i);
+        if (dM) {
+          tubes.push({
+            material: '',
+            diameter: normalizeDiamToken(dM[1]),
+            lengthMm: parseMmNumber(dM[2]),
+            extremidades: ''
+          });
+        }
+      }
+    }
+
+    if (!tubes.length && !connections.length) return null;
+
+    // Resumo principal: maior diâmetro + soma dos comprimentos
+    const sortedTubes = [...tubes].sort((a, b) => {
+      const da = parseDiameterInches(a.diameter) || 0;
+      const db = parseDiameterInches(b.diameter) || 0;
+      if (db !== da) return db - da;
+      return (b.lengthMm || 0) - (a.lengthMm || 0);
+    });
+    const mainTube = sortedTubes[0] || {};
+    const uniqDiams = Array.from(new Set(sortedTubes.map(t => t.diameter).filter(Boolean)));
+    const diameter = uniqDiams.length > 1 ? uniqDiams.join(' / ') : (mainTube.diameter || '');
+    const totalLengthMm = tubes.reduce((sum, t) => sum + (t.lengthMm || 0), 0) || null;
+    const lengthMeters = totalLengthMm ? +(totalLengthMm / 1000).toFixed(2) : null;
+    const uniqExts = Array.from(new Set(tubes.map(t => t.extremidades).filter(Boolean)));
+    const extremidades = uniqExts.join(' · ');
+    const material = mainTube.material || '';
+    const typM = clean.match(/T[ÍI]PICOS\s*=\s*(\d+)/i);
+    const qty = typM ? parseInt(typM[1], 10) : null;
+
+    return {
+      tag,
+      diameter,
+      lengthMm: totalLengthMm,
+      lengthMeters,
+      qty,
+      extremidades,
+      material,
+      tubes,
+      connections,
+      ambiente: '',
+      source: 'individual',
+      priority: 100
+    };
+  }
+
+  function parseSpoolSpecsFromPageText(text, cleanTag, visualRows = null) {
+    const rows = Array.isArray(visualRows) && visualRows.length
+      ? visualRows
+      : String(text || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const indiv = parseIndividualSpoolFromPage(rows, text);
+    if (indiv && indiv.tag === cleanTag) return indiv;
+    const tableHits = parseSpoolTableRowsFromPage(rows, text);
+    const hit = tableHits.find(h => h.tag === cleanTag);
+    if (hit) return hit;
+    return null;
+  }
+
+  function mergeSpoolInfo(existing, incoming) {
+    if (!existing) return incoming;
+    if (!incoming) return existing;
+    const win = (incoming.priority || 0) >= (existing.priority || 0) ? incoming : existing;
+    const lose = win === incoming ? existing : incoming;
+    return {
+      ...lose,
+      ...win,
+      diameter: win.diameter || lose.diameter || '',
+      lengthMm: win.lengthMm || lose.lengthMm || null,
+      lengthMeters: win.lengthMeters || lose.lengthMeters || null,
+      qty: win.qty || lose.qty || null,
+      extremidades: win.extremidades || lose.extremidades || '',
+      material: win.material || lose.material || '',
+      ambiente: win.ambiente || lose.ambiente || '',
+      tubes: (Array.isArray(win.tubes) && win.tubes.length) ? win.tubes : (lose.tubes || []),
+      connections: (Array.isArray(win.connections) && win.connections.length) ? win.connections : (lose.connections || [])
+    };
+  }
+
+  async function indexSpoolCaderno(cad, existingDoc = null) {
+    if (!cad) return;
+    const revOv = revOverrides.get(String(cad.id || ''));
+    const fKey = `${cad.id}::${revOv?.updatedAt || cad.file || cad.code || ''}`;
+    if (spoolCadernoIndexedKeys.has(fKey)) return;
+
+    let pdfjs = null;
+    try { pdfjs = await ensurePdfJs(); } catch (_) { return; }
+
+    let pdfDoc = existingDoc;
+    let shouldDestroy = false;
+    if (!pdfDoc) {
+      if (!revOv?.arrayBuffer && !revOv?.storagePath && !cad.arrayBuffer && !cad.storagePath && !cad.file) return;
+      pdfDoc = await loadPdfDocument(pdfjs, cad);
+      shouldDestroy = true;
+    }
+
+    const idxKey = cad.id + '::' + cad.file;
+    let tagPageIndex = cadernoTagIndexCache.get(idxKey);
+    if (!tagPageIndex) {
+      tagPageIndex = new Map();
+      cadernoTagIndexCache.set(idxKey, tagPageIndex);
+    }
+
+    try {
+      for (let p = 1; p <= pdfDoc.numPages; p++) {
+        const page = await pdfDoc.getPage(p);
+        const tc = await page.getTextContent();
+        const items = tc.items || [];
+        const fullText = items.map(i => i.str).join(' ');
+        const visualRows = buildVisualRowsFromItems(items);
+
+        // 1) Ficha individual do Spool
+        const indiv = parseIndividualSpoolFromPage(visualRows, fullText);
+        if (indiv && indiv.tag) {
+          const info = {
+            ...indiv,
+            cadernoId: cad.id,
+            cadernoCode: cad.code,
+            dhId: cad.dhId || activeDhId,
+            page: p,
+            numPages: pdfDoc.numPages
+          };
+          spoolInfoCache.set(indiv.tag, mergeSpoolInfo(spoolInfoCache.get(indiv.tag), info));
+          tagPageIndex.set(indiv.tag, p);
+          continue;
+        }
+
+        // 2) Tabela de Tubos Ranhurados (vários spools por página)
+        const tableHits = parseSpoolTableRowsFromPage(visualRows, fullText);
+        if (tableHits.length) {
+          for (const hit of tableHits) {
+            const info = {
+              ...hit,
+              cadernoId: cad.id,
+              cadernoCode: cad.code,
+              dhId: cad.dhId || activeDhId,
+              page: p,
+              numPages: pdfDoc.numPages
+            };
+            spoolInfoCache.set(hit.tag, mergeSpoolInfo(spoolInfoCache.get(hit.tag), info));
+            if (!tagPageIndex.has(hit.tag)) tagPageIndex.set(hit.tag, p);
+          }
+          continue;
+        }
+
+        // 3) Fallback genérico: captura qualquer TAG de 4 dígitos presente na página (ignora capa/notas)
+        if (!/NOTAS\s+TUBULA|EXEMPLO.*TAG|EMISS[ÃA]O\s+INICIAL/i.test(fullText)) {
+          const rawTags = Array.from(new Set((fullText.match(/\b\d{4}\b/g) || []).filter(t => {
+            const n = parseInt(t, 10);
+            return !(n >= 2020 && n <= 2035) && t !== '9900' && t !== '3931' && t !== '2000';
+          })));
+          const dM = fullText.match(/(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(?:"|''|”|″|POL\.?)/i);
+          const lM = fullText.match(/(?:COMP\.?\s*\(?mm\)?|L\s*=)\s*:?\s*([\d.,]{2,6})\b/i);
+          for (const rt of rawTags) {
+            const tk = normalizeTag(rt);
+            if (!tagPageIndex.has(tk)) tagPageIndex.set(tk, p);
+            if (!spoolInfoCache.has(tk) && (dM || lM || rawTags.length <= 12)) {
+              const diam = dM ? normalizeDiamToken(dM[1]) : '';
+              const lenMm = lM ? parseMmNumber(lM[1]) : null;
+              const info = {
+                tag: tk,
+                diameter: diam,
+                lengthMm: lenMm,
+                lengthMeters: lenMm ? +(lenMm / 1000).toFixed(2) : null,
+                qty: null,
+                extremidades: '',
+                material: '',
+                tubes: [],
+                connections: [],
+                ambiente: '',
+                source: 'fallback',
+                priority: 15,
+                cadernoId: cad.id,
+                cadernoCode: cad.code,
+                dhId: cad.dhId || activeDhId,
+                page: p,
+                numPages: pdfDoc.numPages
+              };
+              spoolInfoCache.set(tk, mergeSpoolInfo(spoolInfoCache.get(tk), info));
+            }
+          }
+        }
+      }
+      spoolCadernoIndexedKeys.add(fKey);
+    } catch (err) {
+      console.warn('ProjetosVistas: aviso ao indexar caderno de spools', cad.code, err);
+    } finally {
+      if (shouldDestroy && pdfDoc && typeof pdfDoc.destroy === 'function') {
+        try { await pdfDoc.destroy(); } catch (_) { }
+      }
+    }
+  }
+
+  async function lookupSpoolInfoInCadernos(tag) {
+    const cleanTag = normalizeTag(tag);
+    if (!cleanTag) return null;
+    if (spoolInfoCache.has(cleanTag)) return spoolInfoCache.get(cleanTag);
+    if (spoolLookupInFlight.has(cleanTag)) return spoolLookupInFlight.get(cleanTag);
+
+    const job = (async () => {
+      const curPrancha = getPranchasList().find(p => p.id === activePranchaId) || null;
+      const ordered = getAllSpoolCadernosPrioritized(curPrancha, cleanTag);
+      if (!ordered.length) return null;
+
+      for (const cad of ordered) {
+        await indexSpoolCaderno(cad);
+        if (spoolInfoCache.has(cleanTag)) {
+          return spoolInfoCache.get(cleanTag);
+        }
+      }
+      return spoolInfoCache.get(cleanTag) || null;
+    })().finally(() => {
+      spoolLookupInFlight.delete(cleanTag);
+    });
+
+    spoolLookupInFlight.set(cleanTag, job);
+    return job;
+  }
+
+  function renderSpoolTechHtml(info, sp) {
+    if (!info) return '';
+    const diam = info.diameter || sp?.diameter || '';
+    const dimStr = info.lengthMm
+      ? `${formatMmBr(info.lengthMm)} mm (${(info.lengthMm / 1000).toFixed(2).replace('.', ',')} m)`
+      : (info.lengthMeters ? `${Number(info.lengthMeters).toFixed(2).replace('.', ',')} m` : '');
+    const cadLabel = info.cadernoCode
+      ? `${info.cadernoCode} · Pág. ${info.page}${info.numPages ? `/${info.numPages}` : ''}`
+      : '';
+    const multiTubesHtml = Array.isArray(info.tubes) && info.tubes.length > 1
+      ? info.tubes.map(t => {
+        const parts = [t.diameter, t.lengthMm ? `${formatMmBr(t.lengthMm)} mm` : '', t.extremidades ? `(${t.extremidades})` : ''].filter(Boolean);
+        return `• ${escHtml(parts.join(' · '))}`;
+      }).join('<br>')
+      : '';
+    const conHtml = Array.isArray(info.connections) && info.connections.length
+      ? info.connections.map(c => `• ${escHtml(c)}`).join('<br>')
+      : '';
+    if (!diam && !dimStr && !info.extremidades && !info.material && !conHtml && !cadLabel && !multiTubesHtml) return '';
+    return `
+      <div class="pv-sup-tech-title">📐 Especificações do Spool (Caderno)</div>
+      <dl class="pv-card-dl pv-sup-tech-dl">
+        ${diam ? `<dt>Diâmetro (Ø)</dt><dd><b>${escHtml(diam)}</b></dd>` : ''}
+        ${dimStr ? `<dt>Dimensão (L)</dt><dd><b>${escHtml(dimStr)}</b>${info.tubes?.length > 1 ? ' <span style="font-weight:500;color:#64748b;">(total)</span>' : ''}</dd>` : ''}
+        ${info.qty && info.qty > 1 ? `<dt>Qtd. Peças</dt><dd><b>${info.qty} un.</b></dd>` : ''}
+        ${info.extremidades ? `<dt>Extremidades</dt><dd>${escHtml(info.extremidades)}</dd>` : ''}
+        ${multiTubesHtml ? `<dt>Tubos (${info.tubes.length})</dt><dd>${multiTubesHtml}</dd>` : ''}
+        ${info.material ? `<dt>Material</dt><dd>${escHtml(info.material)}</dd>` : ''}
+        ${conHtml ? `<dt>Conexões</dt><dd>${conHtml}</dd>` : ''}
+        ${info.ambiente ? `<dt>Ambiente</dt><dd>${escHtml(info.ambiente)}</dd>` : ''}
+        ${cadLabel ? `<dt>Caderno</dt><dd>${escHtml(cadLabel)}</dd>` : ''}
+      </dl>
+    `;
+  }
+
   function renderSupportTechHtml(info, sp) {
     const diameter = info?.diameter || sp?.diameter || '';
     const structure = Array.isArray(info?.structure) && info.structure.length
@@ -1358,9 +2839,14 @@
       }).length
       : 0;
     const cachedSupInfo = isSup ? supportInfoCache.get(baseCode) : null;
-    const techHtml = isSup ? renderSupportTechHtml(cachedSupInfo, sp) : '';
+    const cachedSpoolInfo = !isSup ? spoolInfoCache.get(normalizeTag(tag)) : null;
+    const techHtml = isSup
+      ? renderSupportTechHtml(cachedSupInfo, sp)
+      : renderSpoolTechHtml(cachedSpoolInfo, sp);
     const hasSupportCadernos = isSup && getAllSupportCadernosPrioritized(curPrancha).length > 0;
-    const targetPage = cachedSupInfo?.page || sp?.cadernoPage || null;
+    const allSpoolCads = !isSup ? getAllSpoolCadernosPrioritized(curPrancha, tag) : [];
+    const hasSpoolCadernos = !isSup && allSpoolCads.length > 0;
+    const targetPage = cachedSupInfo?.page || cachedSpoolInfo?.page || sp?.cadernoPage || null;
     const len = !isSup && sp && typeof spoolLengthMeters === 'function' ? spoolLengthMeters(sp) : (sp?.lengthMeters || null);
     const sector = sp && typeof spoolSectorDisplayName === 'function'
       ? spoolSectorDisplayName(sp)
@@ -1374,13 +2860,18 @@
         </div>
         <button type="button" class="pv-card-x" id="pvTagCardClose" aria-label="Fechar">×</button>
       </div>
+      ${!isSup && (hasSpoolCadernos || techHtml) ? `
+        <div id="pvSpoolTechInfo" class="pv-sup-tech-box">
+          ${techHtml || `<div class="pv-sup-tech-loading">⏳ Lendo diâmetro, dimensão e conexões de ${escHtml(tag)} no caderno…</div>`}
+        </div>
+      ` : ''}
       <dl class="pv-card-dl">
         <dt>DH</dt><dd>${escHtml(dhCode)}</dd>
         ${isSup ? `<dt>Tipo no Caderno</dt><dd><b>${escHtml(baseCode)}</b> (${sameTypeCount} un. na prancha · ${sameTypeInstalled} inst.)</dd>` : ''}
         ${isSup && sp?.supportType ? `<dt>Fixação Tipo</dt><dd>${sp.supportType === 'movable' ? '↔️ Móvel' : '🔒 Fixo'}</dd>` : ''}
         <dt>Área / Setor</dt><dd>${escHtml(sector)}</dd>
-        ${!isSup && sp?.diameter ? `<dt>Diâmetro</dt><dd>${escHtml(sp.diameter)}</dd>` : ''}
-        ${len ? `<dt>Comprimento</dt><dd>${Number(len).toFixed(2)} m</dd>` : ''}
+        ${!isSup && !cachedSpoolInfo && sp?.diameter ? `<dt>Diâmetro</dt><dd>${escHtml(sp.diameter)}</dd>` : ''}
+        ${!cachedSpoolInfo && len ? `<dt>Comprimento</dt><dd>${Number(len).toFixed(2).replace('.', ',')} m</dd>` : ''}
         ${curPrancha ? `<dt>Prancha</dt><dd>${escHtml(curPrancha.code)}</dd>` : ''}
         ${sp?.statusDate ? `<dt>Atualizado</dt><dd>${escHtml(sp.statusDate)}${sp.statusBy ? ` · ${escHtml(sp.statusBy)}` : ''}</dd>` : ''}
         ${sp?.notes ? `<dt>Obs.</dt><dd>${escHtml(sp.notes)}</dd>` : ''}
@@ -1399,7 +2890,7 @@
         <button type="button" class="pv-st-btn ${sp?.status === 'not-started' ? 'active-gray' : ''}" data-pv-st="not-started">⚪ Pendente</button>
       </div>
       <div class="pv-card-actions">
-        ${(caderno || hasSupportCadernos) ? `<button type="button" class="pv-btn primary" id="pvOpenCadernoForTag">📑 Abrir Ficha no Caderno${targetPage ? ` (Pág. ${targetPage})` : ''}</button>` : ''}
+        ${(caderno || hasSupportCadernos || hasSpoolCadernos) ? `<button type="button" class="pv-btn primary" id="pvOpenCadernoForTag">📑 Abrir Ficha no Caderno${targetPage ? ` (Pág. ${targetPage})` : ''}</button>` : ''}
         ${sp ? `<button type="button" class="pv-btn" id="pvOpenSpoolModal">📝 Ficha / Obs</button>`
         : `<button type="button" class="pv-btn" id="pvRegisterTag">➕ Cadastrar no Controle</button>`}
       </div>
@@ -1423,6 +2914,32 @@
       }).catch(() => { });
     }
 
+    if (!isSup && !cachedSpoolInfo && hasSpoolCadernos) {
+      lookupSpoolInfoInCadernos(tag).then(info => {
+        if (pranchaSelectedTag !== tag || card.hidden) return;
+        const box = $('pvSpoolTechInfo');
+        const btn = $('pvOpenCadernoForTag');
+        if (info) {
+          if (sp) {
+            let changed = false;
+            if (!sp.diameter && info.diameter) { sp.diameter = info.diameter; changed = true; }
+            if (!sp.lengthMeters && info.lengthMeters) { sp.lengthMeters = info.lengthMeters; changed = true; }
+            if (changed && typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') {
+              spoolSaveAll(spoolDb);
+            }
+          }
+          if (box) box.innerHTML = renderSpoolTechHtml(info, sp) || `<div class="pv-sup-tech-loading">Localizado em ${escHtml(info.cadernoCode)} · Pág. ${info.page}.</div>`;
+          if (btn && info.page) {
+            btn.textContent = `📑 Abrir Ficha no Caderno (Pág. ${info.page})`;
+            btn.onclick = () => openCadernoAtTag(info.cadernoId, tag);
+          }
+        } else if (box && !techHtml) {
+          const cadNames = allSpoolCads.map(c => c.code).slice(0, 8).join(', ');
+          box.innerHTML = `<div class="pv-sup-tech-loading">TAG ${escHtml(tag)} não encontrada nos ${allSpoolCads.length} caderno(s) carregado(s).<br><span style="font-weight:500;opacity:.85;">Verificados: ${escHtml(cadNames)}${allSpoolCads.length > 8 ? '…' : ''}.</span><br>Suba o caderno desta revisão em <b>Subir PDF</b>.</div>`;
+        }
+      }).catch(() => { });
+    }
+
     $('pvTagCardClose').onclick = () => {
       card.hidden = true;
       pranchaSelectedTag = null;
@@ -1435,8 +2952,8 @@
       };
     });
     const openCadBtn = $('pvOpenCadernoForTag');
-    if (openCadBtn && (caderno || hasSupportCadernos)) {
-      openCadBtn.onclick = () => openCadernoAtTag(cachedSupInfo?.cadernoId || caderno?.id || null, tag);
+    if (openCadBtn && (caderno || hasSupportCadernos || hasSpoolCadernos)) {
+      openCadBtn.onclick = () => openCadernoAtTag(cachedSupInfo?.cadernoId || cachedSpoolInfo?.cadernoId || caderno?.id || null, tag);
     }
     const openModalBtn = $('pvOpenSpoolModal');
     if (openModalBtn && sp) {
@@ -1468,6 +2985,9 @@
   }
 
   /* ================= Pan, Zoom e Salto para Vistas / Cortes ================= */
+  const PRANCHA_MIN_ZOOM = 0.08;
+  const PRANCHA_MAX_ZOOM = 24;
+
   function applyPranchaTransform() {
     const stage = $('pvStage');
     if (!stage) return;
@@ -1481,10 +3001,28 @@
       hw.style.transform = tf;
       hw.style.setProperty('--pv-inv-scale', invScale.toFixed(3));
     }
+    const zText = Math.round(pranchaZoom * 100) + '%';
     const zLbl = $('pvZoomLbl');
-    if (zLbl) zLbl.textContent = Math.round(pranchaZoom * 100) + '%';
+    if (zLbl) zLbl.textContent = zText;
+    const zTouchLbl = $('pvTouchZoomLbl');
+    if (zTouchLbl) zTouchLbl.textContent = zText;
     updateMarkupPopoverPosition();
     scheduleHiResViewportRender();
+  }
+
+  function zoomPranchaAt(targetZoom, anchorX = null, anchorY = null) {
+    const vp = $('pvViewport');
+    if (!vp) return;
+    const vw = Math.max(vp.clientWidth, 100);
+    const vh = Math.max(vp.clientHeight, 100);
+    const ax = anchorX === null ? vw / 2 : anchorX;
+    const ay = anchorY === null ? vh / 2 : anchorY;
+    const newZoom = Math.max(PRANCHA_MIN_ZOOM, Math.min(PRANCHA_MAX_ZOOM, targetZoom));
+    const scaleRatio = newZoom / Math.max(pranchaZoom, 0.0001);
+    pranchaPanX = ax - (ax - pranchaPanX) * scaleRatio;
+    pranchaPanY = ay - (ay - pranchaPanY) * scaleRatio;
+    pranchaZoom = newZoom;
+    applyPranchaTransform();
   }
 
   function fitPranchaToViewport() {
@@ -1504,10 +3042,10 @@
     if (!vp || !pranchaBaseW || !pranchaBaseH) return;
     const vw = Math.max(vp.clientWidth, 200);
     const vh = Math.max(vp.clientHeight, 200);
-    const regW = Math.max(0.06, wPct) * pranchaBaseW;
-    const regH = Math.max(0.06, hPct) * pranchaBaseH;
+    const regW = Math.max(0.04, wPct) * pranchaBaseW;
+    const regH = Math.max(0.04, hPct) * pranchaBaseH;
     const z = Math.min((vw - 28) / regW, (vh - 28) / regH);
-    pranchaZoom = Math.max(0.18, Math.min(6.5, z));
+    pranchaZoom = Math.max(0.18, Math.min(14, z));
     const cx = (xPct + wPct / 2) * pranchaBaseW;
     const cy = (yPct + hPct / 2) * pranchaBaseH;
     pranchaPanX = vw / 2 - cx * pranchaZoom;
@@ -1556,7 +3094,7 @@
       return;
     }
     pranchaSelectedTag = found.tag;
-    zoomToRegionPct(Math.max(0, found.xPct - 0.08), Math.max(0, found.yPct - 0.08), 0.16, 0.16);
+    zoomToRegionPct(Math.max(0, found.xPct - 0.055), Math.max(0, found.yPct - 0.055), 0.11, 0.11);
     renderPranchaHotspots();
     renderPranchaTagsPanel();
     const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
@@ -2489,7 +4027,33 @@
   function bindViewportPanZoom() {
     const vp = $('pvViewport');
     if (!vp) return;
-    let dragging = false, startX = 0, startY = 0, origX = 0, origY = 0;
+    let dragging = false, dragMoved = false, dragCaptured = false, dragPointerId = null;
+    let startX = 0, startY = 0, origX = 0, origY = 0, downTime = 0, startedOnInteractive = false;
+    const activePointers = new Map();
+    let pinchState = null;
+    let lastTap = { time: 0, x: 0, y: 0 };
+
+    const beginPinch = () => {
+      const pts = Array.from(activePointers.values());
+      if (pts.length < 2) return;
+      const rect = vp.getBoundingClientRect();
+      pinchState = {
+        dist: Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+        midX: (pts[0].x + pts[1].x) / 2 - rect.left,
+        midY: (pts[0].y + pts[1].y) / 2 - rect.top,
+        zoom: pranchaZoom,
+        panX: pranchaPanX,
+        panY: pranchaPanY
+      };
+      dragging = false;
+      dragMoved = false;
+      dragPointerId = null;
+      vp.classList.remove('is-grabbing');
+      if (draftShape && draftShape.isDrag) {
+        draftShape = null;
+        renderPranchaMarkups();
+      }
+    };
 
     vp.addEventListener('wheel', e => {
       // Permite zoom com a bolinha do mouse sobre toda a prancha (incluindo sobre TAGs)
@@ -2500,14 +4064,13 @@
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
       const delta = e.deltaY !== 0 ? e.deltaY : e.deltaX;
-      const factor = delta < 0 ? 1.22 : 1 / 1.22;
-      const newZoom = Math.max(0.08, Math.min(12, pranchaZoom * factor));
-      const scaleRatio = newZoom / pranchaZoom;
-      pranchaPanX = mx - (mx - pranchaPanX) * scaleRatio;
-      pranchaPanY = my - (my - pranchaPanY) * scaleRatio;
-      pranchaZoom = newZoom;
-      applyPranchaTransform();
+      const factor = delta < 0 ? 1.24 : 1 / 1.24;
+      zoomPranchaAt(pranchaZoom * factor, mx, my);
     }, { passive: false, capture: true });
+
+    // Evita que o Safari (iPad) sequestre o gesto de pinça para dar zoom na interface inteira
+    vp.addEventListener('gesturestart', e => { e.preventDefault(); }, { passive: false });
+    vp.addEventListener('gesturechange', e => { e.preventDefault(); }, { passive: false });
 
     vp.addEventListener('contextmenu', e => {
       // Botão direito durante traçado de tubo com curvas -> conclui o trecho!
@@ -2522,7 +4085,15 @@
     });
 
     vp.addEventListener('pointerdown', e => {
-      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-bar, .pv-mark-bar, button.pv-card-x')) return;
+      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-bar, .pv-mark-bar, .pv-touch-zoom, .pv-edge-toggle, button.pv-card-x')) return;
+
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      // Dois dedos na tela (tablet/celular): pinça para zoom + arrastar com 2 dedos em qualquer modo!
+      if (activePointers.size >= 2) {
+        beginPinch();
+        return;
+      }
 
       // Modo Marcar Tubo: arrastar reto (de tanto a tanto) OU clicar ponto-a-ponto fazendo curvas (L/U/Z)
       if (pranchaTool === 'pipe' && e.button === 0) {
@@ -2582,21 +4153,49 @@
         return;
       }
 
-      if (e.target.closest('.pv-hotspot, [data-mk-id], button')) return;
-      if (pranchaSelectedMarkupId) {
+      if (e.target.closest('button') && !e.target.closest('.pv-hotspot')) return;
+      startedOnInteractive = Boolean(e.target.closest('.pv-hotspot, [data-mk-id]'));
+      if (!startedOnInteractive && pranchaSelectedMarkupId) {
         pranchaSelectedMarkupId = null;
         if ($('pvTagCard')) $('pvTagCard').hidden = true;
         renderPranchaMarkups();
       }
       dragging = true;
+      dragMoved = false;
+      dragCaptured = false;
+      dragPointerId = e.pointerId;
       startX = e.clientX;
       startY = e.clientY;
       origX = pranchaPanX;
       origY = pranchaPanY;
-      vp.classList.add('is-grabbing');
-      try { vp.setPointerCapture(e.pointerId); } catch (_) { }
+      downTime = Date.now();
+      if (!startedOnInteractive) {
+        vp.classList.add('is-grabbing');
+        try { vp.setPointerCapture(e.pointerId); dragCaptured = true; } catch (_) { }
+      }
     });
+
     vp.addEventListener('pointermove', e => {
+      if (activePointers.has(e.pointerId)) {
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+
+      // Pinça com 2 dedos (zoom + pan simultâneos centrados nos dedos)
+      if (pinchState && activePointers.size >= 2) {
+        const pts = Array.from(activePointers.values());
+        const rect = vp.getBoundingClientRect();
+        const curDist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const curMidX = (pts[0].x + pts[1].x) / 2 - rect.left;
+        const curMidY = (pts[0].y + pts[1].y) / 2 - rect.top;
+        const newZoom = Math.max(PRANCHA_MIN_ZOOM, Math.min(PRANCHA_MAX_ZOOM, pinchState.zoom * (curDist / pinchState.dist)));
+        const scaleRatio = newZoom / pinchState.zoom;
+        pranchaPanX = curMidX - (pinchState.midX - pinchState.panX) * scaleRatio;
+        pranchaPanY = curMidY - (pinchState.midY - pinchState.panY) * scaleRatio;
+        pranchaZoom = newZoom;
+        applyPranchaTransform();
+        return;
+      }
+
       if (draftShape) {
         const p = clientToPranchaPct(e.clientX, e.clientY);
         if (p) {
@@ -2613,12 +4212,50 @@
         }
         return;
       }
-      if (!dragging) return;
-      pranchaPanX = origX + (e.clientX - startX);
-      pranchaPanY = origY + (e.clientY - startY);
+      if (!dragging || e.pointerId !== dragPointerId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!dragMoved && Math.hypot(dx, dy) < (startedOnInteractive ? 7 : 2)) return;
+      dragMoved = true;
+      if (!dragCaptured) {
+        vp.classList.add('is-grabbing');
+        try { vp.setPointerCapture(e.pointerId); dragCaptured = true; } catch (_) { }
+      }
+      pranchaPanX = origX + dx;
+      pranchaPanY = origY + dy;
       applyPranchaTransform();
     });
+
     const endDrag = (e) => {
+      if (e && activePointers.has(e.pointerId)) {
+        activePointers.delete(e.pointerId);
+      }
+
+      // Se estava em pinça e ainda restou 1 dedo, continua arrastando suavemente sem pulo
+      if (pinchState) {
+        if (activePointers.size >= 2) {
+          beginPinch();
+          return;
+        }
+        pinchState = null;
+        if (activePointers.size === 1 && pranchaTool === 'pan') {
+          const [remId, remPt] = activePointers.entries().next().value;
+          dragging = true;
+          dragMoved = true;
+          dragCaptured = false;
+          dragPointerId = remId;
+          startX = remPt.x;
+          startY = remPt.y;
+          origX = pranchaPanX;
+          origY = pranchaPanY;
+        } else {
+          dragging = false;
+          dragPointerId = null;
+          vp.classList.remove('is-grabbing');
+        }
+        return;
+      }
+
       if (draftShape && draftShape.kind === 'pipe') {
         if (draftShape.isDrag) {
           const dragPx = e ? Math.hypot(e.clientX - draftShape.startClientX, e.clientY - draftShape.startClientY) : 0;
@@ -2643,6 +4280,7 @@
           }
         }
         dragging = false;
+        dragPointerId = null;
         vp.classList.remove('is-grabbing');
         return;
       }
@@ -2683,7 +4321,65 @@
         }
         renderPranchaMarkups();
       }
+
+      // Modo Pintar TAG em prancha sem camada de texto: clique simples sobre uma TAG desenhada permite criar o ponto clicável e já aplicar o status
+      if (e && e.type === 'pointerup' && pranchaTool === 'pan' && pranchaMarkMode && !dragMoved && !startedOnInteractive && pranchaTags.length === 0) {
+        const pt = clientToPranchaPct(e.clientX, e.clientY);
+        if (pt) {
+          const curPr = getPranchasList().find(p => p.id === activePranchaId);
+          const areaName = curPr ? `${curPr.pavimento} · ${curPr.area}` : '';
+          const rawTag = prompt('Esta prancha não tem texto selecionável.\nDigite o número da TAG nesta posição (ex.: 8025, 8135):', '');
+          const cleanTag = String(rawTag || '').trim().toUpperCase();
+          if (cleanTag) {
+            const pinId = 'pin_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+            markupsMap[pinId] = {
+              id: pinId,
+              pranchaKey: getActivePranchaKey(),
+              kind: 'tag-pin',
+              tag: cleanTag,
+              xPct: pt.xPct,
+              yPct: pt.yPct,
+              wPct: 0.022,
+              hPct: 0.014,
+              updatedAt: new Date().toISOString()
+            };
+            scheduleMarkupsSync();
+            pranchaTags.push({
+              tag: cleanTag,
+              baseTag: cleanTag,
+              xPct: pt.xPct,
+              yPct: pt.yPct,
+              wPct: 0.022,
+              hPct: 0.014,
+              raw: cleanTag,
+              isManualPin: true
+            });
+            onPranchaTagClick(cleanTag, areaName);
+          }
+        }
+      }
+
+      // Duplo toque rápido na tela (tablet/celular) no modo navegação -> aproxima 2,2x no ponto tocado!
+      if (e && e.type === 'pointerup' && e.pointerType === 'touch' && pranchaTool === 'pan' && !dragMoved && !startedOnInteractive) {
+        const now = Date.now();
+        if (now - downTime < 280) {
+          if (now - lastTap.time < 340 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 42) {
+            const rect = vp.getBoundingClientRect();
+            const tx = e.clientX - rect.left;
+            const ty = e.clientY - rect.top;
+            if (pranchaZoom >= 8) fitPranchaToViewport();
+            else zoomPranchaAt(pranchaZoom * 2.2, tx, ty);
+            lastTap = { time: 0, x: 0, y: 0 };
+          } else {
+            lastTap = { time: now, x: e.clientX, y: e.clientY };
+          }
+        }
+      }
+
       dragging = false;
+      dragMoved = false;
+      dragCaptured = false;
+      dragPointerId = null;
       vp.classList.remove('is-grabbing');
     };
     vp.addEventListener('pointerup', endDrag);
@@ -2700,12 +4396,14 @@
         `<option value="${escHtml(p.id)}" ${p.id === activePranchaId ? 'selected' : ''}>${icon} [${escHtml(p.pavimento)}] ${escHtml(p.code)} — ${escHtml(p.area)}</option>`
       ).join('');
     }
-    const isCustom = String(activePranchaId || '').startsWith('custom-');
+    const hasDoc = Boolean(activePranchaId && list.some(p => p.id === activePranchaId));
+    const repBtn = $('pvBtnReplaceRev');
+    if (repBtn) repBtn.hidden = !hasDoc;
     const delBtn = $('pvBtnDelPrancha');
-    if (delBtn) delBtn.hidden = !isCustom;
+    if (delBtn) delBtn.hidden = !hasDoc;
     const mvBtn = $('pvBtnMoveCat');
     if (mvBtn) {
-      mvBtn.hidden = !isCustom;
+      mvBtn.hidden = !hasDoc;
       mvBtn.textContent = isSupportMode() ? '📐 Mover p/ Pranchas' : '🔩 Mover p/ Suportes';
     }
   }
@@ -2862,6 +4560,9 @@
 
     if (isSup) {
       if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) return;
+      const supLoc = typeof window.spoolClassifySupportLocation === 'function'
+        ? window.spoolClassifySupportLocation(curPrancha?.area || '', curPrancha?.code || '', areaName)
+        : resolveUniversalSector(areaName, curPrancha);
       for (const tag of uniqueTags) {
         if (!findSpoolByTag(tag, dhCode)) {
           const baseType = String(tag).replace(/\s*#\d+$/, '');
@@ -2870,8 +4571,9 @@
             kind: 'support',
             number: String(tag).trim(),
             dh: dhNorm,
-            area: typeof normalizeSector === 'function' ? normalizeSector(areaName) : areaName,
-            sectorName: areaName,
+            area: supLoc.area,
+            sectorName: supLoc.sectorName,
+            subArea: supLoc.subArea || areaName,
             supportType: 'fixed',
             status: 'not-started',
             notes: `Tipo ${baseType} · Prancha ${curPrancha?.code || ''}`,
@@ -3060,6 +4762,7 @@
       await ensureCatalog();
       if (!customDocs.length) {
         try { await loadCustomDocsFromIdb(); } catch (_) { }
+        try { await pullCustomDocsRemote({ silent: true }); } catch (_) { }
       }
       const dhs = Array.isArray(catalog?.dhs) ? catalog.dhs : [];
       for (const d of dhs) {
@@ -3191,9 +4894,8 @@
         report(`Lendo prancha ${pi + 1}/${allPranchas.length}: ${pr.code}…`);
         let doc = null;
         try {
-          const src = pr.arrayBuffer ? { data: pr.arrayBuffer.slice(0) } : pr.file;
-          if (!src) continue;
-          doc = await pdfjs.getDocument(src).promise;
+          if (!pr.arrayBuffer && !pr.storagePath && !pr.file) continue;
+          doc = await loadPdfDocument(pdfjs, pr);
           pranchasRead++;
           const countByCode = new Map();
           for (let p = 1; p <= doc.numPages; p++) {
@@ -3261,7 +4963,7 @@
   }
 
   /* ================= Auto-Cadastro de Spools a partir de Projetos (Cadernos & Pranchas) ================= */
-  const AUTO_SPOOLS_SYNCED_KEY = 'obraflow_auto_spools_synced_docs_v1';
+  const AUTO_SPOOLS_SYNCED_KEY = 'obraflow_auto_spools_synced_docs_v5';
 
   function loadSyncedSpoolDocIds() {
     try {
@@ -3306,6 +5008,9 @@
     if (/super\s*core/.test(hay)) {
       area = 'supercore';
       sectorName = 'SUPERCORE';
+    } else if (/corredor\s*ger\.?|gerador|0201-1\.0|0211-1\.0/.test(hay)) {
+      area = 'gerador';
+      sectorName = 'Corredor Gerador';
     } else if (/fan\s*wall.*(?:0?\d)?a\b|\bfw[\s_-]*a\b/.test(hay)) {
       area = 'fw-a';
       sectorName = 'Corredor FW A';
@@ -3321,9 +5026,6 @@
     } else if (/\bcag\b|chiller/.test(hay)) {
       area = 'cag';
       sectorName = 'CAG';
-    } else if (/gerador|0201-1\.0|0211-1\.0/.test(hay)) {
-      area = 'gerador';
-      sectorName = 'Corredor Gerador';
     } else if (/cobertura|3\.0\d|anel\s*principal|shaft/.test(hay)) {
       area = 'cobertura';
       sectorName = 'Cobertura';
@@ -3334,10 +5036,86 @@
       const fallback = doc?.area && !/enviado pelo usu/i.test(doc.area)
         ? doc.area
         : (doc?.pavimento || 'Projeto Hidráulico');
-      area = typeof normalizeSector === 'function' ? normalizeSector(fallback) : fallback;
-      sectorName = fallback;
+      if (typeof window.spoolResolveCanonicalSector === 'function') {
+        const resolved = window.spoolResolveCanonicalSector(fallback, fallback);
+        area = resolved.id;
+        sectorName = resolved.name;
+      } else {
+        area = typeof normalizeSector === 'function' ? normalizeSector(fallback) : fallback;
+        sectorName = fallback;
+      }
     }
     return { area, sectorName };
+  }
+
+  function extractSpoolTableEntriesFromPage(items, fittingDerivRe) {
+    const rows = buildVisualRowsFromItems(items);
+    if (!rows.length) return [];
+    const hasTableHeader = rows.some(r =>
+      /\bTAG\b/i.test(r) && /(?:DI[ÂA]METRO|DESCRI[CÇ][AÃ]O|AMBIENTE|SETOR|QTD|COMPR)/i.test(r)
+    );
+    const byTag = new Map();
+    // Padrão típico de tabela de caderno: [SETOR] [AMBIENTE] <TAG 4 dígitos> <DIÂMETRO "> [L mm] [QTD] [DESCRIÇÃO]
+    const rowRe = /^(.*?)\b(\d{4})\b\s+(\d+(?:\s+\d+\/\d+|\s*\/\s*\d+|\.\d+)?\s*(?:"|''|”|″|POL\.?)|DN\s*\d{2,3})\s*(.*)$/i;
+    for (const row of rows) {
+      if (/\bTAG\b.*\bDI[ÂA]METRO\b/i.test(row)) continue;
+      const m = row.match(rowRe);
+      if (!m) continue;
+      const prefix = String(m[1] || '').trim();
+      const tag = m[2];
+      const n = parseInt(tag, 10);
+      if ((n >= 2020 && n <= 2035) || tag === '9900' || tag === '3931') continue;
+      const rawDiam = String(m[3] || '').trim();
+      const tail = String(m[4] || '').trim();
+      // Se não há cabeçalho de tabela explícito, exige contexto de tubo/material/ambiente para evitar falsos positivos
+      if (!hasTableHeader && !/(?:TUBO|ASTM|SCH|PONTA|CURVA|REDU|CHILLER|CORREDOR|GERADOR|FAN\s*WALL|SUPER\s*CORE|RAG|AAG)/i.test(row)) {
+        continue;
+      }
+      const dnMatch = rawDiam.match(/^DN\s*(\d{2,3})$/i);
+      const diamIn = dnMatch ? parseInt(dnMatch[1], 10) / 25.4 : parseDiameterInches(rawDiam);
+      const diamStr = formatDiameterFromInches(diamIn);
+
+      // Tenta extrair L (mm) e QTD do início do tail: ex. "180 1 TUBO ...", "1.750 1 TUBO ..." ou "4,190 6 TUBO ..."
+      let lengthMm = 0;
+      let description = tail;
+      const lqMatch = tail.match(/^(\d{1,3}(?:[.,]\d{3})|\d{2,5})\s+(\d{1,3})\b\s*(.*)$/);
+      if (lqMatch) {
+        const lVal = parseInt(lqMatch[1].replace(/[.,]/g, ''), 10);
+        const qVal = Math.max(1, parseInt(lqMatch[2], 10) || 1);
+        if (lVal > 0 && lVal < 50000) lengthMm = lVal * qVal;
+        description = lqMatch[3] || tail;
+      } else {
+        const lOnly = tail.match(/^(\d{1,3}(?:[.,]\d{3})|\d{2,5})\b\s*(.*)$/);
+        if (lOnly) {
+          const lVal = parseInt(lOnly[1].replace(/[.,]/g, ''), 10);
+          if (lVal > 0 && lVal < 50000) lengthMm = lVal;
+          description = lOnly[2] || tail;
+        }
+      }
+
+      const prev = byTag.get(tag);
+      const isSmallBranch = diamIn !== null && diamIn <= 4.1;
+      const hasDerivText = fittingDerivRe.test(description);
+      const geomKind = (isSmallBranch || hasDerivText) ? 'derivation' : 'straight';
+      const circuit = /\bRAG\b/i.test(row) ? 'RAG' : (/\bAAG\b/i.test(row) ? 'AAG' : '');
+      if (prev) {
+        prev.lengthMm += lengthMm;
+        if (!prev.diamStr && diamStr) prev.diamStr = diamStr;
+        if (geomKind === 'derivation') prev.geomKind = 'derivation';
+        if (!prev.circuit && circuit) prev.circuit = circuit;
+        if (!prev.contextText && (prefix || description)) prev.contextText = `${prefix} ${description}`.trim();
+      } else {
+        byTag.set(tag, {
+          tag,
+          diamStr,
+          lengthMm,
+          geomKind,
+          circuit,
+          contextText: `${prefix} ${description}`.trim()
+        });
+      }
+    }
+    return Array.from(byTag.values());
   }
 
   async function importSpoolsFromDocs(docs, onProgress = null) {
@@ -3384,52 +5162,86 @@
         report(`Lendo spools do caderno ${ci + 1}/${cadernos.length}: ${cad.code}…`);
         let doc = null;
         try {
-          const src = cad.arrayBuffer ? { data: cad.arrayBuffer.slice(0) } : cad.file;
-          if (!src) continue;
-          doc = await pdfjs.getDocument(src).promise;
+          if (!cad.arrayBuffer && !cad.storagePath && !cad.file) continue;
+          doc = await loadPdfDocument(pdfjs, cad);
           cadernosRead++;
           const seenInDoc = new Set();
 
           for (let p = 1; p <= doc.numPages; p++) {
             const page = await doc.getPage(p);
             const tc = await page.getTextContent();
-            const text = (tc.items || []).map(i => i.str).join(' ').replace(/\s+/g, ' ');
-            const spMatch = text.match(/SPOOL\s*No\.?\s*:?\s*(\d{4})/i);
-            let tags = spMatch ? [spMatch[1]] : Array.from(new Set((text.match(/\b\d{4}\b/g) || []).filter(t => {
-              const n = parseInt(t, 10);
-              return !(n >= 2020 && n <= 2035) && t !== '9900' && t !== '3931';
-            })));
-            if (!tags.length || tags.length > 6) continue;
+            const items = tc.items || [];
+            const text = items.map(i => i.str).join(' ').replace(/\s+/g, ' ');
 
-            const [tubSec = '', conSec = ''] = text.split(/CONEX[ÕO]ES/i);
-            const tubDiamMatch = tubSec.match(/(?:PONTA\s*RETA|SCH\s*\d+|TUBO[^"]*?|Ø)\s*(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)|(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)\s*(?:SCH|A53|API|CARBONO|PONTA)|DN\s*(\d{2,3})/i);
-            const mainDiamIn = tubDiamMatch
-              ? (tubDiamMatch[3] ? parseInt(tubDiamMatch[3], 10) / 25.4 : parseDiameterInches(tubDiamMatch[1] || tubDiamMatch[2]))
-              : null;
-            const diamStr = formatDiameterFromInches(mainDiamIn);
-            const typMatch = text.match(/T[ÍI]PICOS\s*=\s*(\d+)/i);
-            const isTypicalMulti = typMatch ? parseInt(typMatch[1], 10) >= 3 : false;
-            const isSmallBranch = mainDiamIn !== null && mainDiamIn <= 4.1;
-            const hasCurveOrRed = fittingDerivRe.test(conSec || text);
-            const geomKind = (isTypicalMulti || isSmallBranch || hasCurveOrRed) ? 'derivation' : 'straight';
-            const spoolType = geomKind === 'derivation' ? 'branch' : 'straight';
-            const circuit = /\bRAG\b/i.test(text) ? 'RAG' : (/\bAAG\b/i.test(text) ? 'AAG' : '');
-            const loc = classifySpoolSectorFromDoc(cad, text);
+            // 1) Tenta ler página de tabela/lista de spools (ex.: SETOR | AMBIENTE | TAG | DIÂMETRO | L | QTD. | DESCRIÇÃO)
+            const tableEntries = extractSpoolTableEntriesFromPage(items, fittingDerivRe);
+            let pageEntries = [];
 
-            for (const tag of tags) {
+            if (tableEntries.length > 0) {
+              pageEntries = tableEntries.map(entry => ({
+                tag: entry.tag,
+                diamStr: entry.diamStr,
+                lengthMeters: entry.lengthMm > 0 ? +(entry.lengthMm / 1000).toFixed(3) : null,
+                geomKind: entry.geomKind,
+                spoolType: entry.geomKind === 'derivation' ? 'branch' : 'straight',
+                circuit: entry.circuit,
+                loc: classifySpoolSectorFromDoc(cad, entry.contextText || text)
+              }));
+            } else {
+              // 2) Página de ficha individual de spool
+              const spMatch = text.match(/SPOOL\s*(?:N[oº°]?\.?|#)?\s*:?\s*(\d{4})\b/i)
+                || text.match(/\bTAG\s*[:\-]\s*(\d{4})\b/i);
+              const tags = spMatch ? [spMatch[1]] : Array.from(new Set((text.match(/\b\d{4}\b/g) || []).filter(t => {
+                const n = parseInt(t, 10);
+                return !(n >= 2020 && n <= 2035) && t !== '9900' && t !== '3931';
+              })));
+              if (!tags.length || tags.length > 6) continue;
+
+              const [tubSec = '', conSec = ''] = text.split(/CONEX[ÕO]ES/i);
+              const tubDiamMatch = tubSec.match(/(?:PONTA\s*RETA|SCH\s*\d+|TUBO[^"]*?|Ø)\s*(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)|(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)\s*(?:SCH|A53|API|CARBONO|PONTA)|DN\s*(\d{2,3})/i);
+              const mainDiamIn = tubDiamMatch
+                ? (tubDiamMatch[3] ? parseInt(tubDiamMatch[3], 10) / 25.4 : parseDiameterInches(tubDiamMatch[1] || tubDiamMatch[2]))
+                : null;
+              const diamStr = formatDiameterFromInches(mainDiamIn);
+              const typMatch = text.match(/T[ÍI]PICOS\s*=\s*(\d+)/i);
+              const isTypicalMulti = typMatch ? parseInt(typMatch[1], 10) >= 3 : false;
+              const isSmallBranch = mainDiamIn !== null && mainDiamIn <= 4.1;
+              const hasCurveOrRed = fittingDerivRe.test(conSec || text);
+              const geomKind = (isTypicalMulti || isSmallBranch || hasCurveOrRed) ? 'derivation' : 'straight';
+              const spoolType = geomKind === 'derivation' ? 'branch' : 'straight';
+              const circuit = /\bRAG\b/i.test(text) ? 'RAG' : (/\bAAG\b/i.test(text) ? 'AAG' : '');
+              const loc = classifySpoolSectorFromDoc(cad, text);
+
+              pageEntries = tags.map(tag => ({
+                tag,
+                diamStr,
+                lengthMeters: null,
+                geomKind,
+                spoolType,
+                circuit,
+                loc
+              }));
+            }
+
+            for (const entry of pageEntries) {
+              const { tag, diamStr, lengthMeters, geomKind, spoolType, circuit, loc } = entry;
               const tk = normalizeTag(tag);
               if (!tk) continue;
               cadernoGeomCache[tk] = geomKind;
-              if (seenInDoc.has(tk)) continue;
+              const firstSeenInDoc = !seenInDoc.has(tk);
               seenInDoc.add(tk);
 
               const existing = findSpoolRecordByTag(tag, dhNorm);
               if (existing) {
                 // Preserva 100% do status, datas e histórico já cadastrados; apenas enriquece dados técnicos faltantes
-                preserved++;
+                if (firstSeenInDoc) preserved++;
                 let touched = false;
                 if (!existing.diameter && diamStr) { existing.diameter = diamStr; touched = true; }
                 if (!existing.circuit && circuit) { existing.circuit = circuit; touched = true; }
+                if ((existing.lengthMeters === null || existing.lengthMeters === undefined || existing.lengthMeters === '') && lengthMeters !== null) {
+                  existing.lengthMeters = lengthMeters;
+                  touched = true;
+                }
                 if (spoolType === 'branch' && (!existing.type || existing.type === 'straight')) {
                   existing.type = 'branch';
                   touched = true;
@@ -3451,7 +5263,7 @@
                   type: spoolType,
                   diameter: diamStr,
                   circuit,
-                  lengthMeters: null,
+                  lengthMeters: lengthMeters,
                   status: 'not-started',
                   cadernoCode: cad.code || '',
                   cadernoPage: p,
@@ -3480,28 +5292,26 @@
         report(`Lendo spools da prancha ${pi + 1}/${pranchas.length}: ${pr.code}…`);
         let doc = null;
         try {
-          const src = pr.arrayBuffer ? { data: pr.arrayBuffer.slice(0) } : pr.file;
-          if (!src) continue;
-          doc = await pdfjs.getDocument(src).promise;
+          if (!pr.arrayBuffer && !pr.storagePath && !pr.file) continue;
+          doc = await loadPdfDocument(pdfjs, pr);
           pranchasRead++;
-          const ranges = Array.isArray(pr.tagRanges) && pr.tagRanges.length ? pr.tagRanges : null;
+          const ranges = (Array.isArray(pr.tagRanges) && pr.tagRanges.length && !revOverrides.has(String(pr.id || ''))) ? pr.tagRanges : null;
           const tagCounts = new Map();
           let combinedPageText = '';
 
           for (let p = 1; p <= doc.numPages; p++) {
             const page = await doc.getPage(p);
             const vp = page.getViewport({ scale: 1 });
-            const tc = await page.getTextContent();
-            for (const item of tc.items || []) {
-              const raw = String(item.str || '').trim();
-              if (!raw) continue;
+            const [tc, annots] = await Promise.all([
+              page.getTextContent(),
+              page.getAnnotations().catch(() => [])
+            ]);
+            const collectPranchaRaw = (raw, xPct, yPct) => {
+              if (!raw) return;
               if (combinedPageText.length < 600) combinedPageText += ' ' + raw;
-              const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
-              const xPct = tx[4] / (vp.width || 1);
-              const yPct = tx[5] / (vp.height || 1);
-              if (xPct > 0.80 && yPct > 0.84) continue; // ignora carimbo
+              if (xPct > 0.80 && yPct > 0.84) return; // ignora carimbo
               const matches = raw.match(/\b\d{4}\b/g);
-              if (!matches) continue;
+              if (!matches) return;
               for (const m of matches) {
                 const n = parseInt(m, 10);
                 if (n >= 2020 && n <= 2035) continue;
@@ -3510,6 +5320,22 @@
                 if (!ranges && (n < 100 || n > 9999)) continue;
                 tagCounts.set(m, (tagCounts.get(m) || 0) + 1);
               }
+            };
+            for (const item of tc.items || []) {
+              const raw = String(item.str || '').trim();
+              if (!raw) continue;
+              const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
+              collectPranchaRaw(raw, tx[4] / (vp.width || 1), tx[5] / (vp.height || 1));
+            }
+            for (const annot of annots || []) {
+              const raw = String(annot?.contentsObj?.str ?? annot?.contents ?? annot?.fieldValue ?? '').trim();
+              if (!raw || !Array.isArray(annot?.rect) || annot.rect.length !== 4) continue;
+              try {
+                const r = vp.convertToViewportRectangle(annot.rect);
+                const xPct = ((r[0] + r[2]) * 0.5) / (vp.width || 1);
+                const yPct = ((r[1] + r[3]) * 0.5) / (vp.height || 1);
+                collectPranchaRaw(raw, xPct, yPct);
+              } catch (_) { }
             }
           }
 
@@ -3553,7 +5379,7 @@
       }
 
       if ((added > 0 || updated > 0) && typeof spoolSaveAll === 'function') {
-        spoolSaveAll(spoolDb);
+        spoolSaveAll(spoolDb, { syncDelayMs: 100 });
       }
       if (typeof renderSpools === 'function' && (added > 0 || updated > 0)) {
         renderSpools();
@@ -3568,9 +5394,7 @@
   async function importAllProjectSpools(onProgress = null, options = {}) {
     const onlyNew = !!options?.onlyNew;
     await ensureCatalog();
-    if (!customDocs.length) {
-      try { await loadCustomDocsFromIdb(); } catch (_) { }
-    }
+    try { await loadCustomDocsFromIdb(); } catch (_) { }
     const dhs = Array.isArray(catalog?.dhs) ? catalog.dhs : [];
     for (const d of dhs) {
       if (d.manifestUrl) await ensureManifest(d.id);
@@ -3599,8 +5423,10 @@
     }
 
     const res = await importSpoolsFromDocs(docsToScan, onProgress);
-    docsToScan.forEach(d => syncedSet.add(d.id));
-    saveSyncedSpoolDocIds(syncedSet);
+    if (res && (res.cadernosRead > 0 || res.pranchasRead > 0)) {
+      docsToScan.forEach(d => syncedSet.add(d.id));
+      saveSyncedSpoolDocIds(syncedSet);
+    }
     return res;
   }
 
@@ -3757,9 +5583,8 @@
     let doc = existingDoc;
     let shouldDestroy = false;
     if (!doc) {
-      const src = cad.arrayBuffer ? { data: cad.arrayBuffer.slice(0) } : cad.file;
-      if (!src) return index;
-      doc = await pdfjs.getDocument(src).promise;
+      if (!cad.arrayBuffer && !cad.storagePath && !cad.file) return index;
+      doc = await loadPdfDocument(pdfjs, cad);
       shouldDestroy = true;
     }
 
@@ -3904,7 +5729,8 @@
       const allSup = getAllSupportCadernosPrioritized();
       cad = allSup.find(c => c.id === cadernoId) || list[0] || allSup[0];
     } else if (!cad) {
-      cad = list[0];
+      const allSpool = getAllSpoolCadernosPrioritized();
+      cad = allSpool.find(c => c.id === cadernoId) || list[0] || allSpool[0];
     }
     if (!cad) {
       renderEmptyCadernoState();
@@ -3917,8 +5743,7 @@
     setBusy(`Abrindo ${cad.code}…`);
     try {
       const pdfjs = await ensurePdfJs();
-      const src = cad.arrayBuffer ? { data: cad.arrayBuffer.slice(0) } : cad.file;
-      const doc = await pdfjs.getDocument(src).promise;
+      const doc = await loadPdfDocument(pdfjs, cad);
       if (token !== cadernoRenderToken) return;
 
       cadernoPdfDoc = doc;
@@ -3996,7 +5821,10 @@
 
     const vp1 = page.getViewport({ scale: 1 });
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const vp = page.getViewport({ scale: cadernoZoom * dpr });
+    const maxCanvasSide = 4096;
+    const desiredScale = cadernoZoom * dpr;
+    const cappedScale = Math.min(desiredScale, maxCanvasSide / Math.max(vp1.width, vp1.height));
+    const vp = page.getViewport({ scale: cappedScale });
     canvas.width = Math.round(vp.width);
     canvas.height = Math.round(vp.height);
     canvas.style.width = Math.round(vp1.width * cadernoZoom) + 'px';
@@ -4010,23 +5838,7 @@
 
     const lbl = $('pvCadPageLbl');
     if (lbl) lbl.textContent = `Página ${cadernoPageNum} / ${cadernoNumPages}`;
-
-    // Extrai TAGs presentes nesta página do caderno para permitir alterar status direto ao lado da ficha!
-    const tc = await page.getTextContent();
-    const text = (tc.items || []).map(i => i.str).join(' ');
-    const isSup = isAnySupportMode() || cad.kind === 'caderno-suporte';
-    const found = isSup
-      ? Array.from(new Set((text.match(SUPPORT_TAG_RE) || []).map(normalizeSupportCode))).slice(0, 20)
-      : Array.from(new Set((text.match(/\b\d{4}\b/g) || []).filter(t => {
-        const n = parseInt(t, 10);
-        if (n >= 2020 && n <= 2035) return false;
-        if (Array.isArray(cad.tagRanges) && cad.tagRanges.length) {
-          return cad.tagRanges.some(([min, max]) => n >= min && n <= max);
-        }
-        return true;
-      }))).slice(0, 20);
-    cadernoPageTags = found;
-    renderCadernoPageTagsBar(cad);
+    cadernoPageTags = [];
   }
 
   function renderCadernoSelector() {
@@ -4037,59 +5849,22 @@
       `<option value="${escHtml(c.id)}" ${c.id === activeCadernoId ? 'selected' : ''}>📑 [${escHtml(c.pavimento)}] ${escHtml(c.code)} — ${escHtml(c.area)} (${c.pages || '?'} pág.)</option>`
     ).join('');
     const delBtn = $('pvBtnDelCad');
-    if (delBtn) delBtn.hidden = !String(activeCadernoId || '').startsWith('custom-');
+    if (delBtn) delBtn.hidden = !Boolean(activeCadernoId && list.some(c => c.id === activeCadernoId));
   }
 
-  function renderCadernoPageTagsBar(cad) {
+  function renderCadernoPageTagsBar() {
+    // Caderno é somente visualização/consulta; marcação de status fica nas Pranchas e na Lista de Spools.
     const bar = $('pvCadTagsBar');
-    if (!bar) return;
-    if (!cadernoPageTags.length) {
-      bar.innerHTML = `<span class="pv-cad-hint">Use a busca acima para pular direto para a ficha de qualquer TAG de Spool.</span>`;
-      return;
-    }
-    const areaName = cad ? `${cad.pavimento} · ${cad.area}` : 'Caderno de Fabricação';
-    bar.innerHTML = `<span class="pv-cad-hint">TAGs nesta página:</span>` + cadernoPageTags.map(tag => {
-      const sp = findSpoolByTag(tag);
-      const stKey = sp ? (sp.status || 'not-started') : 'unregistered';
-      const st = STATUS_META[stKey] || STATUS_META['not-started'];
-      return `
-        <div class="pv-cad-tag-chip" style="border-color:${st.border};background:${st.bg};">
-          <strong style="color:${st.css};">${st.icon} TAG ${escHtml(tag)}</strong>
-          <button type="button" data-cad-st="installed" data-tag="${escHtml(tag)}" title="Marcar Instalado">🟢</button>
-          <button type="button" data-cad-st="received" data-tag="${escHtml(tag)}" title="Marcar Recebido">🟡</button>
-          <button type="button" data-cad-st="rejected" data-tag="${escHtml(tag)}" title="Reprovar">🔴</button>
-          <button type="button" data-cad-prancha="${escHtml(tag)}" title="Localizar na Prancha">📐</button>
-        </div>
-      `;
-    }).join('');
-
-    bar.querySelectorAll('[data-cad-st]').forEach(btn => {
-      btn.onclick = () => {
-        applyStatusToTag(btn.dataset.tag, btn.dataset.cadSt, areaName);
-        renderCadernoPageTagsBar(cad);
-      };
-    });
-    bar.querySelectorAll('[data-cad-prancha]').forEach(btn => {
-      btn.onclick = () => {
-        const tag = btn.dataset.cadPrancha;
-        const pr = isAnySupportMode() ? getSuportesList()[0] : findPranchaForTag(tag);
-        if (!pr) return;
-        activeMode = isAnySupportMode() ? 'suportes' : 'pranchas';
-        safeLocalSet('obraflow_proj_mode_v1', activeMode);
-        renderShellBody();
-        loadPrancha(pr.id, tag);
-      };
-    });
+    if (bar) bar.innerHTML = '';
   }
 
   function updateManagePdfsBadge() {
+    const allDocs = getAllManagedDocs();
     const btn = $('pvManagePdfs');
-    if (btn) btn.textContent = `📂 Meus PDFs (${customDocs.length})`;
-    const m = getActiveManifest();
-    const baseSupPr = Array.isArray(m?.suportes) ? m.suportes : [];
-    const baseSupCad = Array.isArray(m?.cadernosSuporte) ? m.cadernosSuporte : [];
+    if (btn) btn.textContent = `📂 Meus PDFs (${allDocs.length})`;
+    const supPrCount = getSuportesList().length;
+    const baseSupCad = getAllManifestDocs(activeDhId).filter(d => d.kind === 'caderno-suporte');
     const baseSupCadCodes = new Set(baseSupCad.map(c => stripCopySuffix(c.code)));
-    const supPrCount = baseSupPr.length + customDocs.filter(d => d.kind === 'suporte' && d.dhId === activeDhId).length;
     const supCadCount = baseSupCad.length + customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId && !baseSupCadCodes.has(stripCopySuffix(d.code))).length;
     const tabSup = document.querySelector('[data-pv-mode="suportes"]');
     if (tabSup) tabSup.textContent = supPrCount ? `🔩 Pranchas Suportes (${supPrCount})` : '🔩 Pranchas Suportes';
@@ -4111,11 +5886,12 @@
       suporte: '🔩 Prancha Suportes',
       'caderno-suporte': '📋 Caderno Suportes'
     };
+    const allDocs = getAllManagedDocs();
     const renderRows = () => {
-      if (!customDocs.length) {
-        return `<p class="pv-empty-note" style="padding:24px 8px;">Nenhum PDF enviado por você ainda. Use <b>📤 Subir PDF</b> para adicionar pranchas ou cadernos de qualquer DH.</p>`;
+      if (!allDocs.length) {
+        return `<p class="pv-empty-note" style="padding:24px 8px;">Nenhum PDF cadastrado ainda. Use <b>📤 Subir PDF</b> para adicionar pranchas ou cadernos de qualquer DH.</p>`;
       }
-      return customDocs.map(d => `
+      return allDocs.map(d => `
         <div class="pv-pdf-row" data-pdf-id="${escHtml(d.id)}">
           <div class="pv-pdf-info">
             <strong>${escHtml(d.code)}</strong>
@@ -4134,8 +5910,8 @@
       <div class="pv-pdfs-box">
         <div class="pv-card-head" style="margin-bottom:10px;">
           <div>
-            <h3 style="margin:0;font-size:15px;">📂 Arquivos PDF Enviados (${customDocs.length})</h3>
-            <small style="color:#64748b;">Troque a aba (Tubos / Suportes / Cadernos) ou exclua qualquer arquivo enviado.</small>
+            <h3 style="margin:0;font-size:15px;">📂 Meus Arquivos PDF (${allDocs.length})</h3>
+            <small style="color:#64748b;">Troque a aba (Tubos / Suportes / Cadernos) ou exclua qualquer arquivo.</small>
           </div>
           <button type="button" class="pv-card-x" id="pvPdfsClose" aria-label="Fechar">×</button>
         </div>
@@ -4149,18 +5925,31 @@
     overlay.querySelectorAll('[data-pdf-kind]').forEach(sel => {
       sel.onchange = async () => {
         const doc = customDocs.find(x => x.id === sel.dataset.pdfKind);
-        if (!doc) return;
-        doc.kind = sel.value;
-        doc.area = (doc.kind === 'suporte' || doc.kind === 'caderno-suporte') ? 'Projeto de Suportes' : 'Enviado pelo usuário';
-        await saveCustomDocToIdb(doc);
+        if (doc) {
+          doc.kind = sel.value;
+          doc.area = (doc.kind === 'suporte' || doc.kind === 'caderno-suporte') ? 'Projeto de Suportes' : 'Enviado pelo usuário';
+          doc.updatedAt = new Date().toISOString();
+          await saveCustomDocToIdb(doc);
+          pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
+          updateManagePdfsBadge();
+          renderPranchaSidebarList();
+          renderCadernoSelector();
+          if (typeof toast === 'function') toast(`"${doc.code}" movido para ${kindLabels[doc.kind]}!`);
+          return;
+        }
+        const mDoc = getAllManifestDocs().find(x => x.id === sel.dataset.pdfKind);
+        if (!mDoc) return;
+        setDocKindOverride(mDoc.id, sel.value);
+        pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
+        updateManagePdfsBadge();
         renderPranchaSidebarList();
         renderCadernoSelector();
-        if (typeof toast === 'function') toast(`"${doc.code}" movido para ${kindLabels[doc.kind]}!`);
+        if (typeof toast === 'function') toast(`"${mDoc.code}" movido para ${kindLabels[sel.value]}!`);
       };
     });
     overlay.querySelectorAll('[data-pdf-open]').forEach(btn => {
       btn.onclick = async () => {
-        const doc = customDocs.find(x => x.id === btn.dataset.pdfOpen);
+        const doc = getAllManagedDocs().find(x => x.id === btn.dataset.pdfOpen);
         if (!doc) return;
         overlay.hidden = true;
         if (doc.dhId && doc.dhId !== activeDhId) {
@@ -4189,28 +5978,96 @@
     });
   }
 
-  /* ================= Upload, Categoria e Exclusão de PDFs de Novos DHs / Projetos ================= */
+  /* ================= Upload, Categoria, Troca de Revisão e Exclusão de PDFs ================= */
+  async function replaceDocRevision(docId, file) {
+    if (!docId || !file) return;
+    if (!file.name.toLowerCase().endsWith('.pdf')) {
+      if (typeof toast === 'function') toast('Selecione um arquivo PDF válido.', true);
+      return;
+    }
+    const buf = await file.arrayBuffer();
+    const revMatch = file.name.match(/\b(R\d{2})\b/i) || file.name.match(/rev[\s._-]*(\d+)/i);
+    const revLabel = revMatch ? (revMatch[1].toUpperCase().startsWith('R') ? revMatch[1].toUpperCase() : 'R' + revMatch[1].padStart(2, '0')) : 'Rev. Atualizada';
+    const customDoc = customDocs.find(d => d.id === docId);
+    if (customDoc) {
+      customDoc.arrayBuffer = buf;
+      customDoc.file = file.name;
+      customDoc.rev = revLabel;
+      customDoc.updatedAt = new Date().toISOString();
+      await saveCustomDocToIdb(customDoc);
+      uploadCustomPdfToCloud(customDoc).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
+    } else {
+      const ov = {
+        id: 'rev-override-' + docId,
+        isRevOverride: true,
+        targetId: String(docId),
+        arrayBuffer: buf,
+        file: file.name,
+        rev: revLabel,
+        updatedAt: new Date().toISOString()
+      };
+      revOverrides.set(String(docId), ov);
+      await saveCustomDocToIdb(ov);
+      uploadCustomPdfToCloud(ov).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
+    }
+    clearSpoolCadernoCaches();
+    await loadPrancha(docId);
+    if (typeof toast === 'function') {
+      toast(`✅ Revisão atualizada (${file.name})! Todas as suas marcações e status foram preservados.`);
+    }
+    const targetDoc = customDoc || getAllManifestDocs().find(d => String(d.id) === String(docId));
+    if (targetDoc && (targetDoc.kind === 'prancha' || targetDoc.kind === 'caderno')) {
+      importSpoolsFromDocs([targetDoc], msg => setStatusMsg(msg)).then(res => {
+        if (res && (res.added > 0 || res.updated > 0)) {
+          const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
+          setStatusMsg(`✅ Revisão lida: ${res.added} novo(s) spool(s) cadastrado(s) automaticamente${keptMsg}!`);
+          if (typeof toast === 'function') {
+            toast(`✅ ${res.added} novo(s) spool(s) da nova revisão cadastrado(s) automaticamente${keptMsg}!`);
+          }
+        }
+      }).catch(err => console.warn('Auto-cadastro de spools após troca de revisão:', err));
+    }
+  }
+
   async function toggleCustomDocCategory(docId) {
-    const doc = customDocs.find(d => d.id === docId);
+    const customDoc = customDocs.find(d => d.id === docId);
+    const doc = customDoc || getAllManifestDocs().find(d => d.id === docId);
     if (!doc) return;
-    doc.kind = (doc.kind === 'suporte') ? 'prancha' : 'suporte';
-    await saveCustomDocToIdb(doc);
-    activeMode = doc.kind === 'suporte' ? 'suportes' : 'pranchas';
+    const newKind = (doc.kind === 'suporte') ? 'prancha' : 'suporte';
+    if (customDoc) {
+      customDoc.kind = newKind;
+      customDoc.updatedAt = new Date().toISOString();
+      await saveCustomDocToIdb(customDoc);
+    } else {
+      setDocKindOverride(docId, newKind);
+    }
+    pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
+    updateManagePdfsBadge();
+    activeMode = newKind === 'suporte' ? 'suportes' : 'pranchas';
     safeLocalSet('obraflow_proj_mode_v1', activeMode);
     activePranchaId = doc.id;
     renderShellBody();
     if (typeof toast === 'function') {
-      toast(`"${doc.code}" movido para a aba ${doc.kind === 'suporte' ? '🔩 Pranchas Suportes' : '📐 Pranchas Tubos'}!`);
+      toast(`"${doc.code}" movido para a aba ${newKind === 'suporte' ? '🔩 Pranchas Suportes' : '📐 Pranchas Tubos'}!`);
     }
   }
 
   async function deleteCustomDoc(docId) {
     const idx = customDocs.findIndex(d => d.id === docId);
-    if (idx < 0) return;
-    const doc = customDocs[idx];
-    if (!confirm(`Excluir o arquivo enviado "${doc.code}" (${doc.dhCode || getActiveDhCode()})?`)) return;
-    customDocs.splice(idx, 1);
-    await deleteCustomDocFromIdb(docId);
+    const mDoc = idx < 0 ? getAllManifestDocs().find(d => d.id === docId) : null;
+    const doc = idx >= 0 ? customDocs[idx] : mDoc;
+    if (!doc) return;
+    if (!confirm(`Excluir o arquivo "${doc.code}" (${doc.dhCode || getActiveDhCode()})?`)) return;
+    if (idx >= 0) {
+      const removed = customDocs.splice(idx, 1)[0];
+      addDeletedCustomDocId(docId);
+      await deleteCustomDocFromIdb(docId);
+      removeCustomPdfFromCloud(removed).catch(() => { });
+    } else {
+      hideDocId(docId);
+    }
+    pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
+    clearSpoolCadernoCaches();
     updateManagePdfsBadge();
     if (doc.kind === 'caderno' || doc.kind === 'caderno-suporte') {
       activeCadernoId = null;
@@ -4275,7 +6132,7 @@
         kind = 'caderno-suporte';
       } else if (isDeSup || isSupportMode() || nameHasSup) {
         kind = 'suporte';
-      } else if (activeMode === 'cadernos' || isMultiPage || /caderno|021[0-9]/i.test(baseName)) {
+      } else if (isMultiPage || /(?:^|[-_\s])021[1-46](?:[-_.\s]|$)|caderno/i.test(baseName) || (activeMode === 'cadernos' && !/0215/i.test(baseName))) {
         kind = 'caderno';
       }
       const docObj = {
@@ -4296,9 +6153,18 @@
       };
       customDocs.push(docObj);
       await saveCustomDocToIdb(docObj);
+      clearSpoolCadernoCaches();
       if (kind === 'caderno-suporte' || kind === 'suporte') uploadedSupportDocs.push(docObj);
       else uploadedSpoolDocs.push(docObj);
       lastAdded = docObj;
+    }
+    // Sincroniza os PDFs recém-enviados com o Supabase para ficarem disponíveis no tablet e outros aparelhos
+    if (navigator.onLine !== false) {
+      pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).then(ok => {
+        if (ok && typeof setStatusMsg === 'function') {
+          setStatusMsg('☁️ PDF(s) sincronizado(s) na nuvem! Já disponíveis no tablet e em outros aparelhos.');
+        }
+      }).catch(() => { });
     }
     updateManagePdfsBadge();
     if (!lastAdded) return;
@@ -4679,6 +6545,130 @@
     }
   }
 
+  async function canvasToJpegBytes(canvas, quality = 0.92) {
+    const blob = await new Promise(resolve => {
+      if (typeof canvas.toBlob === 'function') {
+        canvas.toBlob(b => resolve(b), 'image/jpeg', quality);
+      } else {
+        resolve(null);
+      }
+    });
+    if (blob) {
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    const base64 = dataUrl.split(',')[1] || '';
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  function buildSingleImagePdfBlob(jpegBytes, imgW, imgH) {
+    // Define página proporcional à imagem com lado maior em tamanho A3 (420mm = 1190.55pt)
+    const maxDimPt = 1190.55;
+    let pageW;
+    let pageH;
+    if (imgW >= imgH) {
+      pageW = maxDimPt;
+      pageH = Number((maxDimPt * (imgH / imgW)).toFixed(2));
+    } else {
+      pageH = maxDimPt;
+      pageW = Number((maxDimPt * (imgW / imgH)).toFixed(2));
+    }
+
+    const enc = new TextEncoder();
+    const parts = [];
+    let offset = 0;
+    const pushStr = (s) => {
+      const b = enc.encode(s);
+      parts.push(b);
+      offset += b.length;
+    };
+    const pushBytes = (b) => {
+      parts.push(b);
+      offset += b.length;
+    };
+
+    // Cabeçalho PDF 1.4 + marcador binário
+    pushStr('%PDF-1.4\n');
+    pushBytes(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
+
+    const offsets = [0]; // objeto 0 (livre)
+
+    // 1: Catalog
+    offsets.push(offset);
+    pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    // 2: Pages
+    offsets.push(offset);
+    pushStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+
+    // 3: Page
+    offsets.push(offset);
+    pushStr(
+      `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] ` +
+      `/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`
+    );
+
+    // 4: Image XObject (JPEG embutido via DCTDecode)
+    offsets.push(offset);
+    pushStr(
+      `4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${imgW} /Height ${imgH} ` +
+      `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`
+    );
+    pushBytes(jpegBytes);
+    pushStr('\nendstream\nendobj\n');
+
+    // 5: Page Content Stream
+    const contentStream = `q\n${pageW} 0 0 ${pageH} 0 0 cm\n/Im0 Do\nQ\n`;
+    const contentBytes = enc.encode(contentStream);
+    offsets.push(offset);
+    pushStr(`5 0 obj\n<< /Length ${contentBytes.length} >>\nstream\n`);
+    pushBytes(contentBytes);
+    pushStr('endstream\nendobj\n');
+
+    // Tabela xref
+    const xrefOffset = offset;
+    pushStr(`xref\n0 ${offsets.length}\n`);
+    pushStr('0000000000 65535 f \n');
+    for (let i = 1; i < offsets.length; i++) {
+      pushStr(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+    }
+    pushStr(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+
+    return new Blob(parts, { type: 'application/pdf' });
+  }
+
+  async function downloadPaintedPranchaPdf() {
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const dhCode = getActiveDhCode().replace(/\s+/g, '_');
+    const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_');
+    setBusy('Gerando PDF da planta pintada em alta resolução…');
+    try {
+      const canvas = await renderPaintedPranchaCanvas({ maxWidth: 3400, includeHeaderFooter: true });
+      if (!canvas) {
+        if (typeof toast === 'function') toast('Nenhuma prancha carregada para baixar.', true);
+        return;
+      }
+      const jpegBytes = await canvasToJpegBytes(canvas, 0.92);
+      const pdfBlob = buildSingleImagePdfBlob(jpegBytes, canvas.width, canvas.height);
+      const url = URL.createObjectURL(pdfBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Planta_Pintada_${dhCode}_${codeSlug}_${todayLocalStr()}.pdf`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      setStatusMsg(`📕 Planta pintada baixada em PDF (${canvas.width}×${canvas.height}px)!`);
+      if (typeof toast === 'function') toast('📕 Planta pintada baixada em alta resolução (PDF)!');
+    } catch (err) {
+      console.error('Erro ao baixar planta pintada em PDF:', err);
+      if (typeof toast === 'function') toast('Não foi possível gerar o PDF da planta.', true);
+    } finally {
+      setBusy('');
+    }
+  }
+
   function exportPranchaTableExcel() {
     const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
     const dhCode = getActiveDhCode();
@@ -4797,6 +6787,7 @@
     <strong>📄 Relatório da Planta Pintada — ${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</strong>
     <div class="btns">
       <button type="button" class="btn-pdf" onclick="window.print()">🖨️ Salvar em PDF / Imprimir</button>
+      <button type="button" class="btn-png" onclick="window.opener?.ProjetosVistas?.downloadPaintedPranchaPdf?.()">📕 Baixar Planta (PDF)</button>
       <button type="button" class="btn-png" onclick="window.opener?.ProjetosVistas?.downloadPaintedPranchaPng?.()">🖼️ Baixar Planta (PNG)</button>
       <button type="button" class="btn-xls" onclick="window.opener?.ProjetosVistas?.exportPranchaTableExcel?.()">📥 Baixar Excel (.xlsx)</button>
     </div>
@@ -4866,33 +6857,62 @@
     const vp = $('pvViewport');
     if (!vp) return;
     if (isSupportMode()) {
+      const supCadCount = getAllManifestDocs(activeDhId).filter(d => d.kind === 'caderno-suporte').length
+        + customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId).length;
       vp.innerHTML = `
         <div class="pv-empty-stage">
-          <h3>🔩 Nenhum projeto de Suportes cadastrado para ${escHtml(getActiveDhCode())}</h3>
-          <p>Clique em <b>📤 Subir Projeto de Suporte</b> para carregar os PDFs de suportes deste DH separadamente das pranchas de spools (ou use <b>🔩 Mover p/ Suportes</b> em um PDF já enviado).</p>
+          <h3>🔩 Nenhuma Prancha de Suportes cadastrada para ${escHtml(getActiveDhCode())}</h3>
+          <p>Clique em <b>📤 Subir Projeto de Suporte</b> para carregar a prancha de suportes (<code>DE-SUP-...</code>) deste DH — ela será salva na nuvem e sincronizada automaticamente com o tablet e outros aparelhos.</p>
           <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
             <button type="button" class="pv-btn primary" id="pvUploadSupBtn">📤 Subir Projeto de Suporte</button>
+            ${supCadCount ? `<button type="button" class="pv-btn" id="pvGoCadSupBtn">📋 Abrir Cadernos Suportes (${supCadCount})</button>` : ''}
+            <button type="button" class="pv-btn" id="pvSyncCloudSupBtn">🔄 Sincronizar da Nuvem</button>
+            <button type="button" class="pv-btn" id="pvOpenMyPdfsFromSup">📂 Meus PDFs (${getAllManagedDocs().length})</button>
           </div>
         </div>
       `;
       const upBtn = $('pvUploadSupBtn');
       if (upBtn) upBtn.onclick = () => $('pvPdfInput')?.click();
+      const cadBtn = $('pvGoCadSupBtn');
+      if (cadBtn) cadBtn.onclick = () => switchMode('cadernos-suporte');
+      const syncBtn = $('pvSyncCloudSupBtn');
+      if (syncBtn) syncBtn.onclick = async () => {
+        syncBtn.disabled = true;
+        syncBtn.textContent = '⏳ Sincronizando…';
+        try {
+          const res = await syncCustomDocsWithCloud({ silent: false });
+          const list = getSuportesList();
+          if (list.length) {
+            renderShellBody();
+            await loadPrancha(list[0].id);
+          } else if (typeof toast === 'function') {
+            toast(res?.added ? 'Sincronizado!' : 'Nenhuma prancha de suportes encontrada na nuvem para este DH.', true);
+          }
+        } finally {
+          if ($('pvSyncCloudSupBtn')) {
+            $('pvSyncCloudSupBtn').disabled = false;
+            $('pvSyncCloudSupBtn').textContent = '🔄 Sincronizar da Nuvem';
+          }
+        }
+      };
+      const myBtn = $('pvOpenMyPdfsFromSup');
+      if (myBtn) myBtn.onclick = openManagePdfsModal;
       return;
     }
     vp.innerHTML = `
       <div class="pv-empty-stage">
         <h3>📐 Nenhuma prancha cadastrada para ${escHtml(getActiveDhCode())}</h3>
-        <p>Selecione <b>DH 04</b> para explorar todas as pranchas de fabricação e fechamentos, ou clique em <b>📤 Subir PDF</b> para carregar uma prancha deste DH com detecção automática de TAGs.</p>
+        <p>Clique em <b>📤 Subir PDF</b> para carregar uma prancha deste DH com detecção automática de TAGs, ou abra <b>📂 Meus PDFs</b> para gerenciar os arquivos já enviados.</p>
         <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
-          <button type="button" class="pv-btn primary" id="pvSwitchDh04">📐 Abrir DH 04 Completo</button>
-          <button type="button" class="pv-btn" id="pvGo3dBtn">🧊 Ir para Maquete 3D</button>
+          <button type="button" class="pv-btn primary" id="pvUploadPranchaBtn">📤 Subir PDF</button>
+          <button type="button" class="pv-btn" id="pvOpenMyPdfsFromPrancha">📂 Meus PDFs (${customDocs.length})</button>
         </div>
       </div>
     `;
-    const b04 = $('pvSwitchDh04');
-    if (b04) b04.onclick = () => switchDh('dh-04');
-    const b3d = $('pvGo3dBtn');
-    if (b3d) b3d.onclick = () => switchMode('3d');
+    const upPrBtn = $('pvUploadPranchaBtn');
+    if (upPrBtn) upPrBtn.onclick = () => $('pvPdfInput')?.click();
+    const myPrBtn = $('pvOpenMyPdfsFromPrancha');
+    if (myPrBtn) myPrBtn.onclick = openManagePdfsModal;
   }
 
   function renderEmptyCadernoState() {
@@ -4918,12 +6938,17 @@
     wrap.innerHTML = `
       <div class="pv-empty-stage">
         <h3>📑 Nenhum caderno de spools cadastrado para ${escHtml(getActiveDhCode())}</h3>
-        <p>Selecione <b>DH 04</b> ou suba um PDF de caderno de fabricação para buscar qualquer TAG por página.</p>
-        <button type="button" class="pv-btn primary" id="pvCadGoDh04">📑 Abrir Cadernos do DH 04</button>
+        <p>Clique em <b>📤 Subir PDF</b> para carregar um caderno de fabricação e buscar qualquer TAG por página.</p>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+          <button type="button" class="pv-btn primary" id="pvUploadCadBtn">📤 Subir PDF</button>
+          <button type="button" class="pv-btn" id="pvOpenMyPdfsFromCad">📂 Meus PDFs (${customDocs.length})</button>
+        </div>
       </div>
     `;
-    const b = $('pvCadGoDh04');
-    if (b) b.onclick = () => switchDh('dh-04');
+    const upCadBtn = $('pvUploadCadBtn');
+    if (upCadBtn) upCadBtn.onclick = () => $('pvPdfInput')?.click();
+    const myCadBtn = $('pvOpenMyPdfsFromCad');
+    if (myCadBtn) myCadBtn.onclick = openManagePdfsModal;
   }
 
   function renderShellBody(skipInitialLoad = false) {
@@ -4958,7 +6983,9 @@
             <div class="pv-cad-search">
               <input type="search" id="pvCadTagInput" placeholder="${isSupportCadernoMode() ? 'Ir para TAG de suporte (ex: ST-0012)...' : 'Ir para TAG (ex: 1205, 1602, 1828)...'}" />
               <button type="button" class="pv-btn primary" id="pvCadTagGo">🔎 Buscar TAG</button>
-              ${isSupportCadernoMode() ? `<button type="button" class="pv-btn primary" id="pvCadImportSup" title="Ler todos os suportes e quantidades deste caderno e cadastrar na Lista de Suportes">📥 Cadastrar Suportes na Lista</button>` : ''}
+              ${isSupportCadernoMode()
+          ? `<button type="button" class="pv-btn primary" id="pvCadImportSup" title="Ler todos os suportes e quantidades deste caderno e cadastrar na Lista de Suportes">📥 Cadastrar Suportes na Lista</button>`
+          : `<button type="button" class="pv-btn primary" id="pvCadImportSpools" title="Ler todos os spools deste caderno e cadastrar na Lista de Spools (sem alterar status existentes)">📥 Cadastrar Spools na Lista</button>`}
             </div>
             <div class="pv-cad-nav">
               <button type="button" class="pv-btn" id="pvCadPrev">◀</button>
@@ -4968,7 +6995,6 @@
               <button type="button" class="pv-btn" id="pvCadZIn">+</button>
             </div>
           </div>
-          <div id="pvCadTagsBar" class="pv-cad-tags-bar"></div>
           <div id="pvCadWrap" class="pv-cad-canvas-wrap">
             <canvas id="pvCadCanvas"></canvas>
           </div>
@@ -4995,8 +7021,10 @@
           <div class="pv-subbar">
             <div style="display:flex;gap:6px;align-items:center;min-width:0;flex:1;flex-wrap:wrap;">
               <select id="pvPranchaSelect" class="pv-select" aria-label="Selecionar prancha"></select>
+              <button type="button" class="pv-btn" id="pvBtnReplaceRev" title="Substituir o PDF desta prancha por uma revisão mais nova mantendo todas as marcações e status" style="flex-shrink:0;" hidden>🔄 Trocar Revisão</button>
+              <input type="file" id="pvReplaceRevInput" accept=".pdf" hidden>
               <button type="button" class="pv-btn" id="pvBtnMoveCat" title="Mover este PDF entre Pranchas e Suportes" style="flex-shrink:0;" hidden>${isSupportMode() ? '📐 Mover p/ Pranchas' : '🔩 Mover p/ Suportes'}</button>
-              <button type="button" class="pv-btn" id="pvBtnDelPrancha" title="Excluir esta prancha enviada" style="color:#b91c1c;border-color:#fca5a5;flex-shrink:0;" hidden>🗑️ Excluir PDF</button>
+              <button type="button" class="pv-btn" id="pvBtnDelPrancha" title="Excluir esta prancha" style="color:#b91c1c;border-color:#fca5a5;flex-shrink:0;" hidden>🗑️ Excluir PDF</button>
             </div>
             <div class="pv-tools-grp">
               <button type="button" class="pv-btn ${pranchaTool === 'mark' ? 'on' : ''}" id="pvBtnMark" title="Clique nas TAGs ou marcações para pintar status">🎨 Pintar TAG</button>
@@ -5009,7 +7037,8 @@
               <span id="pvZoomLbl" class="pv-zoom-lbl">100%</span>
               <button type="button" class="pv-btn" id="pvBtnZIn" title="Aumentar zoom">+</button>
               <button type="button" class="pv-btn" id="pvBtnFit" title="Ajustar prancha na tela">⊞ Ajustar</button>
-              <button type="button" class="pv-btn" id="pvBtnExportPng" title="Baixar esta planta pintada em alta resolução (PNG) com legenda e filtros atuais">🖼️ Baixar Planta</button>
+              <button type="button" class="pv-btn" id="pvBtnExportPng" title="Baixar esta planta pintada em alta resolução (PNG) com legenda e filtros atuais">🖼️ Planta PNG</button>
+              <button type="button" class="pv-btn" id="pvBtnExportPdf" title="Baixar esta planta pintada em alta resolução (PDF) com legenda e filtros atuais">📕 Planta PDF</button>
               <button type="button" class="pv-btn" id="pvBtnExportReport" title="Gerar relatório executivo (PDF / Excel) com a planta pintada e tabela de TAGs">📄 Relatório</button>
               <button type="button" class="pv-btn" id="pvBtnSide" title="Recolher ou expandir painel lateral de TAGs">${sideCollapsed ? '◀ TAGs' : 'Ocultar ▶'}</button>
             </div>
@@ -5043,6 +7072,12 @@
             <button type="button" id="pvEdgeLeft" class="pv-edge-toggle pv-edge-left" title="Recolher ou expandir menu lateral esquerdo"></button>
             <button type="button" id="pvEdgeRight" class="pv-edge-toggle pv-edge-right" title="Recolher ou expandir painel lateral de TAGs"></button>
             <button type="button" id="pvEdgeTop" class="pv-edge-toggle pv-edge-top" title="Recolher ou mostrar barras superiores"></button>
+            <div class="pv-touch-zoom" aria-label="Controles de zoom">
+              <button type="button" id="pvTouchZOut" title="Diminuir zoom">−</button>
+              <span id="pvTouchZoomLbl">100%</span>
+              <button type="button" id="pvTouchZIn" title="Aumentar zoom">+</button>
+              <button type="button" id="pvTouchFit" title="Enquadrar prancha">⊞</button>
+            </div>
             <div id="pvMarkupPopover" class="pv-mk-popover" hidden></div>
             <div id="pvTagCard" class="pv-tag-card" hidden></div>
             <div id="pvMsg" class="pv-msg">Carregando prancha…</div>
@@ -5094,6 +7129,16 @@
     if ($('pvPranchaSelect')) {
       $('pvPranchaSelect').onchange = e => loadPrancha(e.target.value);
     }
+    if ($('pvBtnReplaceRev')) {
+      $('pvBtnReplaceRev').onclick = () => $('pvReplaceRevInput')?.click();
+    }
+    if ($('pvReplaceRevInput')) {
+      $('pvReplaceRevInput').onchange = e => {
+        const f = e.target.files?.[0];
+        if (f && activePranchaId) replaceDocRevision(activePranchaId, f);
+        e.target.value = '';
+      };
+    }
     if ($('pvBtnMoveCat')) {
       $('pvBtnMoveCat').onclick = () => toggleCustomDocCategory(activePranchaId);
     }
@@ -5107,8 +7152,17 @@
         fitPranchaToViewport();
       };
     }
-    if ($('pvBtnZIn')) $('pvBtnZIn').onclick = () => { pranchaZoom = Math.min(12, pranchaZoom * 1.28); applyPranchaTransform(); };
-    if ($('pvBtnZOut')) $('pvBtnZOut').onclick = () => { pranchaZoom = Math.max(0.08, pranchaZoom / 1.28); applyPranchaTransform(); };
+    if ($('pvBtnZIn')) $('pvBtnZIn').onclick = () => zoomPranchaAt(pranchaZoom * 1.4);
+    if ($('pvBtnZOut')) $('pvBtnZOut').onclick = () => zoomPranchaAt(pranchaZoom / 1.4);
+    if ($('pvTouchZIn')) $('pvTouchZIn').onclick = () => zoomPranchaAt(pranchaZoom * 1.45);
+    if ($('pvTouchZOut')) $('pvTouchZOut').onclick = () => zoomPranchaAt(pranchaZoom / 1.45);
+    if ($('pvTouchFit')) {
+      $('pvTouchFit').onclick = () => {
+        pranchaActiveVistaId = 'geral';
+        document.querySelectorAll('[data-pv-vista]').forEach(b => b.classList.toggle('on', b.dataset.pvVista === 'geral'));
+        fitPranchaToViewport();
+      };
+    }
     if ($('pvBtnTags')) {
       $('pvBtnTags').onclick = () => {
         // Cicla entre: Realce Limpo -> Etiquetas -> Oculto
@@ -5226,6 +7280,7 @@
     };
     if ($('pvBtnSide')) $('pvBtnSide').onclick = () => toggleRightSide();
     if ($('pvBtnExportPng')) $('pvBtnExportPng').onclick = () => downloadPaintedPranchaPng();
+    if ($('pvBtnExportPdf')) $('pvBtnExportPdf').onclick = () => downloadPaintedPranchaPdf();
     if ($('pvBtnExportReport')) $('pvBtnExportReport').onclick = () => openPaintedPranchaReport();
     if ($('pvEdgeRight')) $('pvEdgeRight').onclick = () => toggleRightSide();
     if ($('pvEdgeLeft')) $('pvEdgeLeft').onclick = () => toggleLeftSidebar();
@@ -5283,6 +7338,23 @@
     if ($('pvCadImportSup')) {
       $('pvCadImportSup').onclick = importAllCadernoSupports;
     }
+    if ($('pvCadImportSpools')) {
+      $('pvCadImportSpools').onclick = async () => {
+        const cad = getCadernosList().find(c => c.id === activeCadernoId);
+        if (!cad) return;
+        const res = await importSpoolsFromDocs([cad], msg => setStatusMsg(msg));
+        if (res && (res.added > 0 || res.updated > 0)) {
+          const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
+          setStatusMsg(`✅ ${res.added} spool(s) cadastrado(s) do caderno ${cad.code}${keptMsg}!`);
+          if (typeof toast === 'function') toast(`✅ ${res.added} spool(s) cadastrado(s) do caderno${keptMsg}!`);
+        } else if (res && res.preserved > 0) {
+          setStatusMsg(`✅ Caderno lido: todos os ${res.preserved} spools já estavam cadastrados.`);
+          if (typeof toast === 'function') toast(`Todos os ${res.preserved} spools deste caderno já estão cadastrados.`);
+        } else if (typeof toast === 'function') {
+          toast('Nenhum spool encontrado neste caderno.', true);
+        }
+      };
+    }
     if ($('pvCadPrev')) {
       $('pvCadPrev').onclick = () => {
         if (cadernoPageNum > 1) {
@@ -5301,13 +7373,13 @@
     }
     if ($('pvCadZIn')) {
       $('pvCadZIn').onclick = () => {
-        cadernoZoom = Math.min(2.6, cadernoZoom + 0.2);
+        cadernoZoom = Math.min(5.0, +(cadernoZoom * 1.28).toFixed(2));
         renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
       };
     }
     if ($('pvCadZOut')) {
       $('pvCadZOut').onclick = () => {
-        cadernoZoom = Math.max(0.6, cadernoZoom - 0.2);
+        cadernoZoom = Math.max(0.5, +(cadernoZoom / 1.28).toFixed(2));
         renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
       };
     }
@@ -5409,7 +7481,12 @@
 
     await ensureCatalog();
     await loadCustomDocsFromIdb();
+    await pullCustomDocsRemote({ silent: true }).catch(() => { });
     await ensureManifest(activeDhId);
+    // Envia em segundo plano qualquer PDF salvo localmente no navegador para a nuvem (Supabase)
+    if (navigator.onLine !== false) {
+      syncCustomDocsWithCloud({ silent: true }).catch(() => { });
+    }
 
     const dhs = catalog?.dhs || [];
     containerEl.innerHTML = `
@@ -5428,7 +7505,8 @@
             </div>
           </div>
           <div class="pv-top-right">
-            <button type="button" class="pv-top-btn" id="pvManagePdfs" title="Ver, mover de aba ou excluir PDFs enviados">📂 Meus PDFs (${customDocs.length})</button>
+            <button type="button" class="pv-top-btn" id="pvOfflineCacheBtn" title="Baixar todas as pranchas e cadernos para uso sem internet">⬇️ Salvar Offline</button>
+            <button type="button" class="pv-top-btn" id="pvManagePdfs" title="Ver, mover de aba ou excluir qualquer PDF">📂 Meus PDFs (${getAllManagedDocs().length})</button>
             <button type="button" class="pv-top-btn" id="pvUploadPdf" title="Enviar PDF de prancha ou caderno de qualquer DH">📤 Subir PDF</button>
             <input type="file" id="pvPdfInput" accept=".pdf" multiple hidden>
             <button type="button" class="pv-top-btn" id="pvCleanView" title="Recolher painéis laterais e barras superiores para visualização limpa">✨ Limpar tela</button>
@@ -5449,6 +7527,9 @@
     containerEl.querySelectorAll('[data-pv-mode]').forEach(btn => {
       btn.onclick = () => switchMode(btn.dataset.pvMode);
     });
+    if ($('pvOfflineCacheBtn')) {
+      $('pvOfflineCacheBtn').onclick = () => precacheAllProjectsOffline({ silent: false });
+    }
     if ($('pvManagePdfs')) $('pvManagePdfs').onclick = openManagePdfsModal;
     $('pvUploadPdf').onclick = () => $('pvPdfInput')?.click();
     $('pvPdfInput').onchange = e => {
@@ -5528,7 +7609,15 @@
 
     renderShellBody();
     updateManagePdfsBadge();
-    if (!markupsLoadedRemote) pullMarkupsRemote();
+    refreshOfflineCacheStatus().then(st => {
+      if (navigator.onLine !== false && !offlineCacheState.startedAuto && st.cached < st.total) {
+        offlineCacheState.startedAuto = true;
+        // Baixa silenciosamente em segundo plano para que o usuário tenha tudo pronto offline
+        setTimeout(() => precacheAllProjectsOffline({ silent: true }), 1500);
+      }
+    }).catch(() => { });
+    if (hasPendingMarkupsSync() && navigator.onLine !== false) syncMarkupsNow();
+    else if (!markupsLoadedRemote) pullMarkupsRemote();
   }
 
   window.ProjetosVistas = {
@@ -5536,10 +7625,14 @@
     unmount,
     refreshSpools: refreshSpoolVisuals,
     setMode: switchMode,
+    syncMarkups: syncMarkupsNow,
+    getPendingSyncCount: () => (hasPendingMarkupsSync() ? 1 : 0),
+    precacheAllProjectsOffline,
     importAllProjectSupports,
     importAllProjectSpools,
     importSpoolsFromDocs,
     downloadPaintedPranchaPng,
+    downloadPaintedPranchaPdf,
     openPaintedPranchaReport,
     exportPranchaTableExcel,
     async openSupportInCaderno(tag, dhCode = '') {
@@ -5556,6 +7649,7 @@
       if (activeDhId) await ensureManifest(activeDhId);
       if (!customDocs.length) {
         try { await loadCustomDocsFromIdb(); } catch (_) { }
+        try { await pullCustomDocsRemote({ silent: true }); } catch (_) { }
       }
       activeMode = 'cadernos-suporte';
       await openCadernoAtTag(null, tag);
