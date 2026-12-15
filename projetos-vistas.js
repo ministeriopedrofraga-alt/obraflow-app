@@ -14,6 +14,10 @@
   const MARKUPS_STORE_KEY = 'obraflow_prancha_markups_v1';
   const MARKUPS_PENDING_SYNC_KEY = 'obraflow_prancha_markups_pending_v1';
   const MARKUPS_META_KEY = 'prancha_2d_markups_v1';
+  const CHILLER_STORE_KEY = 'obraflow_proj_chillers_v1';
+  const CHILLER_PENDING_SYNC_KEY = 'obraflow_proj_chillers_pending_v1';
+  const CHILLER_META_KEY = 'prancha_chiller_config_v1';
+  const CHILLER_ACTIVE_UNIT_KEY = 'obraflow_proj_active_chiller_v1';
   const HIDDEN_DOCS_KEY = 'obraflow_proj_hidden_docs_v1';
   const DOC_KIND_OVERRIDES_KEY = 'obraflow_proj_doc_kind_overrides_v1';
 
@@ -57,6 +61,7 @@
   let pranchaPanY = 0;
   let pranchaTags = []; // [{ tag, xPct, yPct, wPct, hPct, raw }]
   let pranchaTextItems = []; // [{ str, xPct, yPct }]
+  let pranchaDetectedChillers = []; // [{ id, xPct, yPct }] detectados automaticamente no PDF (ex: CH-4-4.3-1)
   let pranchaShowHotspots = true;
   let pranchaTagStyle = 'clean'; // 'clean' (realce exato sem sobreposição) | 'pill' (etiqueta compacta)
   let pranchaMarkMode = false;
@@ -71,6 +76,7 @@
   let pranchaActiveVistaId = 'geral';
   let hiResTimer = null;
   let hiResRenderTask = null;
+  let pranchaBaseRenderTask = null;
   let hiResToken = 0;
 
   // Marcações de tubos (<=2" ou vinculados a TAG) e regiões de cavaletes salvas (Local + Supabase)
@@ -79,6 +85,15 @@
   let markupsSyncTimer = null;
   let markupsLoadedRemote = false;
   let draftShape = null; // desenho em andamento no SVG
+
+  // Modo Chiller (Prancha Típica 14x: 7 Sul + 7 Norte + Pins clicáveis na Planta Geral)
+  let chillerConfigMap = {}; // dhId -> { dhId, typicalPranchaId, typicalPranchaCode, typicalTags[], generalPranchaId, generalPranchaCode, units[], pins{}, updatedAt }
+  let activeChillerUnitId = localStorage.getItem(CHILLER_ACTIVE_UNIT_KEY) || 'CH-S01';
+  let chillerPinEditMode = false;
+  let chillerSyncTimer = null;
+  let chillerLoadedRemote = false;
+  let chillerSyncInFlight = null;
+  let chillerAutoEnsureGuard = new Set(); // evita loop reentrante por dhId+assinatura
 
   // Estado do Caderno de Fabricação
   let cadernoPdfDoc = null;
@@ -121,7 +136,10 @@
   }
 
   function stripTagInstanceSuffix(raw) {
-    return String(raw || '').replace(/\s*#\d+$/, '').trim();
+    return String(raw || '')
+      .replace(/-CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*$/i, '')
+      .replace(/\s*#\d+$/, '')
+      .trim();
   }
 
   function todayLocalStr() {
@@ -294,10 +312,388 @@
     }, 900);
   }
 
+  /* ================= Modo Chiller (Prancha Típica 14x + Pins na Planta Geral) ================= */
+  function buildDefaultChillerUnits(sulCount = 7, norteCount = 7) {
+    const units = [];
+    for (let i = 1; i <= sulCount; i++) {
+      const p = String(i).padStart(2, '0');
+      units.push({ id: `CH-S${p}`, label: `Chiller Sul ${p}`, short: `S${p}`, side: 'Sul', num: i });
+    }
+    for (let i = 1; i <= norteCount; i++) {
+      const p = String(i).padStart(2, '0');
+      units.push({ id: `CH-N${p}`, label: `Chiller Norte ${p}`, short: `N${p}`, side: 'Norte', num: i });
+    }
+    return units;
+  }
+
+  function buildDefaultChillerPins(units = buildDefaultChillerUnits(), topSide = 'Norte') {
+    const pins = {};
+    const topUnits = units.filter(u => u.side === topSide);
+    const botUnits = units.filter(u => u.side !== topSide);
+    const placeRow = (arr, yPct) => {
+      const n = Math.max(1, arr.length);
+      const xStart = 0.175;
+      const xEnd = 0.59;
+      arr.forEach((u, idx) => {
+        const xPct = n === 1 ? (xStart + xEnd) / 2 : xStart + ((xEnd - xStart) * idx) / (n - 1);
+        pins[u.id] = { xPct: Number(xPct.toFixed(4)), yPct };
+      });
+    };
+    placeRow(topUnits, 0.44);
+    placeRow(botUnits, 0.81);
+    return pins;
+  }
+
+  function loadChillerConfigLocal() {
+    try {
+      const raw = localStorage.getItem(CHILLER_STORE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      chillerConfigMap = parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      chillerConfigMap = {};
+    }
+  }
+
+  function saveChillerConfigLocal() {
+    try {
+      localStorage.setItem(CHILLER_STORE_KEY, JSON.stringify(chillerConfigMap));
+    } catch (e) {
+      console.warn('ProjetosVistas: falha ao salvar config de Chillers localmente', e);
+    }
+  }
+
+  function mergeChillerConfigs(localObj, remoteObj) {
+    const merged = Object.assign({}, remoteObj || {});
+    Object.entries(localObj || {}).forEach(([k, v]) => {
+      if (!v) return;
+      const r = merged[k];
+      if (!r || String(v.updatedAt || '') >= String(r.updatedAt || '')) {
+        merged[k] = v;
+      }
+    });
+    return merged;
+  }
+
+  function hasPendingChillerSync() {
+    try { return localStorage.getItem(CHILLER_PENDING_SYNC_KEY) === '1'; } catch (_) { return false; }
+  }
+
+  function setPendingChillerSync(pending) {
+    try {
+      if (pending) localStorage.setItem(CHILLER_PENDING_SYNC_KEY, '1');
+      else localStorage.removeItem(CHILLER_PENDING_SYNC_KEY);
+    } catch (_) { }
+    try { window.ObraflowOfflineSync?.refresh?.(); } catch (_) { }
+  }
+
+  async function pullChillerConfigRemote() {
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return;
+    if (hasPendingChillerSync()) {
+      await syncChillerConfigNow();
+      return;
+    }
+    try {
+      const rows = await supabaseRestRequest(`app_metadata?key=eq.${CHILLER_META_KEY}&select=value`, {
+        method: 'GET',
+        queueOffline: false,
+        flushPending: false,
+        timeoutMs: 12000
+      });
+      const remoteVal = Array.isArray(rows) && rows[0]?.value?.configs ? rows[0].value.configs : null;
+      if (remoteVal && typeof remoteVal === 'object') {
+        chillerConfigMap = mergeChillerConfigs(chillerConfigMap, remoteVal);
+        saveChillerConfigLocal();
+        chillerLoadedRemote = true;
+        autoEnsureAllChillerSpools(activeDhId, { silent: false });
+        renderChillerBar();
+        renderChillerGeneralPins();
+      }
+    } catch (e) {
+      console.warn('ProjetosVistas: aviso ao buscar config de Chillers remota:', e);
+    }
+  }
+
+  async function syncChillerConfigNow() {
+    if (chillerSyncInFlight) return chillerSyncInFlight;
+    if (typeof supabaseRestRequest !== 'function' || navigator.onLine === false) return false;
+    chillerSyncInFlight = (async () => {
+      try {
+        const rows = await supabaseRestRequest(`app_metadata?key=eq.${CHILLER_META_KEY}&select=value`, {
+          method: 'GET',
+          queueOffline: false,
+          flushPending: false,
+          timeoutMs: 12000
+        });
+        const remoteVal = Array.isArray(rows) && rows[0]?.value?.configs ? rows[0].value.configs : {};
+        chillerConfigMap = mergeChillerConfigs(chillerConfigMap, remoteVal);
+        saveChillerConfigLocal();
+        await supabaseRestRequest('app_metadata?on_conflict=key', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates' },
+          body: JSON.stringify({
+            key: CHILLER_META_KEY,
+            value: {
+              version: 1,
+              updatedAt: new Date().toISOString(),
+              updatedBy: window.currentUser?.name || 'Operador',
+              configs: chillerConfigMap
+            }
+          }),
+          queueOffline: false,
+          timeoutMs: 15000
+        });
+        chillerLoadedRemote = true;
+        setPendingChillerSync(false);
+        return true;
+      } catch (e) {
+        console.warn('ProjetosVistas: falha ao sincronizar config de Chillers (salvo offline):', e);
+        return false;
+      } finally {
+        chillerSyncInFlight = null;
+      }
+    })();
+    return chillerSyncInFlight;
+  }
+
+  function scheduleChillerConfigSync() {
+    saveChillerConfigLocal();
+    setPendingChillerSync(true);
+    if (chillerSyncTimer) clearTimeout(chillerSyncTimer);
+    if (navigator.onLine === false) return;
+    chillerSyncTimer = setTimeout(() => {
+      chillerSyncTimer = null;
+      syncChillerConfigNow();
+    }, 800);
+  }
+
+  function getChillerConfig(dhId = activeDhId) {
+    return chillerConfigMap[dhId] || null;
+  }
+
+  function ensureChillerConfig(dhId = activeDhId) {
+    let cfg = chillerConfigMap[dhId];
+    if (!cfg) {
+      const units = buildDefaultChillerUnits(7, 7);
+      cfg = {
+        dhId,
+        typicalPranchaId: null,
+        typicalPranchaCode: '',
+        typicalTags: [],
+        generalPranchaId: null,
+        generalPranchaCode: '',
+        topSide: 'Norte',
+        units,
+        pins: buildDefaultChillerPins(units, 'Norte'),
+        updatedAt: new Date().toISOString()
+      };
+      chillerConfigMap[dhId] = cfg;
+    }
+    if (!Array.isArray(cfg.units) || !cfg.units.length) {
+      cfg.units = buildDefaultChillerUnits(7, 7);
+    }
+    if (!cfg.pins || typeof cfg.pins !== 'object') {
+      cfg.pins = buildDefaultChillerPins(cfg.units, cfg.topSide || 'Norte');
+    }
+    return cfg;
+  }
+
+  function isCurrentPranchaTypical() {
+    if (isSupportMode() || !activePranchaId) return false;
+    const cfg = getChillerConfig(activeDhId);
+    return Boolean(cfg && cfg.typicalPranchaId && cfg.typicalPranchaId === activePranchaId);
+  }
+
+  function isCurrentPranchaGeneral() {
+    if (isSupportMode() || !activePranchaId) return false;
+    const cfg = getChillerConfig(activeDhId);
+    return Boolean(cfg && cfg.generalPranchaId && cfg.generalPranchaId === activePranchaId);
+  }
+
+  function getActiveChillerUnit() {
+    if (!isCurrentPranchaTypical()) return null;
+    const cfg = getChillerConfig(activeDhId);
+    if (!cfg || !Array.isArray(cfg.units) || !cfg.units.length) return null;
+    return cfg.units.find(u => u.id === activeChillerUnitId) || cfg.units[0];
+  }
+
+  function getChillerUnitById(unitId, dhId = activeDhId) {
+    if (!unitId) return null;
+    const up = String(unitId).trim().toUpperCase();
+    const cfg = getChillerConfig(dhId);
+    if (cfg && Array.isArray(cfg.units)) {
+      const found = cfg.units.find(u => u.id.toUpperCase() === up);
+      if (found) return found;
+    }
+    const m = /^CH-([SN])(\d{1,2})$/i.exec(up);
+    if (m) {
+      const side = m[1].toUpperCase() === 'S' ? 'Sul' : 'Norte';
+      const pad = m[2].padStart(2, '0');
+      return { id: `CH-${m[1].toUpperCase()}${pad}`, label: `Chiller ${side} ${pad}`, short: `${m[1].toUpperCase()}${pad}`, side, num: parseInt(m[2], 10) };
+    }
+    if (/^CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*$/i.test(up)) {
+      return { id: up, label: `Chiller ${up}`, short: up, side: 'Chillers', num: 0 };
+    }
+    return null;
+  }
+
+  function parseChillerUnitFromTag(rawTag) {
+    const m = /-(CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*)$/i.exec(String(rawTag || '').trim());
+    return m ? m[1].toUpperCase() : null;
+  }
+
+  function applyDetectedChillersFromPdf(cfg, detectedList, { forcePins = false, silent = false } = {}) {
+    if (!cfg || !Array.isArray(detectedList) || detectedList.length < 2) return false;
+    const ys = detectedList.map(d => d.yPct).sort((a, b) => a - b);
+    const midY = (ys[0] + ys[ys.length - 1]) / 2;
+    const spreadY = ys[ys.length - 1] - ys[0];
+    const topSide = cfg.topSide || 'Norte';
+    const botSide = topSide === 'Norte' ? 'Sul' : 'Norte';
+
+    const topItems = [];
+    const botItems = [];
+    detectedList.forEach(d => {
+      if (spreadY > 0.08 && d.yPct > midY) botItems.push(d);
+      else topItems.push(d);
+    });
+    topItems.sort((a, b) => a.xPct - b.xPct);
+    botItems.sort((a, b) => a.xPct - b.xPct);
+
+    const newUnits = [];
+    const newPins = forcePins ? {} : Object.assign({}, cfg.pins || {});
+    const addSide = (arr, side) => {
+      arr.forEach((d, idx) => {
+        newUnits.push({
+          id: d.id,
+          label: `Chiller ${d.id}`,
+          short: d.id,
+          side,
+          num: idx + 1
+        });
+        if (forcePins || !newPins[d.id]) {
+          newPins[d.id] = {
+            xPct: Number(d.xPct.toFixed(4)),
+            yPct: Number(Math.max(0.03, d.yPct - 0.015).toFixed(4))
+          };
+        }
+      });
+    };
+    addSide(botItems, botSide);
+    addSide(topItems, topSide);
+
+    cfg.units = newUnits;
+    cfg.pins = newPins;
+    cfg.autoDetectedTags = true;
+    cfg.updatedAt = new Date().toISOString();
+    if (!cfg.units.some(u => u.id === activeChillerUnitId) && cfg.units.length) {
+      activeChillerUnitId = cfg.units[0].id;
+      safeLocalSet(CHILLER_ACTIVE_UNIT_KEY, activeChillerUnitId);
+    }
+    scheduleChillerConfigSync();
+    autoEnsureAllChillerSpools(cfg.dhId || activeDhId, { silent: false });
+    if (!silent && typeof toast === 'function') {
+      toast(`❄️ ${newUnits.length} TAGs de Chillers detectadas automaticamente do PDF (${newUnits[0]?.id} … ${newUnits[newUnits.length - 1]?.id})!`);
+    }
+    return true;
+  }
+
+  function formatScopedChillerTag(baseTag, unitId) {
+    const clean = String(baseTag || '').trim();
+    if (!clean || !unitId) return clean;
+    if (parseChillerUnitFromTag(clean)) return clean;
+    return `${clean}-${String(unitId).trim().toUpperCase()}`;
+  }
+
+  function resolveScopedTag(tag, explicitUnitId = null) {
+    const clean = String(tag || '').trim();
+    if (!clean) return clean;
+    if (parseChillerUnitFromTag(clean)) return clean;
+    if (explicitUnitId) return formatScopedChillerTag(clean, explicitUnitId);
+    const activeUnit = getActiveChillerUnit();
+    return activeUnit ? formatScopedChillerTag(clean, activeUnit.id) : clean;
+  }
+
+  function computeChillerUnitStats(unitId, dhId = activeDhId) {
+    const cfg = getChillerConfig(dhId);
+    const dhCode = (catalog?.dhs || []).find(d => d.id === dhId)?.dhCode || getActiveDhCode();
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    const upUnit = String(unitId || '').trim().toUpperCase();
+    const unitObj = cfg?.units?.find(u => u.id.toUpperCase() === upUnit) || null;
+    const unitLabelNorm = unitObj ? normalizeTag(unitObj.label) : '';
+
+    // Indexa todos os spools deste Chiller direto do spoolDb (priorizando status instalado/mais recente)
+    const statusRank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
+    const byNorm = new Map();
+    const unitSpools = [];
+    const list = getSpoolsList();
+    for (const it of list) {
+      if (!it || !it.number) continue;
+      const itDh = typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh;
+      if (itDh !== dhNorm) continue;
+      const parsedUnit = parseChillerUnitFromTag(it.number);
+      const isThisUnit = parsedUnit === upUnit || (unitLabelNorm && normalizeTag(it.subArea) === unitLabelNorm);
+      if (!isThisUnit) continue;
+      unitSpools.push(it);
+      const n = normalizeTag(it.number);
+      const prev = byNorm.get(n);
+      if (!prev || (statusRank[it.status] || 0) > (statusRank[prev.status] || 0)
+        || ((statusRank[it.status] || 0) === (statusRank[prev.status] || 0) && String(it.updatedAt || '') > String(prev.updatedAt || ''))) {
+        byNorm.set(n, it);
+      }
+    }
+
+    let tags = [];
+    if (isCurrentPranchaTypical() && dhId === activeDhId && pranchaTags.length) {
+      tags = Array.from(new Set(pranchaTags.map(t => t.tag)));
+    } else if (cfg && Array.isArray(cfg.typicalTags) && cfg.typicalTags.length) {
+      tags = cfg.typicalTags;
+    }
+
+    let total = 0, installed = 0, installedToday = 0, received = 0, rejected = 0, returned = 0, pending = 0;
+    if (tags.length) {
+      total = tags.length;
+      tags.forEach(baseTag => {
+        const scoped = formatScopedChillerTag(baseTag, upUnit);
+        const sp = byNorm.get(normalizeTag(scoped)) || findSpoolByTag(scoped, dhCode, { raw: true });
+        const stKey = getVisualStatusKey(sp);
+        if (stKey === 'installed-today') { installed++; installedToday++; }
+        else if (stKey === 'installed') installed++;
+        else if (stKey === 'received') received++;
+        else if (stKey === 'rejected') rejected++;
+        else if (stKey === 'returned') returned++;
+        else pending++;
+      });
+    } else if (unitSpools.length) {
+      // Fallback direto pelos spools cadastrados do Chiller caso typicalTags ainda não tenha sido lido
+      const uniqueUnitSpools = Array.from(byNorm.values());
+      total = uniqueUnitSpools.length;
+      uniqueUnitSpools.forEach(sp => {
+        const stKey = getVisualStatusKey(sp);
+        if (stKey === 'installed-today') { installed++; installedToday++; }
+        else if (stKey === 'installed') installed++;
+        else if (stKey === 'received') received++;
+        else if (stKey === 'rejected') rejected++;
+        else if (stKey === 'returned') returned++;
+        else pending++;
+      });
+    }
+
+    const pct = total ? Math.round((installed / total) * 100) : 0;
+    let state = 'pending';
+    if (total > 0 && installed >= total) state = 'done';
+    else if (installedToday > 0) state = 'today';
+    else if (installed > 0) state = 'progress';
+    else if (received > 0) state = 'received';
+    else if (rejected > 0) state = 'rejected';
+    return { total, installed, installedToday, received, rejected, returned, pending, pct, state };
+  }
+
   loadMarkupsLocal();
+  loadChillerConfigLocal();
   window.addEventListener('online', () => {
     if (hasPendingMarkupsSync()) syncMarkupsNow();
     else if (rootContainer) pullMarkupsRemote();
+    if (hasPendingChillerSync()) syncChillerConfigNow();
+    else if (rootContainer) pullChillerConfigRemote();
     if (rootContainer) syncCustomDocsWithCloud({ silent: true }).catch(() => { });
     updateOfflineCacheBtnUi();
   });
@@ -982,6 +1378,7 @@
   function matchesStatusFilter(stKey) {
     if (pranchaStatusFilter === 'all') return true;
     if (pranchaStatusFilter === 'installed') return stKey === 'installed' || stKey === 'installed-today';
+    if (pranchaStatusFilter === 'not-started') return stKey === 'not-started' || stKey === 'unregistered';
     return stKey === pranchaStatusFilter;
   }
 
@@ -1154,7 +1551,9 @@
   }
 
   function getActivePranchaKey() {
-    return `${isSupportMode() ? 'sup::' : ''}${activeDhId}::${activePranchaId || 'none'}::p${pranchaPageNum}`;
+    const unit = getActiveChillerUnit();
+    const unitPart = unit ? `::unit::${unit.id}` : '';
+    return `${isSupportMode() ? 'sup::' : ''}${activeDhId}::${activePranchaId || 'none'}::p${pranchaPageNum}${unitPart}`;
   }
 
   function getActivePranchaMarkups() {
@@ -1294,8 +1693,9 @@
     return [...base, ...custom];
   }
 
-  function findSpoolByTag(tag, dhCode = getActiveDhCode()) {
-    const norm = normalizeTag(tag);
+  function findSpoolByTag(tag, dhCode = getActiveDhCode(), opts = null) {
+    const effectiveTag = opts?.raw ? String(tag || '').trim() : resolveScopedTag(tag, opts?.unitId);
+    const norm = normalizeTag(effectiveTag);
     if (!norm) return null;
     const list = getSpoolsList();
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
@@ -1305,8 +1705,15 @@
       return n === norm || n.endsWith('-' + norm) || n.endsWith('/' + norm) || n === ('SP' + norm);
     });
     if (!exact.length) return null;
-    const sameDh = exact.find(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
-    return sameDh || exact[0];
+    const sameDhList = exact.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
+    const pool = sameDhList.length ? sameDhList : exact;
+    if (pool.length === 1) return pool[0];
+    const rank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
+    return pool.slice().sort((a, b) => {
+      const dr = (rank[b.status] || 0) - (rank[a.status] || 0);
+      if (dr !== 0) return dr;
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    })[0];
   }
 
   function resolveUniversalSector(rawAreaName = '', docObj = null) {
@@ -1350,8 +1757,9 @@
     };
   }
 
-  function ensureSpoolForTag(tag, areaName = '', dhCode = getActiveDhCode()) {
-    let existing = findSpoolByTag(tag, dhCode);
+  function ensureSpoolForTag(tag, areaName = '', dhCode = getActiveDhCode(), opts = null) {
+    const effectiveTag = opts?.raw ? String(tag || '').trim() : resolveScopedTag(tag, opts?.unitId);
+    let existing = findSpoolByTag(effectiveTag, dhCode, { raw: true });
     if (existing) return existing;
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
     const curDoc = (typeof getActiveSheetList === 'function' ? getActiveSheetList().find(p => p.id === activePranchaId) : null)
@@ -1366,7 +1774,7 @@
       const newSup = {
         id: 'support-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
         kind: 'support',
-        number: String(tag).trim(),
+        number: String(effectiveTag).trim(),
         dh: dhNorm,
         area: loc.area,
         sectorName: loc.sectorName,
@@ -1378,17 +1786,21 @@
         updatedAt: new Date().toISOString()
       };
       spoolSupportDb.push(newSup);
-      if (typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+      if (!opts?.skipSave && typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
       return newSup;
     }
 
     if (typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return null;
-    const loc = resolveUniversalSector(areaName || curDoc?.area || '', curDoc);
-    const baseTag = stripTagInstanceSuffix(tag);
-    const baseSpool = baseTag && baseTag !== String(tag).trim() ? findSpoolByTag(baseTag, dhCode) : null;
+    const unitId = parseChillerUnitFromTag(effectiveTag);
+    const unitObj = unitId ? getChillerUnitById(unitId, activeDhId) : null;
+    const loc = unitObj
+      ? { area: 'cag', sectorName: 'CAG', subArea: unitObj.label }
+      : resolveUniversalSector(areaName || curDoc?.area || '', curDoc);
+    const baseTag = stripTagInstanceSuffix(effectiveTag);
+    const baseSpool = baseTag && baseTag !== String(effectiveTag).trim() ? findSpoolByTag(baseTag, dhCode, { raw: true }) : null;
     const newItem = {
       id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      number: String(tag).trim(),
+      number: String(effectiveTag).trim(),
       part: baseSpool?.part || '',
       dh: dhNorm,
       area: loc.area,
@@ -1399,12 +1811,14 @@
       type: baseSpool?.type || undefined,
       cadernoPage: baseSpool?.cadernoPage || undefined,
       status: 'not-started',
-      notes: baseSpool ? `Instância individual da TAG ${baseTag} · Prancha (${dhNorm})` : `Cadastrado via Prancha (${dhNorm})`,
+      notes: unitObj
+        ? `${unitObj.label} (${unitObj.id}) · TAG típica ${baseTag} · ${curDoc?.code || 'Prancha Típica'} (${dhNorm})`
+        : (baseSpool ? `Instância individual da TAG ${baseTag} · Prancha (${dhNorm})` : `Cadastrado via Prancha (${dhNorm})`),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
     spoolDb.push(newItem);
-    if (typeof spoolSaveAll === 'function') spoolSaveAll(spoolDb);
+    if (!opts?.skipSave && typeof spoolSaveAll === 'function') spoolSaveAll(spoolDb);
     return newItem;
   }
 
@@ -1467,7 +1881,10 @@
         liveItem.receivedDate = targetDate;
       }
       if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb, { syncDelayMs: 150 });
+      if (typeof spoolFlushPendingItemEvents === 'function') spoolFlushPendingItemEvents().catch(() => false);
       if (typeof renderSpools === 'function') renderSpools();
+    } else if (typeof spoolFlushPendingItemEvents === 'function') {
+      spoolFlushPendingItemEvents().catch(() => false);
     }
     // Se já houver marcação manual de tubo vinculada a esta TAG, sincroniza o status dela (sem traçar tubos automaticamente)
     if (activeMode === 'pranchas') {
@@ -1982,9 +2399,20 @@
     }
     activePranchaId = prancha.id;
     pranchaSelectedTag = null;
+    pranchaSelectedMarkupId = null;
     pranchaActiveVistaId = 'geral';
+    chillerPinEditMode = false;
+    clearHiResOverlay();
+    if (pranchaBaseRenderTask) {
+      try { pranchaBaseRenderTask.cancel(); } catch (_) { }
+      pranchaBaseRenderTask = null;
+    }
+    if ($('pvTagCard')) $('pvTagCard').hidden = true;
+    if ($('pvMarkupPopover')) $('pvMarkupPopover').hidden = true;
     renderPranchaSidebarList();
     renderVistasBar(prancha);
+    renderChillerBar();
+    renderChillerGeneralPins();
 
     const token = ++pranchaRenderToken;
     setBusy(`Carregando prancha ${prancha.code}…`);
@@ -2076,10 +2504,28 @@
       hw.style.height = pranchaBaseH + 'px';
     }
 
-    const ctx = canvas.getContext('2d', { alpha: false });
+    clearHiResOverlay();
+    if (pranchaBaseRenderTask) {
+      try { pranchaBaseRenderTask.cancel(); } catch (_) { }
+      pranchaBaseRenderTask = null;
+    }
+
+    const ctx = canvas.getContext('2d');
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    ctx.restore();
+
+    try {
+      pranchaBaseRenderTask = page.render({ canvasContext: ctx, viewport: vp });
+      await pranchaBaseRenderTask.promise;
+    } catch (renderErr) {
+      if (renderErr && renderErr.name === 'RenderingCancelledException') return;
+      throw renderErr;
+    } finally {
+      pranchaBaseRenderTask = null;
+    }
     if (token !== pranchaRenderToken) return;
 
     // Extrai todos os textos vetoriais e anotações AutoCAD SHX da prancha para identificar TAGs automaticamente
@@ -2090,13 +2536,39 @@
     if (token !== pranchaRenderToken) return;
 
     extractTagsAndHeadingsFromText(textContent, vp, prancha, annotations);
+    if (isCurrentPranchaTypical() && pranchaTags.length) {
+      const cfg = getChillerConfig(activeDhId);
+      const uniqueBase = Array.from(new Set(pranchaTags.map(t => t.tag)));
+      if (cfg && JSON.stringify(cfg.typicalTags || []) !== JSON.stringify(uniqueBase)) {
+        cfg.typicalTags = uniqueBase;
+        cfg.updatedAt = new Date().toISOString();
+        scheduleChillerConfigSync();
+      }
+    }
+    if (isCurrentPranchaGeneral() && pranchaDetectedChillers.length >= 2) {
+      const cfg = getChillerConfig(activeDhId);
+      const hasStaleValveTags = cfg && Array.isArray(cfg.units) && cfg.units.some(u => /^CH-\d+\.\d+-\d+-\d+$/i.test(u.id));
+      const foundMoreReal = cfg && Array.isArray(cfg.units) && pranchaDetectedChillers.length > cfg.units.length && pranchaDetectedChillers.length <= 24;
+      if (cfg && (!cfg.autoDetectedTags || hasStaleValveTags || foundMoreReal)) {
+        applyDetectedChillersFromPdf(cfg, pranchaDetectedChillers, { forcePins: true, silent: false });
+      }
+    }
+    autoEnsureAllChillerSpools(activeDhId, { silent: false });
+    renderChillerBar();
     renderPranchaHotspots();
+    renderChillerGeneralPins();
     renderPranchaMarkups();
     renderPranchaTagsPanel();
     ensurePranchaCadernosScanned();
     fitPranchaToViewport();
 
-    if (pranchaTags.length === 0) {
+    if (isCurrentPranchaTypical()) {
+      const u = getActiveChillerUnit();
+      const st = u ? computeChillerUnitStats(u.id, activeDhId) : null;
+      setStatusMsg(`❄️ ${u ? `${u.label} (${u.id})` : 'Prancha Típica'} · ${pranchaTags.length} TAGs · ${st ? `${st.installed}/${st.total} instalados (${st.pct}%)` : ''} · Pinte TAGs e tubos individualmente para este Chiller.`);
+    } else if (isCurrentPranchaGeneral()) {
+      setStatusMsg(`🗺️ ${prancha.code} · Planta Geral dos Chillers · Clique em qualquer Chiller na planta para abrir e pintar seus spools (ou use 📍 Mover Pins para alinhar).`);
+    } else if (pranchaTags.length === 0) {
       setStatusMsg(`⚠️ ${prancha.code}: nenhuma TAG selecionável detectada no PDF (texto vetorizado/SHX ou sem camada de texto). Use 🖍️ Marcar Tubo para pintar os trechos.`);
     } else {
       setStatusMsg(`${prancha.code} · ${pranchaTags.length} TAGs · 🔵 Azul = Instalado Hoje · 🟢 Verde = Instalado Anterior · Use 🖍️ Marcar Tubo ou ⬜ Cavalete para pintar trechos.`);
@@ -2185,7 +2657,11 @@
   function extractTagsAndHeadingsFromText(textContent, vp, prancha, annotations = []) {
     pranchaTags = [];
     pranchaTextItems = [];
+    pranchaDetectedChillers = [];
     const seenPositions = [];
+    const seenChillerIds = new Set();
+    // Casa TAGs reais de equipamento Chiller (ex: CH-4-4.1-1, CH-SC-Z-2-1, CH-SC2-1), ignorando válvulas (EV-CH-..., VBO-CH-..., sufixo -01..-09)
+    const CHILLER_EQUIP_RE = /(?:^|[\s(,;])(CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)+)(?=$|[\s),;])/gi;
     const supportMode = isSupportMode();
     const VALVE_TAG_RE = /\b(?:VBO|VEF|VBL|VRE|VGV|VGL|VRT|VMO|VPC|VPR|VAG)-[A-Z0-9]+(?:[.-][A-Z0-9]+)+\b/gi;
     const valveTags = [];
@@ -2328,6 +2804,29 @@
         pranchaTextItems.push({ str: raw.toUpperCase(), xPct, yPct });
       }
 
+      // Detecta TAGs reais de Chillers na planta geral (ex: CH-4-4.1-1, CH-SC-Z-2-1, etc.), ignorando válvulas (EV-CH-..., VBO-CH-..., -01/-02/-03/-04)
+      if (!supportMode && /(?:^|[\s(,;])CH-[A-Z0-9]/i.test(raw)) {
+        CHILLER_EQUIP_RE.lastIndex = 0;
+        const foundHere = [];
+        let cm;
+        while ((cm = CHILLER_EQUIP_RE.exec(raw)) !== null) {
+          const cand = cm[1].toUpperCase();
+          // Precisa conter dígito e não pode ter sufixo de válvula/instrumento (-01, -02, -03, -04, etc.)
+          if (!/\d/.test(cand)) continue;
+          if (/-0\d$/.test(cand)) continue;
+          foundHere.push(cand);
+        }
+        if (foundHere.length) {
+          foundHere.forEach((cid, idx) => {
+            if (seenChillerIds.has(cid)) return;
+            seenChillerIds.add(cid);
+            const segW = wPct / Math.max(1, foundHere.length);
+            const cx = foundHere.length > 1 ? Math.min(0.99, xPct - wPct * 0.5 + segW * (idx + 0.5)) : xPct;
+            pranchaDetectedChillers.push({ id: cid, xPct: cx, yPct });
+          });
+        }
+      }
+
       if (supportMode) {
         // Modo Suportes: detecta códigos como ST-0011, ST-0138, ST-0025, SUP-001 (horizontal ou vertical!)
         const matches = raw.match(SUPPORT_TAG_RE);
@@ -2462,9 +2961,9 @@
       const stKey = getVisualStatusKey(sp);
       const visible = !hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(t.tag));
       if (!visible) {
-        // Oculta visualmente o quadradinho/TAG desenhado no PDF para itens fora do filtro ativo
-        const maskW = Math.min(0.11, (t.wPct || 0.012) * 1.45);
-        const maskH = Math.min(0.11, (t.hPct || 0.009) * 1.80);
+        // Oculta apenas o texto da TAG fora do filtro usando caixa justa (sem invadir tubos/linhas do desenho)
+        const maskW = Math.min(0.08, (t.wPct || 0.012) * 0.96);
+        const maskH = Math.min(0.08, (t.hPct || 0.009) * 0.96);
         const maskStyle = `left:${(t.xPct * 100).toFixed(3)}%;top:${(t.yPct * 100).toFixed(3)}%;width:${(maskW * 100).toFixed(3)}%;height:${(maskH * 100).toFixed(3)}%;`;
         return `<span class="pv-hotspot-mask" aria-hidden="true" style="${maskStyle}"></span>`;
       }
@@ -3059,11 +3558,15 @@
       ? spoolSectorDisplayName(sp)
       : (sp?.sectorName || sp?.area || areaName || curPrancha?.area || '—');
 
+    const activeChUnit = !isSup ? getActiveChillerUnit() : null;
+    const displayTagHeading = activeChUnit ? `${tag} · ${activeChUnit.id}` : tag;
+
     card.innerHTML = `
       <div class="pv-card-head">
         <div>
           <span class="pv-st-badge" style="background:${st.bg};color:${st.css};border-color:${st.border};">${st.icon} ${st.label}</span>
-          <h3>${isSup ? '🔩 Suporte' : '🧵 Spool TAG'} ${escHtml(tag)}</h3>
+          ${activeChUnit ? `<span class="pv-ch-card-badge">❄️ ${escHtml(activeChUnit.label)}</span>` : ''}
+          <h3>${isSup ? '🔩 Suporte' : '🧵 Spool TAG'} ${escHtml(displayTagHeading)}</h3>
         </div>
         <button type="button" class="pv-card-x" id="pvTagCardClose" aria-label="Fechar">×</button>
       </div>
@@ -3074,6 +3577,7 @@
       ` : ''}
       <dl class="pv-card-dl">
         <dt>DH</dt><dd>${escHtml(dhCode)}</dd>
+        ${activeChUnit ? `<dt>Chiller</dt><dd><b>${escHtml(activeChUnit.label)} (${escHtml(activeChUnit.id)})</b></dd>` : ''}
         ${isSup ? `<dt>Tipo no Caderno</dt><dd><b>${escHtml(baseCode)}</b> (${sameTypeCount} un. na prancha · ${sameTypeInstalled} inst.)</dd>` : (sameTypeCount > 1 ? `<dt>Mesmo N° na Prancha</dt><dd><b>${escHtml(baseTagStr)}</b> (${sameTypeCount} un. separadas · ${sameTypeInstalled} inst.)</dd>` : '')}
         ${isSup && sp?.supportType ? `<dt>Fixação Tipo</dt><dd>${sp.supportType === 'movable' ? '↔️ Móvel' : '🔒 Fixo'}</dd>` : ''}
         <dt>Área / Setor</dt><dd>${escHtml(sector)}</dd>
@@ -4209,7 +4713,8 @@
     const stLabel = isPrevInst ? '🟢 Instalado (Anterior)' : (isTodayInst ? '🔵 Instalado Hoje' : (STATUS_META[pranchaMarkStatus]?.label || pranchaMarkStatus));
 
     const midPt = cleanPts[Math.floor(cleanPts.length / 2)];
-    const nearTag = pranchaSelectedTag || detectNearbySpoolTag(midPt[0], midPt[1]);
+    const nearTagRaw = pranchaSelectedTag || detectNearbySpoolTag(midPt[0], midPt[1]);
+    const nearTag = nearTagRaw ? resolveScopedTag(nearTagRaw) : null;
     markupsMap[id] = {
       id,
       pranchaKey: getActivePranchaKey(),
@@ -4293,7 +4798,7 @@
     });
 
     vp.addEventListener('pointerdown', e => {
-      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-bar, .pv-mark-bar, .pv-touch-zoom, .pv-edge-toggle, button.pv-card-x')) return;
+      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-bar, .pv-mark-bar, .pv-touch-zoom, .pv-edge-toggle, .pv-chiller-pin, .pv-chiller-modal-backdrop, button.pv-card-x')) return;
 
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -4643,6 +5148,619 @@
     }
   }
 
+  /* ================= Barra de Chillers (Prancha Típica 14x & Planta Geral) ================= */
+  function selectChillerUnit(unitId) {
+    const cfg = getChillerConfig(activeDhId);
+    if (!cfg || !Array.isArray(cfg.units)) return;
+    const found = cfg.units.find(u => u.id === unitId);
+    if (!found) return;
+    activeChillerUnitId = found.id;
+    safeLocalSet(CHILLER_ACTIVE_UNIT_KEY, found.id);
+    pranchaSelectedTag = null;
+    const card = $('pvTagCard');
+    if (card) card.hidden = true;
+    renderChillerBar();
+    renderPranchaHotspots();
+    renderPranchaMarkups();
+    renderPranchaTagsPanel();
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const st = computeChillerUnitStats(found.id, activeDhId);
+    setStatusMsg(`❄️ ${found.label} (${found.id}) · ${st.installed}/${st.total} instalados (${st.pct}%) · ${st.received} recebidos · ${curPrancha?.code || ''}`);
+  }
+
+  async function openTypicalChiller(unitId) {
+    const cfg = getChillerConfig(activeDhId);
+    if (!cfg || !cfg.typicalPranchaId) {
+      if (typeof toast === 'function') toast('Vincule primeiro a prancha típica do Chiller pelo botão ❄️ Chillers.', true);
+      openChillerConfigModal();
+      return;
+    }
+    if (unitId) {
+      activeChillerUnitId = unitId;
+      safeLocalSet(CHILLER_ACTIVE_UNIT_KEY, unitId);
+    }
+    chillerPinEditMode = false;
+    if (activePranchaId === cfg.typicalPranchaId) {
+      selectChillerUnit(activeChillerUnitId);
+    } else {
+      await loadPrancha(cfg.typicalPranchaId);
+    }
+  }
+
+  async function openGeneralChillerPlan() {
+    const cfg = getChillerConfig(activeDhId);
+    if (!cfg || !cfg.generalPranchaId) {
+      if (typeof toast === 'function') toast('Vincule primeiro a Planta Geral dos 14 Chillers pelo botão ❄️ Chillers.', true);
+      openChillerConfigModal();
+      return;
+    }
+    chillerPinEditMode = false;
+    await loadPrancha(cfg.generalPranchaId);
+  }
+
+  function autoEnsureAllChillerSpools(dhId = activeDhId, { force = false, silent = false } = {}) {
+    const cfg = getChillerConfig(dhId);
+    if (!cfg || !Array.isArray(cfg.units) || !cfg.units.length) return 0;
+    if (typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return 0;
+    // Aguarda a base principal e o IndexedDB dos Chillers carregarem antes de cadastrar automaticamente
+    if (!force && spoolDb.length === 0) return 0;
+    if (!force && typeof spoolChillersIdbReady !== 'undefined' && !spoolChillersIdbReady) {
+      if (typeof window.spoolWaitChillersIdb === 'function') {
+        window.spoolWaitChillersIdb().then(() => {
+          autoEnsureAllChillerSpools(dhId, { force: false, silent });
+          renderChillerBar();
+          renderChillerGeneralPins();
+        });
+      }
+      return 0;
+    }
+
+    let baseTags = [];
+    if (isCurrentPranchaTypical() && dhId === activeDhId && pranchaTags.length) {
+      baseTags = Array.from(new Set(pranchaTags.map(t => t.tag)));
+    } else if (Array.isArray(cfg.typicalTags) && cfg.typicalTags.length) {
+      baseTags = cfg.typicalTags;
+    }
+    if (!baseTags.length) return 0;
+
+    const sig = `${dhId}::${cfg.units.map(u => u.id).join(',')}::${baseTags.length}`;
+    if (!force && chillerAutoEnsureGuard.has(sig)) return 0;
+
+    const dhCode = (catalog?.dhs || []).find(d => d.id === dhId)?.dhCode || getActiveDhCode();
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    const now = new Date().toISOString();
+
+    const existingByNorm = new Map();
+    spoolDb.forEach(it => {
+      const itDh = typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh;
+      if (itDh !== dhNorm) return;
+      const n = normalizeTag(it.number);
+      if (n && !existingByNorm.has(n)) existingByNorm.set(n, it);
+    });
+
+    let added = 0;
+    let migrated = 0;
+    let enriched = 0;
+    const baseSpecByTag = new Map();
+    const firstUnit = cfg.units[0];
+
+    // 1) Aproveita dados técnicos (diâmetro, comprimento, peça, caderno) de spools já cadastrados para 1 chiller
+    // e migra o cadastro base existente para o 1º Chiller (evitando duplicar 15 chillers em vez de 14)
+    baseTags.forEach(baseTag => {
+      const bareNorm = normalizeTag(baseTag);
+      const bareSpool = existingByNorm.get(bareNorm);
+      if (!bareSpool) return;
+      baseSpecByTag.set(baseTag, {
+        part: bareSpool.part || '',
+        diameter: bareSpool.diameter || '',
+        lengthMeters: bareSpool.lengthMeters ?? null,
+        type: bareSpool.type || undefined,
+        cadernoPage: bareSpool.cadernoPage || undefined
+      });
+      if (firstUnit) {
+        const firstScoped = formatScopedChillerTag(baseTag, firstUnit.id);
+        const firstNorm = normalizeTag(firstScoped);
+        if (!existingByNorm.has(firstNorm)) {
+          bareSpool.number = firstScoped;
+          bareSpool.area = 'cag';
+          bareSpool.sectorName = 'CAG';
+          bareSpool.subArea = firstUnit.label;
+          if (!String(bareSpool.notes || '').includes(firstUnit.id)) {
+            bareSpool.notes = bareSpool.notes
+              ? `${bareSpool.notes} · ${firstUnit.label} (${firstUnit.id})`
+              : `${firstUnit.label} (${firstUnit.id}) · TAG típica ${baseTag} (${dhNorm})`;
+          }
+          bareSpool.updatedAt = now;
+          existingByNorm.delete(bareNorm);
+          existingByNorm.set(firstNorm, bareSpool);
+          migrated++;
+        }
+      }
+    });
+
+    // 2) Garante que todas as TAGs típicas existam para TODOS os Chillers da configuração
+    cfg.units.forEach(unit => {
+      baseTags.forEach(baseTag => {
+        const scoped = formatScopedChillerTag(baseTag, unit.id);
+        const norm = normalizeTag(scoped);
+        const spec = baseSpecByTag.get(baseTag);
+        const existing = existingByNorm.get(norm);
+        if (!existing) {
+          const newItem = {
+            id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+            number: scoped,
+            dh: dhNorm,
+            area: 'cag',
+            subArea: unit.label,
+            status: 'not-started',
+            createdAt: now,
+            updatedAt: now
+          };
+          if (spec?.part) newItem.part = spec.part;
+          if (spec?.diameter) newItem.diameter = spec.diameter;
+          if (spec?.lengthMeters != null && spec?.lengthMeters !== '') newItem.lengthMeters = spec.lengthMeters;
+          if (spec?.type) newItem.type = spec.type;
+          if (spec?.cadernoPage) newItem.cadernoPage = spec.cadernoPage;
+          spoolDb.push(newItem);
+          existingByNorm.set(norm, newItem);
+          added++;
+        } else if (spec) {
+          let touched = false;
+          if (!existing.diameter && spec.diameter) { existing.diameter = spec.diameter; touched = true; }
+          if ((existing.lengthMeters == null || existing.lengthMeters === '') && spec.lengthMeters != null) { existing.lengthMeters = spec.lengthMeters; touched = true; }
+          if (!existing.part && spec.part) { existing.part = spec.part; touched = true; }
+          if (!existing.cadernoPage && spec.cadernoPage) { existing.cadernoPage = spec.cadernoPage; touched = true; }
+          if (!existing.subArea) { existing.subArea = unit.label; touched = true; }
+          if (touched) { existing.updatedAt = now; enriched++; }
+        }
+      });
+    });
+
+    chillerAutoEnsureGuard.add(sig);
+
+    if (added > 0 || migrated > 0 || enriched > 0) {
+      if (typeof spoolSaveAll === 'function') spoolSaveAll(spoolDb, { syncDelayMs: 80 });
+      if (typeof renderSpools === 'function') renderSpools();
+      if (!silent && (added > 0 || migrated > 0) && typeof toast === 'function') {
+        const parts = [];
+        if (added > 0) parts.push(`${added} spools cadastrados`);
+        if (migrated > 0) parts.push(`${migrated} aproveitados do chiller já cadastrado`);
+        toast(`❄️ ${parts.join(' + ')} para os ${cfg.units.length} Chillers (${dhCode} · CAG). Aguarde o selo verde "Supabase Sincronizado".`);
+      }
+    }
+    return added + migrated;
+  }
+
+  function importAllChillersSpools() {
+    const cfg = getChillerConfig(activeDhId);
+    const dhCode = getActiveDhCode();
+    if (!cfg || !Array.isArray(cfg.units) || !cfg.units.length) {
+      if (typeof toast === 'function') toast('Configure primeiro a Prancha Típica dos Chillers.', true);
+      return;
+    }
+    if (isCurrentPranchaTypical() && pranchaTags.length) {
+      cfg.typicalTags = Array.from(new Set(pranchaTags.map(t => t.tag)));
+      cfg.updatedAt = new Date().toISOString();
+      scheduleChillerConfigSync();
+    }
+    if (!Array.isArray(cfg.typicalTags) || !cfg.typicalTags.length) {
+      if (typeof toast === 'function') toast('Abra a Prancha Típica do Chiller primeiro para ler as TAGs automaticamente.', true);
+      return;
+    }
+    const changed = autoEnsureAllChillerSpools(activeDhId, { force: true, silent: false });
+    refreshSpoolVisuals();
+    if (changed === 0 && typeof toast === 'function') {
+      toast(`Todos os ${cfg.units.length * cfg.typicalTags.length} spools dos ${cfg.units.length} Chillers (${dhCode}) já estão cadastrados!`);
+    }
+  }
+
+  function renderChillerBar() {
+    const bar = $('pvChillerBar');
+    const btn = $('pvBtnChillers');
+    const cfg = getChillerConfig(activeDhId);
+    const isTyp = isCurrentPranchaTypical();
+    const isGen = isCurrentPranchaGeneral();
+
+    if (btn) {
+      if (isSupportMode()) {
+        btn.hidden = true;
+      } else {
+        btn.hidden = false;
+        if (isTyp) {
+          const u = getActiveChillerUnit();
+          btn.textContent = `❄️ Típico: ${u ? u.id : '14x'}`;
+          btn.classList.add('on');
+        } else if (isGen) {
+          btn.textContent = `❄️ Geral (${cfg?.units?.length || 14} Ch.)`;
+          btn.classList.add('on');
+        } else {
+          btn.textContent = cfg && (cfg.typicalPranchaId || cfg.generalPranchaId) ? '❄️ Chillers (14)' : '❄️ Modo Chiller';
+          btn.classList.remove('on');
+        }
+      }
+    }
+
+    if (!bar) return;
+    if (isSupportMode() || (!isTyp && !isGen) || !cfg) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+
+    bar.hidden = false;
+    const units = cfg.units || [];
+    const activeUnit = getActiveChillerUnit();
+    let totAll = 0, totInst = 0, totToday = 0, totRec = 0;
+    const statsByUnit = new Map();
+    units.forEach(u => {
+      const st = computeChillerUnitStats(u.id, activeDhId);
+      statsByUnit.set(u.id, st);
+      totAll += st.total;
+      totInst += st.installed;
+      totToday += st.installedToday;
+      totRec += st.received;
+    });
+    const totPct = totAll ? Math.round((totInst / totAll) * 100) : 0;
+
+    const sulUnits = units.filter(u => u.side === 'Sul');
+    const norteUnits = units.filter(u => u.side === 'Norte');
+
+    const renderGroup = (label, arr) => {
+      if (!arr.length) return '';
+      return `
+        <div class="pv-ch-grp">
+          <span class="pv-ch-side-lbl">${escHtml(label)}:</span>
+          ${arr.map(u => {
+            const st = statsByUnit.get(u.id) || { total: 0, installed: 0, pct: 0, state: 'pending' };
+            const isActive = isTyp && activeUnit && activeUnit.id === u.id;
+            const title = `${u.label} (${u.id}) · Instalados: ${st.installed}/${st.total} (${st.pct}%) · Hoje: ${st.installedToday} · Recebidos: ${st.received}`;
+            return `<button type="button" class="pv-ch-pill st-${st.state} ${isActive ? 'on' : ''}" data-ch-unit="${escHtml(u.id)}" title="${escHtml(title)}">
+              <span class="pv-ch-dot"></span>
+              <span class="pv-ch-code">${escHtml(u.id)}</span>
+              <span class="pv-ch-pct">${st.total ? `${st.pct}%` : '—'}</span>
+            </button>`;
+          }).join('')}
+        </div>
+      `;
+    };
+
+    const actionsHtml = isTyp
+      ? `
+        ${cfg.generalPranchaId ? `<button type="button" class="pv-ch-act" id="pvChGoGeneral" title="Voltar para a Planta Geral dos ${units.length} Chillers">🗺️ Planta Geral</button>` : ''}
+        <span class="pv-ch-kpi" style="background:#f0fdf4;border-color:#86efac;color:#166534;font-weight:700;" title="Todos os spools dos ${units.length} Chillers são cadastrados e mantidos automaticamente na Lista de Spools">✓ ${totAll} spools na Lista</span>
+        <button type="button" class="pv-ch-act" id="pvChOpenCfg" title="Configurar pranchas Típica e Geral">⚙️</button>
+      `
+      : `
+        ${pranchaDetectedChillers.length >= 2 ? `<button type="button" class="pv-ch-act" id="pvChDetectPdf" title="Ler automaticamente os nomes reais (ex: CH-4-4.1-1) e posições dos Chillers direto deste PDF">🔍 Ler TAGs do PDF (${pranchaDetectedChillers.length})</button>` : ''}
+        <button type="button" class="pv-ch-act ${chillerPinEditMode ? 'on' : ''}" id="pvChTogglePinEdit" title="Arraste os pins dos Chillers se precisar ajustar a posição">📍 ${chillerPinEditMode ? 'Concluir Pins' : 'Mover Pins'}</button>
+        <button type="button" class="pv-ch-act" id="pvChFlipSides" title="Inverter fileira Norte/Sul na planta geral">↕️ Inverter N/S</button>
+        ${cfg.typicalPranchaId ? `<button type="button" class="pv-ch-act primary" id="pvChGoTypical" title="Abrir a Prancha Típica no Chiller selecionado">🧩 Abrir Típico</button>` : ''}
+        <button type="button" class="pv-ch-act" id="pvChOpenCfg" title="Configurar pranchas Típica e Geral">⚙️</button>
+      `;
+
+    bar.innerHTML = `
+      <div class="pv-ch-top">
+        <div class="pv-ch-summary">
+          <strong>${isTyp ? `❄️ ${escHtml(activeUnit?.label || 'Chiller')} (${escHtml(activeUnit?.id || '')})` : `🗺️ Planta Geral · ${units.length} Chillers`}</strong>
+          <span class="pv-ch-kpi">Total ${units.length} Ch.: <b>${totInst}/${totAll}</b> (${totPct}%) · 🔵 Hoje: <b>${totToday}</b> · 🟡 Receb.: <b>${totRec}</b></span>
+        </div>
+        <div class="pv-ch-actions">${actionsHtml}</div>
+      </div>
+      <div class="pv-ch-rows">
+        ${renderGroup('Sul', sulUnits)}
+        ${renderGroup('Norte', norteUnits)}
+      </div>
+    `;
+
+    bar.querySelectorAll('[data-ch-unit]').forEach(b => {
+      b.onclick = () => {
+        const uid = b.dataset.chUnit;
+        if (isTyp) selectChillerUnit(uid);
+        else openTypicalChiller(uid);
+      };
+    });
+    if ($('pvChGoGeneral')) $('pvChGoGeneral').onclick = () => openGeneralChillerPlan();
+    if ($('pvChGoTypical')) $('pvChGoTypical').onclick = () => openTypicalChiller(activeChillerUnitId);
+    if ($('pvChImportAll')) $('pvChImportAll').onclick = () => importAllChillersSpools();
+    if ($('pvChOpenCfg')) $('pvChOpenCfg').onclick = () => openChillerConfigModal();
+    if ($('pvChTogglePinEdit')) {
+      $('pvChTogglePinEdit').onclick = () => {
+        chillerPinEditMode = !chillerPinEditMode;
+        renderChillerBar();
+        renderChillerGeneralPins();
+        setStatusMsg(chillerPinEditMode
+          ? '📍 Modo Ajuste de Pins ativo: arraste cada etiqueta de Chiller para cima do equipamento na planta e clique em "Concluir Pins".'
+          : '✅ Posições dos 14 Chillers salvas! Clique em qualquer Chiller na planta para abrir e pintar seus spools.');
+      };
+    }
+    if ($('pvChDetectPdf')) {
+      $('pvChDetectPdf').onclick = () => {
+        if (applyDetectedChillersFromPdf(cfg, pranchaDetectedChillers, { forcePins: true, silent: false })) {
+          renderChillerBar();
+          renderChillerGeneralPins();
+        }
+      };
+    }
+    if ($('pvChFlipSides')) {
+      $('pvChFlipSides').onclick = () => {
+        cfg.topSide = cfg.topSide === 'Norte' ? 'Sul' : 'Norte';
+        if (cfg.autoDetectedTags && pranchaDetectedChillers.length >= 2) {
+          applyDetectedChillersFromPdf(cfg, pranchaDetectedChillers, { forcePins: false, silent: true });
+        } else if (cfg.autoDetectedTags) {
+          cfg.units.forEach(u => { u.side = u.side === 'Norte' ? 'Sul' : 'Norte'; });
+          cfg.updatedAt = new Date().toISOString();
+          scheduleChillerConfigSync();
+        } else {
+          cfg.pins = buildDefaultChillerPins(cfg.units, cfg.topSide);
+          cfg.updatedAt = new Date().toISOString();
+          scheduleChillerConfigSync();
+        }
+        renderChillerBar();
+        renderChillerGeneralPins();
+        if (typeof toast === 'function') toast(`Fileira superior alterada para ${cfg.topSide} e inferior para ${cfg.topSide === 'Norte' ? 'Sul' : 'Norte'}.`);
+      };
+    }
+  }
+
+  function renderChillerGeneralPins() {
+    const layer = $('pvChillerPins');
+    if (!layer) return;
+    if (!isCurrentPranchaGeneral()) {
+      layer.innerHTML = '';
+      layer.hidden = true;
+      return;
+    }
+    const cfg = getChillerConfig(activeDhId);
+    if (!cfg || !Array.isArray(cfg.units)) {
+      layer.innerHTML = '';
+      layer.hidden = true;
+      return;
+    }
+    layer.hidden = false;
+    layer.className = 'pv-chiller-pins' + (chillerPinEditMode ? ' is-editing' : '');
+
+    layer.innerHTML = cfg.units.map(u => {
+      const pin = cfg.pins?.[u.id] || { xPct: 0.5, yPct: 0.5 };
+      const st = computeChillerUnitStats(u.id, activeDhId);
+      const countTxt = st.total ? `${st.installed}/${st.total} · ${st.pct}%` : 'Abrir típico';
+      const title = `${u.label} (${u.id}) · Instalados: ${st.installed}/${st.total} (${st.pct}%) · Hoje: ${st.installedToday} · Recebidos: ${st.received} · Pendentes: ${st.pending}`;
+      return `
+        <div class="pv-chiller-pin st-${st.state} ${chillerPinEditMode ? 'is-draggable' : ''}" data-ch-pin="${escHtml(u.id)}" style="left:${(pin.xPct * 100).toFixed(3)}%;top:${(pin.yPct * 100).toFixed(3)}%;" title="${escHtml(title)}">
+          <div class="pv-chpin-head">
+            <span class="pv-chpin-dot"></span>
+            <span class="pv-chpin-id">${escHtml(u.id)}</span>
+          </div>
+          <div class="pv-chpin-bar"><span style="width:${st.pct}%;"></span></div>
+          <div class="pv-chpin-meta">${escHtml(countTxt)}</div>
+        </div>
+      `;
+    }).join('');
+
+    layer.querySelectorAll('.pv-chiller-pin').forEach(pinEl => {
+      const uid = pinEl.dataset.chPin;
+      if (!chillerPinEditMode) {
+        pinEl.onclick = e => {
+          e.stopPropagation();
+          openTypicalChiller(uid);
+        };
+      } else {
+        pinEl.onpointerdown = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          pinEl.setPointerCapture?.(e.pointerId);
+          pinEl.classList.add('is-dragging');
+          const onMove = ev => {
+            const pt = clientToPranchaPct(ev.clientX, ev.clientY);
+            if (!pt) return;
+            const cx = Math.max(0.02, Math.min(0.98, pt.xPct));
+            const cy = Math.max(0.02, Math.min(0.98, pt.yPct));
+            pinEl.style.left = (cx * 100).toFixed(3) + '%';
+            pinEl.style.top = (cy * 100).toFixed(3) + '%';
+            cfg.pins[uid] = { xPct: Number(cx.toFixed(4)), yPct: Number(cy.toFixed(4)) };
+          };
+          const onUp = () => {
+            pinEl.classList.remove('is-dragging');
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            cfg.updatedAt = new Date().toISOString();
+            scheduleChillerConfigSync();
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+        };
+      }
+    });
+  }
+
+  function openChillerConfigModal() {
+    const existing = $('pvChillerModal');
+    if (existing) existing.remove();
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const cfg = getChillerConfig(activeDhId);
+    const dhCode = getActiveDhCode();
+    const sulCount = cfg ? cfg.units.filter(u => u.side === 'Sul').length : 7;
+    const norteCount = cfg ? cfg.units.filter(u => u.side === 'Norte').length : 7;
+    const isTyp = isCurrentPranchaTypical();
+    const isGen = isCurrentPranchaGeneral();
+
+    const modal = document.createElement('div');
+    modal.id = 'pvChillerModal';
+    modal.className = 'pv-chiller-modal-backdrop';
+    modal.innerHTML = `
+      <div class="pv-chiller-modal" role="dialog" aria-label="Configurar Modo Chiller">
+        <div class="pv-chm-head">
+          <div>
+            <h3>❄️ Controle de Chillers — ${escHtml(dhCode)}</h3>
+            <p>Vincule a prancha típica (com as TAGs de 1 Chiller) e a planta geral (com todos os Chillers) para controlar cada Chiller separadamente.</p>
+          </div>
+          <button type="button" class="pv-card-x" id="pvChmClose" aria-label="Fechar">×</button>
+        </div>
+
+        <div class="pv-chm-body">
+          <div class="pv-chm-row">
+            <label>Quantidade de Chillers no ${escHtml(dhCode)}:</label>
+            <div class="pv-chm-counts">
+              <label>Sul: <input type="number" id="pvChmSul" min="0" max="30" value="${sulCount}"></label>
+              <label>Norte: <input type="number" id="pvChmNorte" min="0" max="30" value="${norteCount}"></label>
+              <button type="button" class="pv-btn small" id="pvChmSaveCounts">Atualizar Qtd.</button>
+            </div>
+          </div>
+
+          <div class="pv-chm-card ${isTyp ? 'is-linked' : ''}">
+            <div>
+              <strong>🧩 1. Prancha Típica de 1 Chiller (com as TAGs)</strong>
+              <div class="pv-chm-sub">${cfg?.typicalPranchaCode ? `Vinculada: <b>${escHtml(cfg.typicalPranchaCode)}</b> (${cfg.typicalTags?.length || 0} TAGs)` : 'Nenhuma prancha típica vinculada ainda.'}</div>
+            </div>
+            <div class="pv-chm-btns">
+              ${curPrancha ? `<button type="button" class="pv-btn small primary" id="pvChmSetTypical">${isTyp ? '✓ Esta é a Típica' : 'Usar PRANCHA ATUAL como Típica'}</button>` : ''}
+              ${cfg?.typicalPranchaId ? `<button type="button" class="pv-btn small" id="pvChmUnlinkTypical">Desvincular</button>` : ''}
+            </div>
+          </div>
+
+          <div class="pv-chm-card ${isGen ? 'is-linked' : ''}">
+            <div>
+              <strong>🗺️ 2. Planta Geral da Cobertura (14 Chillers)</strong>
+              <div class="pv-chm-sub">${cfg?.generalPranchaCode ? `Vinculada: <b>${escHtml(cfg.generalPranchaCode)}</b>` : 'Nenhuma planta geral vinculada ainda.'}</div>
+            </div>
+            <div class="pv-chm-btns">
+              ${curPrancha ? `<button type="button" class="pv-btn small primary" id="pvChmSetGeneral">${isGen ? '✓ Esta é a Geral' : 'Usar PRANCHA ATUAL como Geral'}</button>` : ''}
+              ${cfg?.generalPranchaId ? `<button type="button" class="pv-btn small" id="pvChmUnlinkGeneral">Desvincular</button>` : ''}
+            </div>
+          </div>
+
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(modal);
+    const close = () => modal.remove();
+    modal.onclick = e => { if (e.target === modal) close(); };
+    $('pvChmClose').onclick = close;
+
+    if ($('pvChmSaveCounts')) {
+      $('pvChmSaveCounts').onclick = () => {
+        const s = Math.max(0, Math.min(30, parseInt($('pvChmSul').value, 10) || 0));
+        const n = Math.max(0, Math.min(30, parseInt($('pvChmNorte').value, 10) || 0));
+        if (s + n === 0) {
+          if (typeof toast === 'function') toast('Informe pelo menos 1 Chiller.', true);
+          return;
+        }
+        const c = ensureChillerConfig(activeDhId);
+        c.units = buildDefaultChillerUnits(s, n);
+        const defPins = buildDefaultChillerPins(c.units, c.topSide || 'Norte');
+        c.units.forEach(u => {
+          if (!c.pins[u.id]) c.pins[u.id] = defPins[u.id];
+        });
+        c.updatedAt = new Date().toISOString();
+        scheduleChillerConfigSync();
+        renderChillerBar();
+        renderChillerGeneralPins();
+        if (typeof toast === 'function') toast(`Configurado para ${s + n} Chillers (${s} Sul + ${n} Norte).`);
+        openChillerConfigModal();
+      };
+    }
+
+    if ($('pvChmSetTypical') && curPrancha) {
+      $('pvChmSetTypical').onclick = () => {
+        const s = Math.max(0, Math.min(30, parseInt($('pvChmSul').value, 10) || 7));
+        const n = Math.max(0, Math.min(30, parseInt($('pvChmNorte').value, 10) || 7));
+        const c = ensureChillerConfig(activeDhId);
+        if (c.units.length !== s + n) {
+          c.units = buildDefaultChillerUnits(s, n);
+          c.pins = buildDefaultChillerPins(c.units, c.topSide || 'Norte');
+        }
+        c.typicalPranchaId = curPrancha.id;
+        c.typicalPranchaCode = curPrancha.code || curPrancha.area || curPrancha.id;
+        if (pranchaTags.length) {
+          c.typicalTags = Array.from(new Set(pranchaTags.map(t => t.tag)));
+        }
+        if (c.generalPranchaId === curPrancha.id) {
+          c.generalPranchaId = null;
+          c.generalPranchaCode = '';
+        }
+        c.updatedAt = new Date().toISOString();
+        scheduleChillerConfigSync();
+        autoEnsureAllChillerSpools(activeDhId, { silent: false });
+        close();
+        renderChillerBar();
+        renderChillerGeneralPins();
+        refreshSpoolVisuals();
+        if (typeof toast === 'function') toast(`🧩 "${c.typicalPranchaCode}" definida como Prancha Típica (${c.units.length} Chillers)!`);
+      };
+    }
+
+    if ($('pvChmUnlinkTypical')) {
+      $('pvChmUnlinkTypical').onclick = () => {
+        const c = getChillerConfig(activeDhId);
+        if (!c) return;
+        c.typicalPranchaId = null;
+        c.typicalPranchaCode = '';
+        c.updatedAt = new Date().toISOString();
+        scheduleChillerConfigSync();
+        close();
+        renderChillerBar();
+        refreshSpoolVisuals();
+        if (typeof toast === 'function') toast('Prancha Típica desvinculada.');
+      };
+    }
+
+    if ($('pvChmSetGeneral') && curPrancha) {
+      $('pvChmSetGeneral').onclick = () => {
+        const s = Math.max(0, Math.min(30, parseInt($('pvChmSul').value, 10) || 7));
+        const n = Math.max(0, Math.min(30, parseInt($('pvChmNorte').value, 10) || 7));
+        const c = ensureChillerConfig(activeDhId);
+        if (c.units.length !== s + n) {
+          c.units = buildDefaultChillerUnits(s, n);
+          c.pins = buildDefaultChillerPins(c.units, c.topSide || 'Norte');
+        }
+        c.generalPranchaId = curPrancha.id;
+        c.generalPranchaCode = curPrancha.code || curPrancha.area || curPrancha.id;
+        if (c.typicalPranchaId === curPrancha.id) {
+          c.typicalPranchaId = null;
+          c.typicalPranchaCode = '';
+        }
+        const detected = pranchaDetectedChillers.length >= 2
+          ? applyDetectedChillersFromPdf(c, pranchaDetectedChillers, { forcePins: true, silent: true })
+          : false;
+        c.updatedAt = new Date().toISOString();
+        scheduleChillerConfigSync();
+        close();
+        renderChillerBar();
+        renderChillerGeneralPins();
+        if (typeof toast === 'function') {
+          toast(detected
+            ? `🗺️ "${c.generalPranchaCode}" definida como Planta Geral com ${c.units.length} Chillers detectados automaticamente (${c.units[0]?.id} …)!`
+            : `🗺️ "${c.generalPranchaCode}" definida como Planta Geral! Use "📍 Mover Pins" para alinhar cada Chiller.`);
+        }
+      };
+    }
+
+    if ($('pvChmUnlinkGeneral')) {
+      $('pvChmUnlinkGeneral').onclick = () => {
+        const c = getChillerConfig(activeDhId);
+        if (!c) return;
+        c.generalPranchaId = null;
+        c.generalPranchaCode = '';
+        chillerPinEditMode = false;
+        c.updatedAt = new Date().toISOString();
+        scheduleChillerConfigSync();
+        close();
+        renderChillerBar();
+        renderChillerGeneralPins();
+        if (typeof toast === 'function') toast('Planta Geral desvinculada.');
+      };
+    }
+
+    if ($('pvChmBatchImport')) {
+      $('pvChmBatchImport').onclick = () => {
+        close();
+        importAllChillersSpools();
+      };
+    }
+  }
+
   function renderPranchaTagsPanel() {
     const listEl = $('pvTagsList');
     const kpiEl = $('pvTagsKpi');
@@ -4796,15 +5914,19 @@
     } else {
       for (const tag of uniqueTags) {
         if (!findSpoolByTag(tag, dhCode)) {
-          ensureSpoolForTag(tag, areaName, dhCode);
+          ensureSpoolForTag(tag, areaName, dhCode, { skipSave: true });
           added++;
         }
       }
+      if (added > 0 && typeof spoolSaveAll === 'function') spoolSaveAll(spoolDb);
+      if (typeof renderSpools === 'function') renderSpools();
     }
     refreshSpoolVisuals();
     if (typeof toast === 'function') {
       const dest = isSup ? 'Lista de Suportes' : 'Controle de Spools';
-      toast(added > 0 ? `${added} ${isSup ? 'suportes' : 'TAGs'} do ${dhCode} cadastrados na ${dest}!` : `Todos os ${uniqueTags.length} itens desta prancha já estavam cadastrados.`);
+      const activeUnit = !isSup ? getActiveChillerUnit() : null;
+      const scopeTxt = activeUnit ? ` (${activeUnit.label})` : '';
+      toast(added > 0 ? `${added} ${isSup ? 'suportes' : 'TAGs'} do ${dhCode}${scopeTxt} cadastrados na ${dest}!` : `Todos os ${uniqueTags.length} itens desta prancha${scopeTxt} já estavam cadastrados.`);
     }
   }
 
@@ -6758,7 +7880,9 @@
   async function downloadPaintedPranchaPng() {
     const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
     const dhCode = getActiveDhCode().replace(/\s+/g, '_');
-    const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_');
+    const chUnit = getActiveChillerUnit();
+    const chSlug = chUnit ? `_${chUnit.id}` : '';
+    const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_') + chSlug;
     setBusy('Gerando imagem da planta pintada em alta resolução…');
     try {
       const canvas = await renderPaintedPranchaCanvas({ maxWidth: 3400, includeHeaderFooter: true });
@@ -6879,7 +8003,9 @@
   async function downloadPaintedPranchaPdf() {
     const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
     const dhCode = getActiveDhCode().replace(/\s+/g, '_');
-    const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_');
+    const chUnit = getActiveChillerUnit();
+    const chSlug = chUnit ? `_${chUnit.id}` : '';
+    const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_') + chSlug;
     setBusy('Gerando PDF da planta pintada em alta resolução…');
     try {
       const canvas = await renderPaintedPranchaCanvas({ maxWidth: 3400, includeHeaderFooter: true });
@@ -7260,6 +8386,7 @@
               <button type="button" class="pv-btn" id="pvBtnReplaceRev" title="Substituir o PDF desta prancha por uma revisão mais nova mantendo todas as marcações e status" style="flex-shrink:0;" hidden>🔄 Trocar Revisão</button>
               <input type="file" id="pvReplaceRevInput" accept=".pdf" hidden>
               <button type="button" class="pv-btn" id="pvBtnMoveCat" title="Mover este PDF entre Pranchas e Suportes" style="flex-shrink:0;" hidden>${isSupportMode() ? '📐 Mover p/ Pranchas' : '🔩 Mover p/ Suportes'}</button>
+              <button type="button" class="pv-btn" id="pvBtnChillers" title="Configurar Prancha Típica de Chiller (14x: 7 Sul + 7 Norte) e Planta Geral" style="flex-shrink:0;" ${isSupportMode() ? 'hidden' : ''}>❄️ Modo Chiller</button>
               <button type="button" class="pv-btn" id="pvBtnDelPrancha" title="Excluir esta prancha" style="color:#b91c1c;border-color:#fca5a5;flex-shrink:0;" hidden>🗑️ Excluir PDF</button>
             </div>
             <div class="pv-tools-grp">
@@ -7281,6 +8408,7 @@
           </div>
 
           <div id="pvVistasBar" class="pv-vistas-bar"></div>
+          <div id="pvChillerBar" class="pv-chiller-bar" hidden></div>
 
           <div id="pvMarkBar" class="pv-mark-bar" ${pranchaTool !== 'pan' ? '' : 'hidden'}>
             <span id="pvMarkBarHint">Cor do pincel:</span>
@@ -7304,6 +8432,7 @@
             <div id="pvHotspotsWrap" class="pv-hotspots-wrap">
               <svg id="pvMarkupSvg" class="pv-markup-svg" preserveAspectRatio="none"></svg>
               <div id="pvHotspots" class="pv-hotspots"></div>
+              <div id="pvChillerPins" class="pv-chiller-pins" hidden></div>
             </div>
             <button type="button" id="pvEdgeLeft" class="pv-edge-toggle pv-edge-left" title="Recolher ou expandir menu lateral esquerdo"></button>
             <button type="button" id="pvEdgeRight" class="pv-edge-toggle pv-edge-right" title="Recolher ou expandir painel lateral de TAGs"></button>
@@ -7377,6 +8506,9 @@
     }
     if ($('pvBtnMoveCat')) {
       $('pvBtnMoveCat').onclick = () => toggleCustomDocCategory(activePranchaId);
+    }
+    if ($('pvBtnChillers')) {
+      $('pvBtnChillers').onclick = () => openChillerConfigModal();
     }
     if ($('pvBtnDelPrancha')) {
       $('pvBtnDelPrancha').onclick = () => deleteCustomDoc(activePranchaId);
@@ -7665,7 +8797,13 @@
     if ($('pvDhSelect')) $('pvDhSelect').value = dhId;
     renderShellBody();
     updateManagePdfsBadge();
+    if (typeof window.spoolWaitChillersIdb === 'function') {
+      window.spoolWaitChillersIdb().then(() => {
+        if (isSheet2dMode()) refreshSpoolVisuals();
+      }).catch(() => { });
+    }
     if (!markupsLoadedRemote) pullMarkupsRemote();
+    if (!chillerLoadedRemote) pullChillerConfigRemote();
   }
 
   function switchMode(mode) {
@@ -7678,14 +8816,30 @@
     safeLocalSet('obraflow_proj_mode_v1', mode);
     renderShellBody();
     updateManagePdfsBadge();
+    if (typeof window.spoolWaitChillersIdb === 'function') {
+      window.spoolWaitChillersIdb().then(() => {
+        if (isSheet2dMode()) refreshSpoolVisuals();
+      }).catch(() => { });
+    }
     if (!markupsLoadedRemote) pullMarkupsRemote();
+    if (!chillerLoadedRemote) pullChillerConfigRemote();
   }
 
   function refreshSpoolVisuals() {
     if (isSheet2dMode()) {
+      autoEnsureAllChillerSpools(activeDhId, { silent: false });
+      renderChillerBar();
       renderPranchaHotspots();
+      renderChillerGeneralPins();
       renderPranchaMarkups();
       renderPranchaTagsPanel();
+      if (isCurrentPranchaTypical()) {
+        const u = getActiveChillerUnit();
+        const st = u ? computeChillerUnitStats(u.id, activeDhId) : null;
+        if (u && st) {
+          setStatusMsg(`❄️ ${u.label} (${u.id}) · ${st.installed}/${st.total} instalados (${st.pct}%) · ${st.received} recebidos · Pinte TAGs e tubos individualmente para este Chiller.`);
+        }
+      }
       if (pranchaSelectedTag) {
         const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
         showTagInspectorCard(pranchaSelectedTag, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
@@ -7845,6 +8999,11 @@
 
     renderShellBody();
     updateManagePdfsBadge();
+    if (typeof window.spoolWaitChillersIdb === 'function') {
+      window.spoolWaitChillersIdb().then(() => {
+        if (isSheet2dMode()) refreshSpoolVisuals();
+      }).catch(() => { });
+    }
     refreshOfflineCacheStatus().then(st => {
       if (navigator.onLine !== false && !offlineCacheState.startedAuto && st.cached < st.total) {
         offlineCacheState.startedAuto = true;
@@ -7854,6 +9013,8 @@
     }).catch(() => { });
     if (hasPendingMarkupsSync() && navigator.onLine !== false) syncMarkupsNow();
     else if (!markupsLoadedRemote) pullMarkupsRemote();
+    if (hasPendingChillerSync() && navigator.onLine !== false) syncChillerConfigNow();
+    else if (!chillerLoadedRemote) pullChillerConfigRemote();
   }
 
   window.ProjetosVistas = {
@@ -7862,7 +9023,7 @@
     refreshSpools: refreshSpoolVisuals,
     setMode: switchMode,
     syncMarkups: syncMarkupsNow,
-    getPendingSyncCount: () => (hasPendingMarkupsSync() ? 1 : 0),
+    getPendingSyncCount: () => (hasPendingMarkupsSync() ? 1 : 0) + (hasPendingChillerSync() ? 1 : 0),
     precacheAllProjectsOffline,
     importAllProjectSupports,
     importAllProjectSpools,
@@ -7896,6 +9057,16 @@
       const match = dhs.find(d => d.dhCode === dhCode);
       if (match) activeDhId = match.id;
       activeMode = 'pranchas';
+      const chUnit = parseChillerUnitFromTag(tag);
+      if (chUnit) {
+        activeChillerUnitId = chUnit;
+        safeLocalSet(CHILLER_ACTIVE_UNIT_KEY, chUnit);
+        const cfg = getChillerConfig(activeDhId);
+        if (cfg && cfg.typicalPranchaId) {
+          loadPrancha(cfg.typicalPranchaId, stripTagInstanceSuffix(tag));
+          return;
+        }
+      }
       const pr = findPranchaForTag(tag);
       if (pr) loadPrancha(pr.id, tag);
     }

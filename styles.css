@@ -17879,3 +17879,342 @@ body.sidebar-collapsed .pv-edge-left {
   color: #ffffff;
   border-color: #0f172a;
 }
+
+/* ================= Modo Chiller (Prancha Típica 14x & Pins na Planta Geral) ================= */
+.pv-chiller-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 12px;
+  background: linear-gradient(180deg, #eff6ff 0%, #f8fafc 100%);
+  border-bottom: 1px solid #bfdbfe;
+}
+.pv-chiller-bar[hidden] { display: none; }
+.pv-shell.bars-collapsed .pv-chiller-bar { display: none; }
+.pv-ch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pv-ch-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #0f172a;
+}
+.pv-ch-summary strong {
+  color: #1e3a8a;
+  font-weight: 800;
+}
+.pv-ch-kpi {
+  font-size: 11.5px;
+  color: #334155;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+.pv-ch-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pv-ch-act {
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pv-ch-act:hover { background: #f1f5f9; }
+.pv-ch-act.primary {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #ffffff;
+}
+.pv-ch-act.primary:hover { background: #115e59; }
+.pv-ch-act.on {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+.pv-ch-rows {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pv-ch-grp {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.pv-ch-side-lbl {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  color: #475569;
+  margin-right: 2px;
+}
+.pv-ch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1.5px solid #cbd5e1;
+  background: #ffffff;
+  color: #1e293b;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.1s ease, box-shadow 0.12s ease;
+}
+.pv-ch-pill:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+}
+.pv-ch-pill .pv-ch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+.pv-ch-pill .pv-ch-pct {
+  font-size: 10px;
+  opacity: 0.78;
+}
+.pv-ch-pill.st-done { border-color: #16a34a; background: #dcfce7; color: #14532d; }
+.pv-ch-pill.st-done .pv-ch-dot { background: #16a34a; }
+.pv-ch-pill.st-today { border-color: #2563eb; background: #dbeafe; color: #1e3a8a; }
+.pv-ch-pill.st-today .pv-ch-dot { background: #2563eb; }
+.pv-ch-pill.st-progress { border-color: #22c55e; background: #f0fdf4; color: #166534; }
+.pv-ch-pill.st-progress .pv-ch-dot { background: #22c55e; }
+.pv-ch-pill.st-received { border-color: #f59e0b; background: #fef3c7; color: #78350f; }
+.pv-ch-pill.st-received .pv-ch-dot { background: #f59e0b; }
+.pv-ch-pill.st-rejected { border-color: #ef4444; background: #fee2e2; color: #7f1d1d; }
+.pv-ch-pill.st-rejected .pv-ch-dot { background: #ef4444; }
+.pv-ch-pill.on {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.35);
+}
+.pv-ch-pill.on .pv-ch-pct { opacity: 0.92; }
+
+.pv-ch-card-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #dbeafe;
+  color: #1e40af;
+  border: 1px solid #93c5fd;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+/* Pins clicáveis dos 14 Chillers sobre a Planta Geral da Cobertura */
+.pv-chiller-pins {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+}
+.pv-chiller-pins[hidden] { display: none; }
+.pv-chiller-pin {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: pointer;
+  min-width: 74px;
+  padding: 3px 6px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1.8px solid #64748b;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.24);
+  color: #0f172a;
+  user-select: none;
+  touch-action: none;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.pv-chiller-pin:hover {
+  transform: translate(-50%, -50%) scale(1.08);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.34);
+  z-index: 12;
+}
+.pv-chiller-pin.is-draggable {
+  cursor: grab;
+  border-style: dashed;
+}
+.pv-chiller-pin.is-dragging {
+  cursor: grabbing;
+  transform: translate(-50%, -50%) scale(1.12);
+  z-index: 20;
+}
+.pv-chpin-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 9.5px;
+  font-weight: 900;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+.pv-chpin-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+.pv-chpin-bar {
+  height: 4px;
+  margin: 3px 0 2px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.12);
+  overflow: hidden;
+}
+.pv-chpin-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #64748b;
+  transition: width 0.2s ease;
+}
+.pv-chpin-meta {
+  font-size: 8px;
+  font-weight: 800;
+  opacity: 0.85;
+  white-space: nowrap;
+}
+.pv-chiller-pin.st-done { border-color: #16a34a; background: rgba(220, 252, 231, 0.96); color: #14532d; }
+.pv-chiller-pin.st-done .pv-chpin-dot,
+.pv-chiller-pin.st-done .pv-chpin-bar span { background: #16a34a; }
+.pv-chiller-pin.st-today { border-color: #2563eb; background: rgba(219, 234, 254, 0.96); color: #1e3a8a; }
+.pv-chiller-pin.st-today .pv-chpin-dot,
+.pv-chiller-pin.st-today .pv-chpin-bar span { background: #2563eb; }
+.pv-chiller-pin.st-progress { border-color: #22c55e; background: rgba(240, 253, 244, 0.96); color: #166534; }
+.pv-chiller-pin.st-progress .pv-chpin-dot,
+.pv-chiller-pin.st-progress .pv-chpin-bar span { background: #22c55e; }
+.pv-chiller-pin.st-received { border-color: #f59e0b; background: rgba(254, 243, 199, 0.96); color: #78350f; }
+.pv-chiller-pin.st-received .pv-chpin-dot,
+.pv-chiller-pin.st-received .pv-chpin-bar span { background: #f59e0b; }
+.pv-chiller-pin.st-rejected { border-color: #ef4444; background: rgba(254, 226, 226, 0.96); color: #7f1d1d; }
+.pv-chiller-pin.st-rejected .pv-chpin-dot,
+.pv-chiller-pin.st-rejected .pv-chpin-bar span { background: #ef4444; }
+
+/* Modal de Configuração do Modo Chiller */
+.pv-chiller-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(15, 23, 42, 0.56);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.pv-chiller-modal {
+  width: min(560px, 100%);
+  max-height: 90vh;
+  overflow: auto;
+  background: #ffffff;
+  border-radius: 14px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.35);
+  border: 1px solid #cbd5e1;
+  color: #0f172a;
+}
+.pv-chm-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.pv-chm-head h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 800;
+}
+.pv-chm-head p {
+  margin: 0;
+  font-size: 12.5px;
+  color: #475569;
+  line-height: 1.4;
+}
+.pv-chm-body {
+  padding: 14px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pv-chm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.pv-chm-counts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pv-chm-counts input {
+  width: 54px;
+  padding: 4px 6px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+.pv-chm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 10px;
+  background: #ffffff;
+}
+.pv-chm-card.is-linked {
+  border-color: #0f766e;
+  background: #f0fdfa;
+}
+.pv-chm-sub {
+  font-size: 12px;
+  color: #475569;
+  margin-top: 2px;
+}
+.pv-chm-btns {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pv-chm-footer-act {
+  padding-top: 4px;
+  display: flex;
+  justify-content: flex-end;
+}

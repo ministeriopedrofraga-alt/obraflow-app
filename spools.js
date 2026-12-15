@@ -5,6 +5,8 @@
    ========================================================================== */
 
 const SPOOL_STORE_KEY = 'obraflow_spools_v5';
+const SPOOL_CHILLER_STORE_KEY = 'obraflow_chiller_spools_v1';
+const SPOOL_CHILLER_META_KEY = 'spool_chiller_registry_v1';
 const SPOOL_SUPPORT_STORE_KEY = 'obraflow_spool_supports_v1';
 const SPOOL_ISO_STORE_KEY = 'obraflow_spool_isometrics_v1';
 const SPOOL_SYNC_STATE_KEY = 'obraflow_spool_sync_state_v1';
@@ -514,7 +516,9 @@ function spoolQueueChangedOperationalRecords(previousItems, currentItems) {
   const previousByKey = new Map((Array.isArray(previousItems) ? previousItems : []).map(item => [spoolRecordKey(item), item]));
   const changed = (Array.isArray(currentItems) ? currentItems : []).filter(item => {
     const previous = previousByKey.get(spoolRecordKey(item));
-    return previous && spoolOperationalFingerprint(previous) !== spoolOperationalFingerprint(item);
+    return previous
+      ? spoolOperationalFingerprint(previous) !== spoolOperationalFingerprint(item)
+      : Boolean(item.status && item.status !== 'not-started');
   });
   if (changed.length) spoolQueueItemRecords(changed);
   return changed.length;
@@ -766,7 +770,20 @@ function spoolMergeRecordCollections(localItems, remoteItems, { includeLocalOnly
       if (includeLocalOnly) map.set(key, normalized);
       return;
     }
-    if (spoolRecordTimestamp(normalized) > spoolRecordTimestamp(remoteItem)) {
+    const remoteTs = spoolRecordTimestamp(remoteItem);
+    const localTs = spoolRecordTimestamp(normalized);
+    const remoteHasStatus = Boolean(remoteItem.status && remoteItem.status !== 'not-started');
+    const localHasStatus = Boolean(normalized.status && normalized.status !== 'not-started');
+    // Nunca deixa um registro "not-started" (de cadastro em lote/sync) sobrescrever um spool já marcado,
+    // a menos que o usuário tenha clicado explicitamente em "Pendente" (statusResetAt).
+    if (remoteHasStatus && !localHasStatus && !normalized.statusResetAt) {
+      return;
+    }
+    if (localHasStatus && !remoteHasStatus && !remoteItem.statusResetAt) {
+      map.set(key, { ...remoteItem, ...normalized });
+      return;
+    }
+    if (localTs > remoteTs) {
       map.set(key, { ...remoteItem, ...normalized });
     }
   });
@@ -1603,34 +1620,132 @@ const DEFAULT_OFFICIAL_SPOOLS = [
 ];
 const SUPERCORE_DH04_INITIAL_SPOOLS = DEFAULT_OFFICIAL_SPOOLS.filter(s => s.area === 'supercore');
 
+function spoolIsChillerRecord(item) {
+  return Boolean(item && item.number && /-CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*$/i.test(String(item.number).trim()));
+}
+
+function spoolIsStaleValveChillerGarbage(item) {
+  return Boolean(item && item.number && (!item.status || item.status === 'not-started')
+    && /-CH-\d+\.\d+-\d+-0\d$/i.test(String(item.number).trim()));
+}
+
+const SPOOL_CHILLER_IDB_NAME = 'obraflow_chiller_spools_idb_v1';
+let spoolChillersIdbReady = false;
+let spoolChillersIdbPromise = null;
+let spoolLastSavedSnapshot = [];
+function spoolOpenChillerIdb() {
+  return new Promise(resolve => {
+    if (typeof indexedDB === 'undefined') { resolve(null); return; }
+    try {
+      const req = indexedDB.open(SPOOL_CHILLER_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('store')) db.createObjectStore('store');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (_) { resolve(null); }
+  });
+}
+
+async function spoolSaveChillersToIdb(chillers) {
+  try {
+    const db = await spoolOpenChillerIdb();
+    if (!db) return false;
+    return await new Promise(resolve => {
+      const tx = db.transaction('store', 'readwrite');
+      tx.objectStore('store').put(spoolCompactForStorage(chillers), 'chillers');
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+  } catch (_) { return false; }
+}
+
+async function spoolLoadChillersFromIdb() {
+  try {
+    const db = await spoolOpenChillerIdb();
+    if (!db) return [];
+    return await new Promise(resolve => {
+      const tx = db.transaction('store', 'readonly');
+      const req = tx.objectStore('store').get('chillers');
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => resolve([]);
+    });
+  } catch (_) { return []; }
+}
+
+function spoolReadAllStoredSpools() {
+  if (spoolLastSavedSnapshot.length > 0) return spoolLastSavedSnapshot;
+  const main = spoolReadStoredList(SPOOL_STORE_KEY);
+  const chillers = spoolReadStoredList(SPOOL_CHILLER_STORE_KEY);
+  return chillers.length ? [...main, ...chillers] : main;
+}
+
+function spoolWriteLocalSplit(list) {
+  const all = (Array.isArray(list) ? list : []).filter(it => !spoolIsStaleValveChillerGarbage(it));
+  const main = [];
+  const chillers = [];
+  for (const it of all) {
+    if (spoolIsChillerRecord(it)) chillers.push(it);
+    else main.push(it);
+  }
+  spoolLastSavedSnapshot = all.map(it => ({ ...it }));
+  // Spools de Chillers ficam no IndexedDB (sem limite de 5MB do localStorage!) e removemos a cópia do localStorage para liberar espaço
+  spoolSaveChillersToIdb(chillers);
+  try { localStorage.removeItem(SPOOL_CHILLER_STORE_KEY); } catch (_) { }
+  const writeMain = () => {
+    localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolCompactForStorage(main)));
+  };
+  try {
+    writeMain();
+    return true;
+  } catch (quotaErr) {
+    try {
+      localStorage.removeItem(SPOOL_BACKUP_STORE_KEY);
+      localStorage.removeItem('obraflow_spool_geom_cache_v1');
+      localStorage.removeItem('obraflow_spool_geom_cache_v2');
+      localStorage.removeItem('obraflow_proj_caderno_geom_v1');
+      localStorage.removeItem(SPOOL_LOG_KEY);
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('obraflow_proj_manifest_cache_') || k.startsWith('obraflow_proj_catalog_cache') || k.includes('_backup'))) {
+          localStorage.removeItem(k);
+        }
+      }
+      writeMain();
+      return true;
+    } catch (retryErr) {
+      console.warn('localStorage cheio para spools principais (Chillers salvos com segurança no IndexedDB):', retryErr);
+      return false;
+    }
+  }
+}
+
 // Carregar Spools do LocalStorage com auto-cura e sanitização de DH e Setores
 function spoolLoadAll() {
   let list = [];
   try {
-    const raw = localStorage.getItem(SPOOL_STORE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        list = parsed.map(s => {
-          s.dh = normalizeDh(s.dh);
-          const rawSectorName = String(s.sectorName || '').trim();
-          const resolvedSector = spoolResolveCanonicalSector(s.area, rawSectorName);
-          s.subArea = spoolSanitizeSubArea(s.subArea);
-          s.area = resolvedSector.id;
-          if (resolvedSector.isOfficial) {
-            s.sectorName = resolvedSector.name;
-          }
-          s.number = String(s.number || '').trim();
-          const normalizedLength = spoolLengthMeters(s);
-          if (normalizedLength !== null) s.lengthMeters = normalizedLength;
-          if (s.part || s.seq) s.part = spoolNormalizePart(s.part || s.seq);
-          const inferredCircuit = spoolResolveCircuit(s);
-          if (inferredCircuit) s.circuit = inferredCircuit;
-          if (!s.status) s.status = 'not-started';
-          if (!s.type) s.type = 'straight';
-          return s;
-        });
-      }
+    const combined = spoolReadAllStoredSpools();
+    if (combined.length > 0) {
+      list = combined.map(s => {
+        s.dh = normalizeDh(s.dh);
+        const rawSectorName = String(s.sectorName || '').trim();
+        const resolvedSector = spoolResolveCanonicalSector(s.area, rawSectorName);
+        s.subArea = spoolSanitizeSubArea(s.subArea);
+        s.area = resolvedSector.id;
+        if (resolvedSector.isOfficial) {
+          s.sectorName = resolvedSector.name;
+        }
+        s.number = String(s.number || '').trim();
+        const normalizedLength = spoolLengthMeters(s);
+        if (normalizedLength !== null) s.lengthMeters = normalizedLength;
+        if (s.part || s.seq) s.part = spoolNormalizePart(s.part || s.seq);
+        const inferredCircuit = spoolResolveCircuit(s);
+        if (inferredCircuit) s.circuit = inferredCircuit;
+        if (!s.status) s.status = 'not-started';
+        if (!s.type) s.type = 'straight';
+        return s;
+      });
     }
   } catch (e) {
     console.error('Erro ao ler spools:', e);
@@ -1643,17 +1758,28 @@ function spoolLoadAll() {
     list = spoolDeduplicateList(list);
   }
 
-  try {
-    localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(list));
-  } catch (e) { }
+  spoolWriteLocalSplit(list);
 
   return list;
 }
 
 // Salvar Spools
+function spoolCompactForStorage(list) {
+  return (Array.isArray(list) ? list : []).map(item => {
+    if (!item || typeof item !== 'object') return item;
+    const out = {};
+    for (const [k, v] of Object.entries(item)) {
+      if (v === undefined || v === null || v === '') continue;
+      if (Array.isArray(v) && v.length === 0) continue;
+      out[k] = v;
+    }
+    return out;
+  });
+}
+
 function spoolSaveAll(spools, options = {}) {
   try {
-    const previousSpools = spoolReadStoredList(SPOOL_STORE_KEY);
+    const previousSpools = spoolReadAllStoredSpools();
     const nextSpools = Array.isArray(spools) ? spools : [];
     const removedCount = Math.max(0, previousSpools.length - nextSpools.length);
     const isMassReduction = removedCount >= SPOOL_MASS_DELETE_MINIMUM
@@ -1669,26 +1795,13 @@ function spoolSaveAll(spools, options = {}) {
       spoolPendingRecoverySnapshot = spoolStoreRecoveryBackup(previousSpools, options.reason || 'reducao-em-massa');
     }
     spoolDb = spoolStampChangedRecords(nextSpools, previousSpools);
-    spoolQueueChangedOperationalRecords(previousSpools, spoolDb);
+    const changedCount = spoolQueueChangedOperationalRecords(previousSpools, spoolDb);
     spoolTrackDeletedRecords('spools', previousSpools, spoolDb);
-    const writeSpoolsLocal = () => {
-      localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
-    };
-    try {
-      writeSpoolsLocal();
-    } catch (quotaErr) {
-      // Se o localStorage estiver cheio (QuotaExceededError com 4500+ spools), libera backups/caches pesados e regrava!
-      try {
-        localStorage.removeItem(SPOOL_BACKUP_STORE_KEY);
-        localStorage.removeItem('obraflow_spool_geom_cache_v1');
-        localStorage.removeItem('obraflow_spool_geom_cache_v2');
-        localStorage.removeItem('obraflow_proj_caderno_geom_v1');
-        localStorage.removeItem(SPOOL_LOG_KEY);
-        writeSpoolsLocal();
-      } catch (retryErr) {
-        console.error('Erro ao salvar spools no localStorage mesmo após limpeza:', retryErr);
-      }
+    if (changedCount > 0 && navigator.onLine !== false) {
+      // Envia imediatamente o apontamento leve (~1KB) para o Supabase, sem depender do snapshot gigante
+      spoolFlushPendingItemEvents().catch(() => false);
     }
+    spoolWriteLocalSplit(spoolDb);
     const navCount = document.getElementById('navSpoolCount');
     if (navCount) navCount.textContent = spoolDb.length + spoolSupportDb.length;
     spoolMarkSyncPending();
@@ -1771,6 +1884,22 @@ function spoolSyncRemote(spools) {
       // Primeiro envia os apontamentos pequenos. Mesmo se o snapshot completo
       // falhar depois, os outros aparelhos conseguem recuperar cada alteracao.
       await spoolFlushPendingItemEvents();
+
+      // Separa spools de Chillers em uma chave dedicada e leve (~120KB) e limpa lixo antigo de válvulas (-CH-4.2-1-01..-04)
+      const cleanLocalSpools = localSpools.filter(it => !spoolIsStaleValveChillerGarbage(it));
+      const localChillerSpools = cleanLocalSpools.filter(spoolIsChillerRecord);
+      const localMainSpools = cleanLocalSpools.filter(it => !spoolIsChillerRecord(it));
+
+      // Sincroniza primeiro o pacote leve dos Chillers (rápido: ~150ms)
+      let remoteChillerSpools = [];
+      try {
+        const chRows = await supabaseRestRequest(`app_metadata?key=eq.${SPOOL_CHILLER_META_KEY}&select=value`, {
+          flushPending: false,
+          timeoutMs: 20000
+        });
+        remoteChillerSpools = Array.isArray(chRows) && Array.isArray(chRows[0]?.value?.spools) ? chRows[0].value.spools : [];
+      } catch (_) { }
+
       let remoteValue = null;
       try {
         const rows = await supabaseRestRequest('app_metadata?key=eq.spool_registry&select=value', {
@@ -1786,16 +1915,24 @@ function spoolSyncRemote(spools) {
       // Mescla item por item antes do envio. Assim, uma reprovação feita no
       // tablet não é apagada por uma lista antiga ainda aberta no computador.
       const remoteItemRecords = await spoolFetchRemoteItemRecords();
+      const remoteChillerItems = remoteItemRecords.filter(spoolIsChillerRecord);
+      const remoteMainItems = remoteItemRecords.filter(it => !spoolIsChillerRecord(it));
       const remoteSpools = spoolDeduplicateList(spoolMergeRecordCollections(
-        remoteItemRecords,
-        remoteValue?.spools || [],
+        remoteMainItems,
+        (remoteValue?.spools || []).filter(it => !spoolIsChillerRecord(it)),
+        { includeLocalOnly: true }
+      ));
+      const mergedRemoteChillers = spoolDeduplicateList(spoolMergeRecordCollections(
+        remoteChillerItems,
+        [...remoteChillerSpools, ...(remoteValue?.spools || []).filter(spoolIsChillerRecord)],
         { includeLocalOnly: true }
       ));
 
       // Recupera tambem apontamentos feitos por uma versao anterior deste app:
       // eles ja possuem updatedAt local mais novo, mas ainda nao tinham entrado
       // na fila pequena por item.
-      spoolQueueNewerItemRecords(localSpools, remoteSpools);
+      spoolQueueNewerItemRecords(localMainSpools, remoteSpools);
+      spoolQueueNewerItemRecords(localChillerSpools, mergedRemoteChillers);
       await spoolFlushPendingItemEvents();
 
       const mergedDeletedState = {
@@ -1803,18 +1940,44 @@ function spoolSyncRemote(spools) {
         supports: spoolMergeTombstones(localDeletedState.supports, remoteValue?.deletedSupports),
         isometrics: spoolMergeTombstones(localDeletedState.isometrics, remoteValue?.deletedIsometrics)
       };
-      const mergedSpools = remoteValue?.spools
-        ? spoolDeduplicateList(spoolMergeRecordCollections(localSpools, remoteSpools, { includeLocalOnly: true, deletedRecords: mergedDeletedState.spools }))
-        : spoolDeduplicateList(localSpools);
+      const mergedMainSpools = remoteValue?.spools
+        ? spoolDeduplicateList(spoolMergeRecordCollections(localMainSpools, remoteSpools, { includeLocalOnly: true, deletedRecords: mergedDeletedState.spools }))
+        : spoolDeduplicateList(localMainSpools);
+      const mergedChillerSpools = spoolDeduplicateList(spoolMergeRecordCollections(
+        localChillerSpools,
+        mergedRemoteChillers.filter(it => !spoolIsStaleValveChillerGarbage(it)),
+        { includeLocalOnly: true, deletedRecords: mergedDeletedState.spools }
+      )).filter(it => !spoolIsStaleValveChillerGarbage(it));
+      const mergedSpools = spoolDeduplicateList([...mergedMainSpools, ...mergedChillerSpools]);
       const mergedSupports = spoolMergeRecordCollections(localSupports, remoteValue?.supports, { includeLocalOnly: true, kind: 'support', deletedRecords: mergedDeletedState.supports });
       const mergedIsometrics = spoolMergeRecordCollections(localIsometrics, remoteValue?.isometrics, { includeLocalOnly: true, kind: 'iso', deletedRecords: mergedDeletedState.isometrics });
       const recoverySnapshots = spoolMergeRecoverySnapshots(remoteValue?.recoverySnapshots, localRecoverySnapshot);
+
+      // Envia primeiro o pacote dedicado dos Chillers (leve e instantâneo)
+      if (mergedChillerSpools.length > 0 || remoteChillerSpools.length > 0) {
+        await supabaseRestRequest('app_metadata?on_conflict=key', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates' },
+          body: JSON.stringify({
+            key: SPOOL_CHILLER_META_KEY,
+            value: {
+              updatedAt: new Date().toISOString(),
+              updatedBy: (window.currentUser?.name) || 'Pedro Alves',
+              spools: spoolCompactForStorage(mergedChillerSpools),
+              version: 1
+            }
+          }),
+          queueOffline: false,
+          timeoutMs: 25000
+        });
+      }
+
       const payload = {
         updatedAt: new Date().toISOString(),
         updatedBy: (window.currentUser?.name) || 'Pedro Alves',
-        spools: mergedSpools,
-        supports: mergedSupports,
-        isometrics: mergedIsometrics,
+        spools: spoolCompactForStorage(mergedMainSpools),
+        supports: spoolCompactForStorage(mergedSupports),
+        isometrics: spoolCompactForStorage(mergedIsometrics),
         deletedSpools: mergedDeletedState.spools,
         deletedSupports: mergedDeletedState.supports,
         deletedIsometrics: mergedDeletedState.isometrics,
@@ -1839,9 +2002,9 @@ function spoolSyncRemote(spools) {
         spoolIsoDb = mergedIsometrics;
         spoolDeletedState = mergedDeletedState;
         const persistSynced = () => {
-          localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
-          localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolSupportDb));
-          localStorage.setItem(SPOOL_ISO_STORE_KEY, JSON.stringify(spoolIsoDb));
+          spoolWriteLocalSplit(spoolDb);
+          localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolCompactForStorage(spoolSupportDb)));
+          localStorage.setItem(SPOOL_ISO_STORE_KEY, JSON.stringify(spoolCompactForStorage(spoolIsoDb)));
           localStorage.setItem(SPOOL_DELETED_STORE_KEY, JSON.stringify(spoolDeletedState));
         };
         try {
@@ -1889,16 +2052,39 @@ async function syncSpoolsFromSupabase(options = {}) {
   spoolLastRemoteCheckAt = now;
   spoolActiveDownloadSync = (async () => {
     try {
+      // Sempre busca o pacote leve dos Chillers (independente do spool_registry grande)
+      let remoteChillerSpools = [];
+      try {
+        const chRows = await supabaseRestRequest(`app_metadata?key=eq.${SPOOL_CHILLER_META_KEY}&select=value`, {
+          flushPending: false,
+          timeoutMs: 20000
+        });
+        remoteChillerSpools = Array.isArray(chRows) && Array.isArray(chRows[0]?.value?.spools) ? chRows[0].value.spools : [];
+      } catch (_) { }
+
       let knownRemoteUpdatedAt = '';
       try { knownRemoteUpdatedAt = localStorage.getItem(SPOOL_REMOTE_UPDATED_AT_KEY) || ''; } catch (error) { }
-      if (knownRemoteUpdatedAt) {
+      if (knownRemoteUpdatedAt && !force) {
         // Filtra pelo JSONB value.updatedAt e retorna só a chave. O snapshot inteiro
-        // e as páginas spool_item só são lidos quando o servidor mudou.
+        // só é lido quando o servidor mudou, mas Chillers e apontamentos rápidos são sempre mesclados!
         const markerRows = await supabaseRestRequest(
           `app_metadata?key=eq.spool_registry&select=key&value->>updatedAt=neq.${encodeURIComponent(knownRemoteUpdatedAt)}`,
           { flushPending: false, timeoutMs: 15000 }
         );
-        if (!Array.isArray(markerRows) || markerRows.length === 0) return true;
+        if (!Array.isArray(markerRows) || markerRows.length === 0) {
+          const fastItems = await spoolFetchRemoteItemRecords();
+          const incoming = [...remoteChillerSpools, ...(fastItems || [])];
+          if (incoming.length) {
+            spoolDb = spoolDeduplicateList(spoolMergeRecordCollections(
+              incoming,
+              spoolDb,
+              { includeLocalOnly: true, deletedRecords: spoolDeletedState.spools }
+            ));
+            spoolWriteLocalSplit(spoolDb);
+            if (window.ProjetosVistas && window.ProjetosVistas.isMounted()) window.ProjetosVistas.refreshSpools();
+          }
+          return true;
+        }
       }
 
       const rows = await supabaseRestRequest('app_metadata?key=eq.spool_registry&select=value', {
@@ -1911,9 +2097,9 @@ async function syncSpoolsFromSupabase(options = {}) {
       const remoteItemRecords = await spoolFetchRemoteItemRecords();
       const remoteSpools = spoolDeduplicateList(spoolMergeRecordCollections(
         remoteItemRecords,
-        remoteValue.spools,
+        [...remoteValue.spools, ...remoteChillerSpools].filter(it => !spoolIsStaleValveChillerGarbage(it)),
         { includeLocalOnly: true }
-      ));
+      )).filter(it => !spoolIsStaleValveChillerGarbage(it));
       const pendingLocal = spoolHasPendingSync();
       const localHasNewerSpool = spoolHasNewerLocalRecords(spoolDb, remoteSpools);
       const localHasNewerSupport = spoolHasNewerLocalRecords(spoolSupportDb, remoteValue.supports);
@@ -1940,10 +2126,10 @@ async function syncSpoolsFromSupabase(options = {}) {
       if (remoteValue.updatedAt) {
         try { localStorage.setItem(SPOOL_REMOTE_UPDATED_AT_KEY, String(remoteValue.updatedAt)); } catch (error) { }
       }
+      spoolWriteLocalSplit(spoolDb);
       try {
-        localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
-        localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolSupportDb));
-        localStorage.setItem(SPOOL_ISO_STORE_KEY, JSON.stringify(spoolIsoDb));
+        localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolCompactForStorage(spoolSupportDb)));
+        localStorage.setItem(SPOOL_ISO_STORE_KEY, JSON.stringify(spoolCompactForStorage(spoolIsoDb)));
         localStorage.setItem(SPOOL_DELETED_STORE_KEY, JSON.stringify(spoolDeletedState));
       } catch (e) { }
       const navCount = document.getElementById('navSpoolCount');
@@ -2110,7 +2296,25 @@ function buildIsoFromLocalDateAndTime(dateStr, timeStr) {
 }
 
 // Base principal de spools
-let spoolDb = spoolLoadAll();
+let spoolDb = spoolLoadAll().filter(it => !spoolIsStaleValveChillerGarbage(it));
+spoolLastSavedSnapshot = spoolDb.map(it => ({ ...it }));
+// Hidrata também do IndexedDB (onde os spools dos Chillers ficam salvos sem limite de 5MB)
+spoolChillersIdbPromise = spoolLoadChillersFromIdb().then(idbChillers => {
+  spoolChillersIdbReady = true;
+  const cleanIdb = (Array.isArray(idbChillers) ? idbChillers : []).filter(it => !spoolIsStaleValveChillerGarbage(it));
+  if (!cleanIdb.length) return;
+  spoolDb = spoolDeduplicateList(spoolMergeRecordCollections(
+    cleanIdb,
+    spoolDb,
+    { includeLocalOnly: true, deletedRecords: spoolDeletedState.spools }
+  ));
+  spoolLastSavedSnapshot = spoolDb.map(it => ({ ...it }));
+  const navCount = document.getElementById('navSpoolCount');
+  if (navCount) navCount.textContent = spoolDb.length + spoolSupportDb.length;
+  if (window.ProjetosVistas && window.ProjetosVistas.isMounted()) window.ProjetosVistas.refreshSpools();
+  if (window.location.hash === '#spools' && typeof renderSpools === 'function') renderSpools();
+}).catch(() => { spoolChillersIdbReady = true; });
+window.spoolWaitChillersIdb = () => spoolChillersIdbPromise || Promise.resolve();
 let spoolSupportDb = spoolLoadAuxiliary('support');
 let spoolIsoDb = spoolLoadAuxiliary('iso');
 let spoolDeletedState = spoolLoadDeletedState();
@@ -2126,9 +2330,7 @@ let spoolPendingItemEvents = spoolLoadPendingItemEvents();
 // Auto-salvar apenas os dados sanitizados. Não reinsere setores ou spools que
 // tenham sido removidos/substituídos por uma planilha importada.
 if (spoolDb.length > 0) {
-  try {
-    localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb));
-  } catch (e) { }
+  spoolWriteLocalSplit(spoolDb);
 }
 
 // Estado da Aplicação
@@ -2769,7 +2971,7 @@ function spoolNormalizeSpoolsInPlace() {
     }
   }
   if (changed) {
-    try { localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolDb)); } catch (_) { }
+    spoolWriteLocalSplit(spoolDb);
   }
   return changed;
 }
@@ -5579,6 +5781,7 @@ function spoolSetItemStatus(spoolId, newStatus) {
 
   item.status = newStatus;
   item.updatedAt = now;
+  item.statusResetAt = newStatus === 'not-started' ? now : '';
   const user = (window.currentUser?.name) || 'Pedro Alves';
   if (newStatus !== 'returned') {
     item.returnedDate = '';
