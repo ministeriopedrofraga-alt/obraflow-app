@@ -757,33 +757,415 @@ async function checkinPersistWithCarryover(report, carryResult, { silent = true 
   return saved;
 }
 
+function checkinCarryoverLookbackStart(targetDate) {
+  const { start: weekStart } = checkinWeekBounds(targetDate);
+  return checkinDateOffset(weekStart, -7);
+}
+
+function checkinMarkCarryoverDismissedInSources(report, activity) {
+  if (!report || !activity) return [];
+  const isStandaloneCarry = checkinIsCarryoverActivity(activity);
+  const sourceId = isStandaloneCarry ? activity.carryoverSourceId : activity.carryoverMergedFromId;
+  const sourceIds = new Set([
+    ...(Array.isArray(activity.carryoverSourceIds) ? activity.carryoverSourceIds : []),
+    ...(sourceId ? [sourceId] : [])
+  ].filter(Boolean));
+  const targetGroupKey = checkinCarryoverGroupKey(report, activity);
+  const lookbackStart = checkinCarryoverLookbackStart(report.workDate);
+  const candidateDates = new Set([
+    ...(Array.isArray(activity.carryoverSourceDates) ? activity.carryoverSourceDates : []),
+    activity.carryoverFromDate || '',
+    activity.carryoverOriginDate || ''
+  ].filter(Boolean));
+
+  const updatedReports = [];
+  checkinReports
+    .filter(src =>
+      src.dh === report.dh
+      && src.engineer === report.engineer
+      && src.workDate < report.workDate
+      && (src.workDate >= lookbackStart || candidateDates.has(src.workDate))
+    )
+    .forEach(srcReport => {
+      const clonedSrc = structuredClone(srcReport);
+      let anyDismissed = false;
+      (clonedSrc.activities || []).forEach(item => {
+        if (sourceIds.has(item.id) || (targetGroupKey && checkinCarryoverGroupKey(clonedSrc, item) === targetGroupKey)) {
+          if (!item.carryoverDismissed) {
+            item.carryoverDismissed = true;
+            anyDismissed = true;
+          }
+        }
+      });
+      if (anyDismissed) {
+        updatedReports.push(clonedSrc);
+      }
+    });
+  return updatedReports;
+}
+
 async function checkinSyncCarryoverFromPreviousDay(targetDate, { persist = true, forceIncludeUnstarted = false } = {}) {
   if (!targetDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(targetDate))) {
     return { totalAdded: 0, totalUpdated: 0, totalRemoved: 0, changedReports: [], deletedReportIds: [] };
   }
   const prevDate = checkinDateOffset(targetDate, -1);
-  const prevReports = checkinReports.filter(report => report.workDate === prevDate);
-  const includeUnstartedPast = forceIncludeUnstarted || prevDate < checkinToday();
+  const lookbackStart = checkinCarryoverLookbackStart(targetDate);
+  const { start: targetWeekStart } = checkinWeekBounds(targetDate);
+  const today = checkinToday();
+  const weeklyRecurrence = checkinBuildWeeklyRecurrenceIndex(targetDate);
+
+  // Agrupa todos os diários anteriores na janela [lookbackStart, targetDate) por (dh + engineer)
+  const priorReports = checkinReports
+    .filter(report => report.workDate >= lookbackStart && report.workDate < targetDate && report.dh && report.engineer)
+    .sort((a, b) => a.workDate.localeCompare(b.workDate));
+
+  const scopesByKey = new Map();
+  priorReports.forEach(report => {
+    const scopeKey = `${checkinSlug(report.dh)}|${checkinSlug(report.engineer)}`;
+    let scope = scopesByKey.get(scopeKey);
+    if (!scope) {
+      scope = { dh: report.dh, engineer: report.engineer, latestReport: report, groups: new Map() };
+      scopesByKey.set(scopeKey, scope);
+    }
+    scope.latestReport = report;
+    (report.activities || []).forEach(activity => {
+      if (!activity || !activity.id) return;
+      const groupKey = checkinCarryoverGroupKey(report, activity) || `id:${activity.id}`;
+      let group = scope.groups.get(groupKey);
+      if (!group) {
+        group = { groupKey, byDate: new Map() };
+        scope.groups.set(groupKey, group);
+      }
+      const list = group.byDate.get(report.workDate) || [];
+      list.push(activity);
+      group.byDate.set(report.workDate, list);
+    });
+  });
+
   const changedReports = [];
   const deletedReportIds = [];
   let totalAdded = 0;
   let totalUpdated = 0;
   let totalRemoved = 0;
 
-  prevReports.forEach(report => {
-    const result = checkinSyncCarryoverForReport(report, { includeUnstartedPast });
-    if (result?.nextReport) {
-      changedReports.push(result.nextReport);
-      totalAdded += result.addedCount;
-      totalUpdated += result.updatedCount;
-      totalRemoved += result.removedCount;
-    } else if (result?.deletedReportId) {
-      deletedReportIds.push(result.deletedReportId);
-      totalRemoved += result.removedCount;
+  scopesByKey.forEach(scope => {
+    const targetReportId = checkinReportId(targetDate, scope.dh, scope.engineer);
+    const existingTargetReport = checkinGetReport(targetReportId);
+    let targetReport = existingTargetReport ? structuredClone(existingTargetReport) : null;
+    let changed = false;
+    let addedCount = 0;
+    let updatedCount = 0;
+    let removedCount = 0;
+
+    scope.groups.forEach(group => {
+      const sortedDates = [...group.byDate.keys()].sort();
+      let runningBalance = 0;
+      let prevWeekStart = '';
+      let originDate = '';
+      let lastSourceDate = '';
+      let totalOriginalPlanned = 0;
+      let hasEligibleSource = false;
+      let representative = null;
+      const sourceIds = [];
+      const sourceDates = [];
+
+      sortedDates.forEach(workDate => {
+        const dayWeekStart = checkinWeekBounds(workDate).start;
+        if (prevWeekStart && dayWeekStart !== prevWeekStart && runningBalance < 0) {
+          runningBalance = 0;
+        }
+        prevWeekStart = dayWeekStart;
+
+        const items = group.byDate.get(workDate) || [];
+        if (!items.length) return;
+
+        const activeItems = items.filter(a => !a.carryoverDismissed);
+        if (!activeItems.length) {
+          runningBalance = 0;
+          originDate = '';
+          lastSourceDate = '';
+          totalOriginalPlanned = 0;
+          hasEligibleSource = false;
+          sourceIds.length = 0;
+          sourceDates.length = 0;
+          return;
+        }
+
+        const dayBasePlanned = activeItems.reduce((sum, a) => sum + checkinActivityOriginalPlannedMeters(a), 0);
+        const dayExecuted = activeItems.reduce((sum, a) => sum + checkinParseNumber(a.executedMeters), 0);
+        const allConcluded = activeItems.every(a => checkinResolveMigratedStatus(a, a.checkinAt, a.checkoutAt) === 'Concluído');
+        const hasProgressOrCheckout = activeItems.some(a => {
+          const st = checkinResolveMigratedStatus(a, a.checkinAt, a.checkoutAt);
+          return checkinParseNumber(a.executedMeters) > 0 || Boolean(a.checkoutAt) || st === 'Parcial' || st === 'Suspenso';
+        });
+        const includeUnstarted = forceIncludeUnstarted || workDate < today;
+
+        if (allConcluded && dayExecuted === 0 && dayBasePlanned > 0) {
+          runningBalance = 0;
+        } else if (includeUnstarted || hasProgressOrCheckout) {
+          runningBalance = Math.round((runningBalance + dayBasePlanned - dayExecuted) * 100) / 100;
+          if (dayBasePlanned > 0 || hasProgressOrCheckout || runningBalance > 0) {
+            hasEligibleSource = true;
+          }
+        } else if (dayExecuted > 0) {
+          runningBalance = Math.round((runningBalance - dayExecuted) * 100) / 100;
+        }
+
+        if (dayBasePlanned > 0) {
+          if (!originDate) originDate = workDate;
+          lastSourceDate = workDate;
+          totalOriginalPlanned = Math.round((totalOriginalPlanned + dayBasePlanned) * 100) / 100;
+        } else if (dayExecuted > 0) {
+          lastSourceDate = workDate;
+        }
+
+        if (!sourceDates.includes(workDate)) sourceDates.push(workDate);
+        activeItems.forEach(a => {
+          if (a.id) sourceIds.push(a.id);
+          if (!representative || checkinIsCarryoverActivity(representative)) {
+            representative = a;
+          }
+        });
+
+        if (runningBalance <= 0) {
+          originDate = '';
+        }
+      });
+
+      const activity = representative;
+      const recKey = activity ? checkinActivityRecurrenceKey(scope.dh, activity) : '';
+      const weeklyInfo = recKey ? weeklyRecurrence.get(recKey) : null;
+      const isPurelyCurrentWeek = Boolean(originDate && originDate >= targetWeekStart);
+      const alreadyDoneForWeek = Boolean(
+        isPurelyCurrentWeek
+        && weeklyInfo
+        && weeklyInfo.plannedTotal > 0
+        && weeklyInfo.executedTotal >= weeklyInfo.plannedTotal
+      );
+      const remaining = alreadyDoneForWeek ? 0 : Math.max(0, Math.round(runningBalance * 100) / 100);
+      const shouldCarry = Boolean(activity && !alreadyDoneForWeek && hasEligibleSource && remaining > 0);
+
+      const allGroupSourceIds = new Set(sourceIds);
+      group.byDate.forEach(items => items.forEach(a => { if (a?.id) allGroupSourceIds.add(a.id); }));
+      const primarySourceId = sourceIds[sourceIds.length - 1] || [...allGroupSourceIds][0] || '';
+      const effectiveFromDate = lastSourceDate || sourceDates[sourceDates.length - 1] || prevDate;
+      const effectiveOriginDate = originDate || effectiveFromDate;
+
+      const matchingCarryIndices = targetReport
+        ? (targetReport.activities || []).reduce((acc, item, idx) => {
+          if (!checkinIsCarryoverActivity(item)) return acc;
+          const itemGroupKey = checkinCarryoverGroupKey(targetReport, item);
+          const itemSrcIds = Array.isArray(item.carryoverSourceIds) ? item.carryoverSourceIds : [];
+          if (
+            allGroupSourceIds.has(item.carryoverSourceId)
+            || itemSrcIds.some(id => allGroupSourceIds.has(id))
+            || (group.groupKey && itemGroupKey === group.groupKey)
+          ) {
+            acc.push(idx);
+          }
+          return acc;
+        }, [])
+        : [];
+      const carryIdx = matchingCarryIndices.length ? matchingCarryIndices[0] : -1;
+
+      const mergedTargetIdx = targetReport
+        ? (targetReport.activities || []).findIndex(item =>
+          !checkinIsCarryoverActivity(item)
+          && (allGroupSourceIds.has(item.carryoverMergedFromId)
+            || (Array.isArray(item.carryoverSourceIds) && item.carryoverSourceIds.some(id => allGroupSourceIds.has(id)))
+            || (group.groupKey && checkinCarryoverGroupKey(targetReport, item) === group.groupKey))
+        )
+        : -1;
+
+      if (shouldCarry) {
+        if (mergedTargetIdx >= 0 && targetReport) {
+          const target = targetReport.activities[mergedTargetIdx];
+          const basePlanned = (target.basePlannedMeters !== undefined && target.basePlannedMeters !== null)
+            ? checkinParseNumber(target.basePlannedMeters)
+            : checkinParseNumber(target.plannedMeters);
+          const newPlanned = Math.round((basePlanned + remaining) * 100) / 100;
+          if (
+            target.carryoverMergedFromId !== primarySourceId
+            || checkinParseNumber(target.carryoverAddedMeters) !== remaining
+            || checkinParseNumber(target.plannedMeters) !== newPlanned
+            || target.carryoverFromDate !== effectiveFromDate
+            || target.carryoverOriginDate !== effectiveOriginDate
+          ) {
+            target.basePlannedMeters = basePlanned;
+            target.carryoverAddedMeters = remaining;
+            target.carryoverMergedFromId = primarySourceId;
+            target.carryoverSourceIds = [...new Set(sourceIds)];
+            target.carryoverSourceDates = [...sourceDates];
+            target.carryoverFromDate = effectiveFromDate;
+            target.carryoverOriginDate = effectiveOriginDate;
+            target.plannedMeters = newPlanned;
+            changed = true;
+            updatedCount += 1;
+          }
+          for (let i = matchingCarryIndices.length - 1; i >= 0; i -= 1) {
+            const dupIdx = matchingCarryIndices[i];
+            if (dupIdx === mergedTargetIdx) continue;
+            const dupCarry = targetReport.activities[dupIdx];
+            const untouched = dupCarry && !dupCarry.checkinAt && !dupCarry.checkoutAt && !checkinParseNumber(dupCarry.executedMeters);
+            if (untouched) {
+              targetReport.activities.splice(dupIdx, 1);
+              changed = true;
+              removedCount += 1;
+            }
+          }
+        } else {
+          const srcMeta = scope.latestReport;
+          if (!targetReport) {
+            targetReport = checkinCreateReport({
+              workDate: targetDate,
+              dh: scope.dh,
+              engineer: scope.engineer,
+              discipline: checkinGetActivityDiscipline(srcMeta, activity) || srcMeta.discipline || '',
+              stage: srcMeta.stage || '',
+              front: srcMeta.front || '',
+              contractor: activity.contractor || srcMeta.contractor || '',
+              hcEngineer: srcMeta.hcEngineer || scope.engineer || '',
+              supervisor: srcMeta.supervisor || '',
+              shift: checkinGetActivityShift(srcMeta, activity) || srcMeta.shift || ''
+            });
+          }
+          if (carryIdx < 0) {
+            const carryId = `${targetReport.id}-carry-${checkinSlug(primarySourceId)}`;
+            targetReport.activities.push({
+              id: carryId,
+              pstItem: activity.pstItem || '',
+              scheduleId: activity.scheduleId || '',
+              discipline: checkinGetActivityDiscipline(srcMeta, activity) || srcMeta.discipline || '',
+              shift: checkinGetActivityShift(srcMeta, activity),
+              contractor: activity.contractor || '',
+              actualCrew: null,
+              ptaCount: null,
+              forkliftCount: null,
+              location: activity.location || '',
+              activity: activity.activity || '',
+              unit: activity.unit || 'm',
+              plannedMeters: remaining,
+              executedMeters: 0,
+              status: 'Não iniciado',
+              problemCode: '',
+              problemOther: '',
+              notes: '',
+              checkinAt: '',
+              checkoutAt: '',
+              isCarryover: true,
+              carryoverFromDate: effectiveFromDate,
+              carryoverOriginDate: effectiveOriginDate,
+              carryoverSourceId: primarySourceId,
+              carryoverSourceIds: [...new Set(sourceIds)],
+              carryoverSourceDates: [...sourceDates],
+              carryoverOriginalPlanned: totalOriginalPlanned || checkinParseNumber(activity.carryoverOriginalPlanned || activity.plannedMeters)
+            });
+            changed = true;
+            addedCount += 1;
+          } else {
+            const existingCarry = targetReport.activities[carryIdx];
+            const untouched = !existingCarry.checkinAt && !existingCarry.checkoutAt && !checkinParseNumber(existingCarry.executedMeters);
+            if (
+              untouched
+              && (checkinParseNumber(existingCarry.plannedMeters) !== remaining
+                || existingCarry.carryoverSourceId !== primarySourceId
+                || existingCarry.carryoverFromDate !== effectiveFromDate
+                || existingCarry.carryoverOriginDate !== effectiveOriginDate)
+            ) {
+              existingCarry.plannedMeters = remaining;
+              existingCarry.carryoverSourceId = primarySourceId;
+              existingCarry.carryoverSourceIds = [...new Set(sourceIds)];
+              existingCarry.carryoverSourceDates = [...sourceDates];
+              existingCarry.carryoverFromDate = effectiveFromDate;
+              existingCarry.carryoverOriginDate = effectiveOriginDate;
+              existingCarry.carryoverOriginalPlanned = totalOriginalPlanned || existingCarry.carryoverOriginalPlanned;
+              existingCarry.unit = activity.unit || existingCarry.unit || 'm';
+              changed = true;
+              updatedCount += 1;
+            }
+            for (let i = matchingCarryIndices.length - 1; i >= 1; i -= 1) {
+              const dupIdx = matchingCarryIndices[i];
+              const dupCarry = targetReport.activities[dupIdx];
+              const dupUntouched = dupCarry && !dupCarry.checkinAt && !dupCarry.checkoutAt && !checkinParseNumber(dupCarry.executedMeters);
+              if (dupUntouched) {
+                targetReport.activities.splice(dupIdx, 1);
+                changed = true;
+                removedCount += 1;
+              }
+            }
+          }
+        }
+      } else if (targetReport) {
+        if (mergedTargetIdx >= 0) {
+          const target = targetReport.activities[mergedTargetIdx];
+          if (
+            (allGroupSourceIds.has(target.carryoverMergedFromId)
+              || (Array.isArray(target.carryoverSourceIds) && target.carryoverSourceIds.some(id => allGroupSourceIds.has(id)))
+              || (group.groupKey && checkinCarryoverGroupKey(targetReport, target) === group.groupKey))
+            && checkinParseNumber(target.carryoverAddedMeters) > 0
+          ) {
+            const basePlanned = (target.basePlannedMeters !== undefined && target.basePlannedMeters !== null)
+              ? checkinParseNumber(target.basePlannedMeters)
+              : Math.max(0, Math.round((checkinParseNumber(target.plannedMeters) - checkinParseNumber(target.carryoverAddedMeters)) * 100) / 100);
+            target.plannedMeters = basePlanned;
+            delete target.basePlannedMeters;
+            delete target.carryoverAddedMeters;
+            delete target.carryoverMergedFromId;
+            delete target.carryoverSourceIds;
+            delete target.carryoverSourceDates;
+            delete target.carryoverFromDate;
+            delete target.carryoverOriginDate;
+            changed = true;
+            removedCount += 1;
+          }
+        }
+        for (let i = matchingCarryIndices.length - 1; i >= 0; i -= 1) {
+          const dupIdx = matchingCarryIndices[i];
+          const existingCarry = targetReport.activities[dupIdx];
+          const untouched = existingCarry && !existingCarry.checkinAt && !existingCarry.checkoutAt && !checkinParseNumber(existingCarry.executedMeters);
+          if (untouched) {
+            targetReport.activities.splice(dupIdx, 1);
+            changed = true;
+            removedCount += 1;
+          }
+        }
+      }
+    });
+
+    if (targetReport) {
+      const dedupRemoved = checkinConsolidateDuplicateCarryovers(targetReport);
+      if (dedupRemoved > 0) {
+        changed = true;
+        removedCount += dedupRemoved;
+      }
     }
+
+    if (!changed || !targetReport) return;
+
+    if (!targetReport.activities.length) {
+      deletedReportIds.push(targetReport.id);
+      totalRemoved += removedCount;
+      return;
+    }
+
+    const checkedIn = targetReport.activities.filter(item => item.checkinAt);
+    const checkedOut = targetReport.activities.filter(item => item.checkoutAt);
+    targetReport.checkinAt = checkedIn.map(item => item.checkinAt).sort()[0] || '';
+    targetReport.checkoutAt = targetReport.activities.length && checkedOut.length === targetReport.activities.length
+      ? checkedOut.map(item => item.checkoutAt).sort().at(-1) : '';
+    targetReport.status = targetReport.checkoutAt ? 'fechado' : targetReport.checkinAt ? 'iniciado' : 'planejado';
+    targetReport.contractor = checkinUniqueContractors([
+      ...targetReport.activities.map(a => a.contractor),
+      targetReport.contractor
+    ]).join(', ');
+
+    changedReports.push(targetReport);
+    totalAdded += addedCount;
+    totalUpdated += updatedCount;
+    totalRemoved += removedCount;
   });
 
-  // Limpa também eventuais saldos duplicados que já existiam salvos no dia selecionado
+  // Limpa também eventuais saldos duplicados em diários do dia selecionado que não estavam em scopesByKey
   const changedIds = new Set(changedReports.map(r => r.id));
   checkinReports
     .filter(report => report.workDate === targetDate && !changedIds.has(report.id))
@@ -804,7 +1186,7 @@ async function checkinSyncCarryoverFromPreviousDay(targetDate, { persist = true,
       await checkinDeleteReportById(delId);
     }
   }
-  return { prevDate, totalAdded, totalUpdated, totalRemoved, changedReports, deletedReportIds };
+  return { prevDate, lookbackStart, totalAdded, totalUpdated, totalRemoved, changedReports, deletedReportIds };
 }
 
 function checkinResolveMigratedStatus(activity, checkinAt, checkoutAt) {
@@ -1897,10 +2279,13 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
   }
 
   const extraPill = `<span class="checkin-extra-pill" data-extra-pill style="${isExtra ? '' : 'display:none'}">➕ Extra (não programada)</span>`;
+  const carryFromLabel = activity.carryoverOriginDate && activity.carryoverFromDate && activity.carryoverOriginDate !== activity.carryoverFromDate
+    ? `${checkinFormatDate(activity.carryoverOriginDate)} a ${checkinFormatDate(activity.carryoverFromDate)}`
+    : checkinFormatDate(activity.carryoverFromDate || activity.carryoverOriginDate);
   const carryoverPill = isCarryover
-    ? `<span class="checkin-carryover-pill" title="Saldo não cumprido puxado automaticamente do dia ${esc(checkinFormatDate(activity.carryoverFromDate))}">↩️ Saldo de ${esc(checkinFormatDate(activity.carryoverFromDate))}</span><button type="button" class="checkin-carryover-dismiss" onclick="checkinDismissCarryover('${esc(report.id)}','${esc(activity.id)}')" title="Excluir este saldo deste dia">✕ Remover saldo</button>`
+    ? `<span class="checkin-carryover-pill" title="Saldo não cumprido puxado automaticamente de ${esc(carryFromLabel)}">↩️ Saldo de ${esc(carryFromLabel)}</span><button type="button" class="checkin-carryover-dismiss" onclick="checkinDismissCarryover('${esc(report.id)}','${esc(activity.id)}')" title="Excluir este saldo deste dia">✕ Remover saldo</button>`
     : hasMergedCarry
-      ? `<span class="checkin-carryover-pill" title="Saldo de ${checkinNumber(mergedCarryMeters)} ${esc(unit)} puxado de ${esc(checkinFormatDate(activity.carryoverFromDate))} e somado à programação de hoje (${checkinNumber(basePlanned)} ${esc(unit)})">↩️ +${checkinNumber(mergedCarryMeters)} ${esc(unit)} saldo de ${esc(checkinFormatDate(activity.carryoverFromDate))} (prog. dia: ${checkinNumber(basePlanned)} ${esc(unit)})</span><button type="button" class="checkin-carryover-dismiss" onclick="checkinDismissCarryover('${esc(report.id)}','${esc(activity.id)}')" title="Remover apenas o saldo somado e manter a metragem original de hoje">✕ Remover saldo</button>`
+      ? `<span class="checkin-carryover-pill" title="Saldo de ${checkinNumber(mergedCarryMeters)} ${esc(unit)} puxado de ${esc(carryFromLabel)} e somado à programação de hoje (${checkinNumber(basePlanned)} ${esc(unit)})">↩️ +${checkinNumber(mergedCarryMeters)} ${esc(unit)} saldo de ${esc(carryFromLabel)} (prog. dia: ${checkinNumber(basePlanned)} ${esc(unit)})</span><button type="button" class="checkin-carryover-dismiss" onclick="checkinDismissCarryover('${esc(report.id)}','${esc(activity.id)}')" title="Remover apenas o saldo somado e manter a metragem original de hoje">✕ Remover saldo</button>`
       : '';
 
   const recKey = checkinActivityRecurrenceKey(report.dh, activity);
@@ -2407,38 +2792,15 @@ async function checkinDismissCarryover(reportId, activityId) {
     : `Remover o saldo somado (+${checkinNumber(activity.carryoverAddedMeters)} ${activity.unit || 'm'}) e manter apenas a programação original deste dia (${checkinNumber(checkinActivityOriginalPlannedMeters(activity))} ${activity.unit || 'm'})?`;
   if (!confirm(confirmMsg)) return;
 
-  // Marca na origem para o saldo não voltar automaticamente (a menos que editem o dia anterior novamente)
-  let dismissedSourceReport = null;
-  const sourceId = isStandaloneCarry ? activity.carryoverSourceId : activity.carryoverMergedFromId;
-  const sourceIds = new Set([
-    ...(Array.isArray(activity.carryoverSourceIds) ? activity.carryoverSourceIds : []),
-    ...(sourceId ? [sourceId] : [])
-  ].filter(Boolean));
-  const targetGroupKey = checkinCarryoverGroupKey(report, activity);
-  if ((sourceIds.size || targetGroupKey) && activity.carryoverFromDate) {
-    const srcReportId = checkinReportId(activity.carryoverFromDate, report.dh, report.engineer);
-    const srcReport = checkinGetReport(srcReportId);
-    if (srcReport) {
-      const clonedSrc = structuredClone(srcReport);
-      let anyDismissed = false;
-      (clonedSrc.activities || []).forEach(item => {
-        if (sourceIds.has(item.id) || (targetGroupKey && checkinCarryoverGroupKey(clonedSrc, item) === targetGroupKey)) {
-          item.carryoverDismissed = true;
-          anyDismissed = true;
-        }
-      });
-      if (anyDismissed) {
-        dismissedSourceReport = clonedSrc;
-      }
-    }
-  }
+  // Marca nas origens anteriores para o saldo não voltar automaticamente (a menos que editem o dia anterior novamente)
+  const dismissedSourceReports = checkinMarkCarryoverDismissedInSources(report, activity);
 
   if (isStandaloneCarry) {
     report.activities = report.activities.filter(item => item.id !== activityId);
     if (!report.activities.length) {
       await checkinDeleteReportById(report.id);
-      if (dismissedSourceReport) {
-        await checkinPersistReports(dismissedSourceReport, { silent: true });
+      if (dismissedSourceReports.length) {
+        await checkinPersistReports(dismissedSourceReports, { silent: true });
       }
       toast('Saldo removido e diário vazio excluído.');
       if (!checkinRefreshDailyDom()) renderCheckIn();
@@ -2450,6 +2812,8 @@ async function checkinDismissCarryover(reportId, activityId) {
     delete activity.basePlannedMeters;
     delete activity.carryoverAddedMeters;
     delete activity.carryoverMergedFromId;
+    delete activity.carryoverSourceIds;
+    delete activity.carryoverSourceDates;
     delete activity.carryoverFromDate;
     delete activity.carryoverOriginDate;
   }
@@ -2461,7 +2825,7 @@ async function checkinDismissCarryover(reportId, activityId) {
     ? checkedOut.map(item => item.checkoutAt).sort().at(-1) : '';
   report.status = report.checkoutAt ? 'fechado' : report.checkinAt ? 'iniciado' : 'planejado';
 
-  const toSave = dismissedSourceReport ? [report, dismissedSourceReport] : report;
+  const toSave = dismissedSourceReports.length ? [report, ...dismissedSourceReports] : report;
   await checkinPersistReports(toSave, { silent: true });
   toast(isStandaloneCarry ? 'Saldo removido deste dia.' : 'Saldo somado removido; programação original mantida.');
   if (!checkinRefreshDailyDom()) renderCheckIn();
@@ -4245,29 +4609,9 @@ async function checkinDeleteActivity(reportId, activityId) {
   const deleteReportToo = report.activities.length === 1;
   const warning = deleteReportToo ? ' Esta e a ultima atividade; excluir tambem apagara o diario e os registros de check-in/check-out.' : '';
   if (!activity || !confirm(`Excluir a atividade "${activity.activity || activity.pstItem || 'sem descricao'}" do diario de ${report.engineer} em ${checkinFormatDate(report.workDate)}?${warning}`)) return;
-  let dismissedSourceReport = null;
-  if (checkinIsCarryoverActivity(activity) && activity.carryoverFromDate) {
-    const srcId = checkinReportId(activity.carryoverFromDate, report.dh, report.engineer);
-    const srcReport = checkinGetReport(srcId);
-    if (srcReport) {
-      const clonedSrc = structuredClone(srcReport);
-      const sourceIds = new Set([
-        ...(Array.isArray(activity.carryoverSourceIds) ? activity.carryoverSourceIds : []),
-        ...(activity.carryoverSourceId ? [activity.carryoverSourceId] : [])
-      ].filter(Boolean));
-      const targetGroupKey = checkinCarryoverGroupKey(report, activity);
-      let anyDismissed = false;
-      (clonedSrc.activities || []).forEach(item => {
-        if (sourceIds.has(item.id) || (targetGroupKey && checkinCarryoverGroupKey(clonedSrc, item) === targetGroupKey)) {
-          item.carryoverDismissed = true;
-          anyDismissed = true;
-        }
-      });
-      if (anyDismissed) {
-        dismissedSourceReport = clonedSrc;
-      }
-    }
-  }
+  const dismissedSourceReports = checkinIsCarryoverActivity(activity)
+    ? checkinMarkCarryoverDismissedInSources(report, activity)
+    : [];
   const remainingActivities = report.activities.filter(item => item.id !== activityId);
   if (!remainingActivities.length) {
     if (typeof supabaseRestRequest === 'function' && navigator.onLine === false) {
@@ -4282,8 +4626,8 @@ async function checkinDeleteActivity(reportId, activityId) {
       }
       checkinReports = checkinReports.filter(item => item.id !== reportId);
       checkinSaveLocal();
-      if (dismissedSourceReport) {
-        await checkinPersistReports(dismissedSourceReport, { silent: true });
+      if (dismissedSourceReports.length) {
+        await checkinPersistReports(dismissedSourceReports, { silent: true });
       }
     } catch (error) {
       console.warn('Falha ao excluir o planejamento compartilhado:', error);
@@ -4291,7 +4635,7 @@ async function checkinDeleteActivity(reportId, activityId) {
     }
   } else {
     report.activities = remainingActivities;
-    const toSave = dismissedSourceReport ? [report, dismissedSourceReport] : report;
+    const toSave = dismissedSourceReports.length ? [report, ...dismissedSourceReports] : report;
     const synced = await checkinPersistReports(toSave, { silent: true });
     if (!synced) {
       toast('Atividade removida neste aparelho; sincronizacao com o banco pendente.', true);
