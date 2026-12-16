@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'datacenter-omnia-';
-const APP_VERSION = '20261216_perf_index_v191';
+const APP_VERSION = '20261216_sector_deriv_v193';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${APP_VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${APP_VERSION}`;
 const PROJECTS_CACHE = `${CACHE_PREFIX}projetos-v2`;

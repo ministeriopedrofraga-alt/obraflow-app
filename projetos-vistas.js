@@ -146,15 +146,69 @@
     return `valve::${activeDhId || 'dh-04'}::${activePranchaId || 'none'}::${normalizeTag(tag)}`;
   }
 
+  function extractSheetCodeId(codeOrTitle) {
+    const s = String(codeOrTitle || '').trim();
+    if (!s) return '';
+    const m = s.match(/\b(\d{4}-\d+\.\d{2})\b/);
+    return m ? m[1] : '';
+  }
+
+  function getActivePranchaKeySet() {
+    const keys = new Set();
+    const primary = getActivePranchaKey();
+    keys.add(primary);
+    const unit = getActiveChillerUnit();
+    const unitPart = unit ? `::unit::${unit.id}` : '';
+    const supPrefix = isSupportMode() ? 'sup::' : '';
+    const curPrancha = getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
+    if (curPrancha) {
+      const sheetCodeId = extractSheetCodeId(curPrancha.code || curPrancha.title || curPrancha.file);
+      if (sheetCodeId && sheetCodeId !== String(activePranchaId || '')) {
+        keys.add(`${supPrefix}${activeDhId}::${sheetCodeId}::p${pranchaPageNum}${unitPart}`);
+      }
+      if (curPrancha.legacyId && String(curPrancha.legacyId) !== String(activePranchaId || '')) {
+        keys.add(`${supPrefix}${activeDhId}::${curPrancha.legacyId}::p${pranchaPageNum}${unitPart}`);
+      }
+    }
+    return keys;
+  }
+
+  function isMarkupOnActivePrancha(m) {
+    if (!m || m.deleted) return false;
+    const keySet = getActivePranchaKeySet();
+    if (keySet.has(m.pranchaKey)) return true;
+    const curPrancha = getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
+    if (curPrancha && m.pranchaCode) {
+      const curCode = extractSheetCodeId(curPrancha.code) || normalizeTag(curPrancha.code);
+      const mkCode = extractSheetCodeId(m.pranchaCode) || normalizeTag(m.pranchaCode);
+      if (curCode && mkCode && curCode === mkCode) {
+        const unit = getActiveChillerUnit();
+        const unitPart = unit ? `::unit::${unit.id}` : '';
+        const supPrefix = isSupportMode() ? 'sup::' : '';
+        const expectedPrefix = `${supPrefix}${activeDhId}::`;
+        const expectedSuffix = `::p${pranchaPageNum}${unitPart}`;
+        if (String(m.pranchaKey || '').startsWith(expectedPrefix) && String(m.pranchaKey || '').endsWith(expectedSuffix)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function findValveStatusRecord(tag) {
     const norm = normalizeTag(tag);
     if (!norm) return null;
     const direct = markupsMap[getValveMarkupKey(tag)];
     if (direct && !direct.deleted) return direct;
-    const pKey = getActivePranchaKey();
+    const curPrancha = getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
+    const sheetCodeId = curPrancha ? extractSheetCodeId(curPrancha.code || curPrancha.title || curPrancha.file) : '';
+    if (sheetCodeId) {
+      const legacyDirect = markupsMap[`valve::${activeDhId || 'dh-04'}::${sheetCodeId}::${norm}`];
+      if (legacyDirect && !legacyDirect.deleted) return legacyDirect;
+    }
     for (const m of Object.values(markupsMap || {})) {
       if (!m || m.deleted || m.kind !== 'valve-status') continue;
-      if (m.pranchaKey === pKey && normalizeTag(m.tag) === norm) return m;
+      if (isMarkupOnActivePrancha(m) && normalizeTag(m.tag) === norm) return m;
     }
     return null;
   }
@@ -1336,6 +1390,7 @@
     const res = await applyRemoteCustomDocsIndex(remoteVal);
     if ((res.added > 0 || res.updated > 0) && rootContainer) {
       updateManagePdfsBadge();
+      refreshOfflineCacheStatus().catch(() => { });
       if (isSheet2dMode()) {
         renderPranchaSidebarList();
         const list = getActiveSheetList();
@@ -1457,10 +1512,11 @@
     return true;
   }
 
-  const GEOM_CACHE_KEY = 'obraflow_spool_geom_cache_v4';
+  const GEOM_CACHE_KEY = 'obraflow_spool_geom_cache_v5';
   let cadernoGeomCache = {}; // tag -> 'straight' | 'derivation' (lido do BOM do Caderno de Fabricação)
   let cadernoGeomScannedFiles = new Set();
   try {
+    localStorage.removeItem('obraflow_spool_geom_cache_v4');
     const rawGeom = localStorage.getItem(GEOM_CACHE_KEY);
     if (rawGeom) cadernoGeomCache = JSON.parse(rawGeom) || {};
   } catch (_) { cadernoGeomCache = {}; }
@@ -1470,15 +1526,28 @@
   }
 
   function parseDiameterInches(raw) {
-    if (!raw) return null;
+    if (raw === null || raw === undefined || raw === '') return null;
+    if (typeof window.spoolDiameterInches === 'function') {
+      const parsed = window.spoolDiameterInches(raw);
+      if (parsed !== null) return parsed;
+    }
     const s = String(raw).toUpperCase().replace(',', '.');
     const dn = s.match(/DN\s*(\d{2,3})/);
     if (dn) {
       const mm = parseInt(dn[1], 10);
-      return mm / 25.4;
+      const dnMap = { 15: 0.5, 20: 0.75, 25: 1, 32: 1.25, 40: 1.5, 50: 2, 65: 2.5, 80: 3, 100: 4, 125: 5, 150: 6, 200: 8, 250: 10, 300: 12, 350: 14, 400: 16, 450: 18, 500: 20, 600: 24 };
+      return dnMap[mm] ?? (mm / 25.4);
     }
-    const frac = s.match(/(\d+)[\s.\-]*1\/2/);
-    if (frac) return parseInt(frac[1], 10) + 0.5;
+    const mixed = s.match(/(\d+)[\s.\-]+(\d+)\s*\/\s*(\d+)/);
+    if (mixed) {
+      const den = parseInt(mixed[3], 10);
+      if (den > 0) return parseInt(mixed[1], 10) + (parseInt(mixed[2], 10) / den);
+    }
+    const simpleFrac = s.match(/(?:^|\s)(\d+)\s*\/\s*(\d+)/);
+    if (simpleFrac) {
+      const den = parseInt(simpleFrac[2], 10);
+      if (den > 0) return parseInt(simpleFrac[1], 10) / den;
+    }
     const num = s.match(/(\d+(?:\.\d+)?)/);
     return num ? parseFloat(num[1]) : null;
   }
@@ -1512,11 +1581,19 @@
         const mainDiamIn = tubDiamMatch
           ? (tubDiamMatch[3] ? parseInt(tubDiamMatch[3], 10) / 25.4 : parseDiameterInches(tubDiamMatch[1] || tubDiamMatch[2]))
           : null;
+        const loc = classifySpoolSectorFromDoc(cad, text);
+        const forcedByDiam = (mainDiamIn !== null && typeof window.spoolResolveForcedTypeBySectorDiameter === 'function')
+          ? window.spoolResolveForcedTypeBySectorDiameter(loc.area, mainDiamIn)
+          : '';
         const typMatch = text.match(/T[ÍI]PICOS\s*=\s*(\d+)/i);
         const isTypicalMulti = typMatch ? parseInt(typMatch[1], 10) >= 3 : false;
         const isSmallBranch = mainDiamIn !== null && mainDiamIn <= 4.1; // <= 4" (2", 2 1/2", 3", 4") -> ramal/fechamento de máquina
         const hasCurveOrRed = fittingDerivRe.test(conSec || text);
-        const kind = (isTypicalMulti || isSmallBranch || hasCurveOrRed) ? 'derivation' : 'straight';
+        const kind = forcedByDiam === 'branch'
+          ? 'derivation'
+          : (forcedByDiam === 'straight'
+            ? 'straight'
+            : ((isTypicalMulti || isSmallBranch || hasCurveOrRed) ? 'derivation' : 'straight'));
         for (const t of tags) {
           cadernoGeomCache[normalizeTag(t)] = kind;
           count++;
@@ -1564,6 +1641,16 @@
     const tk = normalizeTag(tag);
     const baseTk = normalizeTag(baseTag);
     const sp = findSpoolByTag(tag) || (baseTag !== tag ? findSpoolByTag(baseTag) : null);
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+    const sectorHint = sp?.area || (curPrancha ? classifySpoolSectorFromDoc(curPrancha).area : '');
+    // 0) Regra fixa da obra por setor e diâmetro:
+    //    - SUPERCORE / Corredor Gerador: 6" -> straight, < 6" -> derivation
+    //    - Corredor FW A / FW B (Fan Wall): 10" -> straight, < 10" -> derivation
+    if (sp && sp.type !== 'valve' && sp.diameter && typeof window.spoolResolveForcedTypeBySectorDiameter === 'function') {
+      const forced = window.spoolResolveForcedTypeBySectorDiameter(sectorHint, sp.diameter);
+      if (forced === 'branch') return 'derivation';
+      if (forced === 'straight') return 'straight';
+    }
     // 1) Se o usuário marcou explicitamente como Derivação ('branch') no Controle de Spools -> respeita!
     if (sp && sp.type === 'branch') return 'derivation';
     // 2) BOM (Lista de Materiais) do Caderno de Fabricação -> fonte exata de engenharia!
@@ -1616,8 +1703,7 @@
   }
 
   function getActivePranchaMarkups() {
-    const key = getActivePranchaKey();
-    return Object.values(markupsMap).filter(m => m && !m.deleted && m.pranchaKey === key);
+    return Object.values(markupsMap).filter(m => isMarkupOnActivePrancha(m));
   }
 
   function getMarkupVisualStatusKey(m) {
@@ -2261,11 +2347,10 @@
     }
     // Se já houver marcação manual de tubo vinculada a esta TAG, sincroniza o status dela (sem traçar tubos automaticamente)
     if (activeMode === 'pranchas') {
-      const key = getActivePranchaKey();
       const tk = normalizeTag(tag);
       let changed = false;
       Object.values(markupsMap).forEach(m => {
-        if (m && !m.deleted && m.pranchaKey === key && m.kind === 'pipe' && normalizeTag(m.linkedTag) === tk) {
+        if (isMarkupOnActivePrancha(m) && m.kind === 'pipe' && normalizeTag(m.linkedTag) === tk) {
           if (dbStatus === 'not-started') {
             m.deleted = true;
           } else {
@@ -2548,15 +2633,29 @@
 
   async function refreshOfflineCacheStatus() {
     const cache = await openProjectsCache();
-    if (!cache) return offlineCacheState;
     const urls = await collectAllProjectAssetUrls();
     let cachedCount = 0;
-    for (const u of urls) {
-      const hit = await cache.match(u, { ignoreSearch: true }) || await caches.match(u, { ignoreSearch: true });
-      if (hit) cachedCount++;
+    if (cache) {
+      for (const u of urls) {
+        const hit = await cache.match(u, { ignoreSearch: true }) || await caches.match(u, { ignoreSearch: true });
+        if (hit) cachedCount++;
+      }
     }
-    offlineCacheState.cached = cachedCount;
-    offlineCacheState.total = urls.length;
+    // Inclui também todos os PDFs da nuvem / locais (customDocs) e revisões (revOverrides)
+    let customTotal = 0;
+    let customCached = 0;
+    for (const doc of customDocs) {
+      if (!doc) continue;
+      customTotal++;
+      if (doc.arrayBuffer) customCached++;
+    }
+    for (const ov of revOverrides.values()) {
+      if (!ov) continue;
+      customTotal++;
+      if (ov.arrayBuffer) customCached++;
+    }
+    offlineCacheState.cached = cachedCount + customCached;
+    offlineCacheState.total = urls.length + customTotal;
     updateOfflineCacheBtnUi();
     return offlineCacheState;
   }
@@ -2574,7 +2673,10 @@
       const cache = await openProjectsCache();
       if (!cache) return offlineCacheState;
       const urls = await collectAllProjectAssetUrls();
-      offlineCacheState.total = urls.length;
+      const customList = customDocs.filter(Boolean);
+      const revList = Array.from(revOverrides.values()).filter(Boolean);
+      const totalItems = urls.length + customList.length + revList.length;
+      offlineCacheState.total = totalItems;
       offlineCacheState.downloading = true;
       let cachedCount = 0;
       const missing = [];
@@ -2582,6 +2684,12 @@
         const hit = await cache.match(u, { ignoreSearch: true });
         if (hit) cachedCount++;
         else missing.push(u);
+      }
+      for (const doc of customList) {
+        if (doc.arrayBuffer) cachedCount++;
+      }
+      for (const ov of revList) {
+        if (ov.arrayBuffer) cachedCount++;
       }
       offlineCacheState.cached = cachedCount;
       updateOfflineCacheBtnUi();
@@ -2614,7 +2722,7 @@
         }
       }
       // Baixa também PDFs customizados / revisões salvos na nuvem para o IndexedDB local
-      for (const doc of customDocs) {
+      for (const doc of customList) {
         if (navigator.onLine === false) break;
         if (doc && !doc.arrayBuffer && doc.storagePath) {
           try {
@@ -2622,13 +2730,16 @@
             if (buf) {
               doc.arrayBuffer = buf;
               await saveCustomDocToIdb(doc);
+              cachedCount++;
+              offlineCacheState.cached = cachedCount;
+              updateOfflineCacheBtnUi();
             }
           } catch (err) {
             console.warn('ProjetosVistas: falha ao baixar PDF da nuvem para offline:', doc.code, err);
           }
         }
       }
-      for (const ov of revOverrides.values()) {
+      for (const ov of revList) {
         if (navigator.onLine === false) break;
         if (ov && !ov.arrayBuffer && ov.storagePath) {
           try {
@@ -2636,6 +2747,9 @@
             if (buf) {
               ov.arrayBuffer = buf;
               await saveCustomDocToIdb(ov);
+              cachedCount++;
+              offlineCacheState.cached = cachedCount;
+              updateOfflineCacheBtnUi();
             }
           } catch (err) {
             console.warn('ProjetosVistas: falha ao baixar revisão da nuvem para offline:', ov.file, err);
@@ -2645,10 +2759,10 @@
       offlineCacheState.downloading = false;
       updateOfflineCacheBtnUi();
       if (!silent && typeof toast === 'function') {
-        if (cachedCount >= urls.length) {
-          toast(`Projetos prontos para uso sem internet (${cachedCount}/${urls.length} arquivos salvos).`);
+        if (cachedCount >= totalItems) {
+          toast(`Projetos prontos para uso sem internet (${cachedCount}/${totalItems} arquivos salvos).`);
         } else {
-          toast(`${cachedCount} de ${urls.length} arquivos salvos para uso offline.`, true);
+          toast(`${cachedCount} de ${totalItems} arquivos salvos para uso offline.`, true);
         }
       }
       return offlineCacheState;
@@ -3313,9 +3427,8 @@
     }
 
     // Restaura TAGs marcadas manualmente nesta prancha (útil para PDFs com texto 100% vetorizado/SHX sem anotações)
-    const pKey = getActivePranchaKey();
     Object.values(markupsMap || {}).forEach(m => {
-      if (!m || m.deleted || m.kind !== 'tag-pin' || m.pranchaKey !== pKey || !m.tag) return;
+      if (!isMarkupOnActivePrancha(m) || m.kind !== 'tag-pin' || !m.tag) return;
       pranchaTags.push({
         tag: m.tag,
         baseTag: stripTagInstanceSuffix(m.tag),
@@ -4727,7 +4840,7 @@
     // Atualiza qualquer marcação manual já vinculada a esta TAG
     let updatedManual = false;
     Object.values(markupsMap).forEach(m => {
-      if (m && !m.deleted && m.pranchaKey === key && m.kind === 'pipe' && normalizeTag(m.linkedTag) === tk) {
+      if (isMarkupOnActivePrancha(m) && m.kind === 'pipe' && normalizeTag(m.linkedTag) === tk) {
         m.status = dbStatus;
         m.statusDate = statusDate;
         m.updatedAt = new Date().toISOString();
@@ -4905,7 +5018,7 @@
     const vp = $('pvViewport');
     if (!pop || !vp) return;
     const m = pranchaSelectedMarkupId ? markupsMap[pranchaSelectedMarkupId] : null;
-    if (!m || m.deleted || m.pranchaKey !== getActivePranchaKey()) {
+    if (!m || !isMarkupOnActivePrancha(m)) {
       pop.hidden = true;
       return;
     }
@@ -5029,9 +5142,8 @@
   }
 
   function undoLastMarkup() {
-    const key = getActivePranchaKey();
     const list = Object.values(markupsMap)
-      .filter(m => m && !m.deleted && m.pranchaKey === key)
+      .filter(m => isMarkupOnActivePrancha(m))
       .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     if (!list.length) {
       if (typeof toast === 'function') toast('Nenhuma marcação manual para desfazer nesta prancha.', true);
@@ -6771,7 +6883,7 @@
       area = 'cag';
       sectorName = 'CAG';
       return { area, sectorName, subArea: 'Anel Supercore' };
-    } else if (/super\s*core/.test(hay)) {
+    } else if (/super\s*core|\bfw[\s._-]*scnr\b|\bscnr\b/.test(hay)) {
       area = 'supercore';
       sectorName = 'SUPERCORE';
       return { area, sectorName, subArea: '' };
@@ -6947,15 +7059,24 @@
             let pageEntries = [];
 
             if (tableEntries.length > 0) {
-              pageEntries = tableEntries.map(entry => ({
-                tag: entry.tag,
-                diamStr: entry.diamStr,
-                lengthMeters: entry.lengthMm > 0 ? +(entry.lengthMm / 1000).toFixed(3) : null,
-                geomKind: entry.geomKind,
-                spoolType: entry.geomKind === 'derivation' ? 'branch' : 'straight',
-                circuit: entry.circuit,
-                loc: classifySpoolSectorFromDoc(cad, entry.contextText || text)
-              }));
+              pageEntries = tableEntries.map(entry => {
+                const loc = classifySpoolSectorFromDoc(cad, entry.contextText || text);
+                const forcedType = typeof window.spoolResolveForcedTypeBySectorDiameter === 'function'
+                  ? window.spoolResolveForcedTypeBySectorDiameter(loc.area, entry.diamStr)
+                  : '';
+                const geomKind = forcedType === 'branch'
+                  ? 'derivation'
+                  : (forcedType === 'straight' ? 'straight' : entry.geomKind);
+                return {
+                  tag: entry.tag,
+                  diamStr: entry.diamStr,
+                  lengthMeters: entry.lengthMm > 0 ? +(entry.lengthMm / 1000).toFixed(3) : null,
+                  geomKind,
+                  spoolType: geomKind === 'derivation' ? 'branch' : 'straight',
+                  circuit: entry.circuit,
+                  loc
+                };
+              });
             } else {
               // 2) Página de ficha individual de spool
               const spMatch = text.match(/SPOOL\s*(?:N[oº°]?\.?|#)?\s*:?\s*(\d{4})\b/i)
@@ -6969,17 +7090,24 @@
               const [tubSec = '', conSec = ''] = text.split(/CONEX[ÕO]ES/i);
               const tubDiamMatch = tubSec.match(/(?:PONTA\s*RETA|SCH\s*\d+|TUBO[^"]*?|Ø)\s*(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)|(\d+(?:[\s.\-]*1\/2|\.\d+)?)\s*(?:"|''|POL)\s*(?:SCH|A53|API|CARBONO|PONTA)|DN\s*(\d{2,3})/i);
               const mainDiamIn = tubDiamMatch
-                ? (tubDiamMatch[3] ? parseInt(tubDiamMatch[3], 10) / 25.4 : parseDiameterInches(tubDiamMatch[1] || tubDiamMatch[2]))
+                ? (tubDiamMatch[3] ? parseDiameterInches(`DN ${tubDiamMatch[3]}`) : parseDiameterInches(tubDiamMatch[1] || tubDiamMatch[2]))
                 : null;
               const diamStr = formatDiameterFromInches(mainDiamIn);
+              const loc = classifySpoolSectorFromDoc(cad, text);
+              const forcedType = (mainDiamIn !== null && typeof window.spoolResolveForcedTypeBySectorDiameter === 'function')
+                ? window.spoolResolveForcedTypeBySectorDiameter(loc.area, mainDiamIn)
+                : '';
               const typMatch = text.match(/T[ÍI]PICOS\s*=\s*(\d+)/i);
               const isTypicalMulti = typMatch ? parseInt(typMatch[1], 10) >= 3 : false;
               const isSmallBranch = mainDiamIn !== null && mainDiamIn <= 4.1;
               const hasCurveOrRed = fittingDerivRe.test(conSec || text);
-              const geomKind = (isTypicalMulti || isSmallBranch || hasCurveOrRed) ? 'derivation' : 'straight';
+              const geomKind = forcedType === 'branch'
+                ? 'derivation'
+                : (forcedType === 'straight'
+                  ? 'straight'
+                  : ((isTypicalMulti || isSmallBranch || hasCurveOrRed) ? 'derivation' : 'straight'));
               const spoolType = geomKind === 'derivation' ? 'branch' : 'straight';
               const circuit = /\bRAG\b/i.test(text) ? 'RAG' : (/\bAAG\b/i.test(text) ? 'AAG' : '');
-              const loc = classifySpoolSectorFromDoc(cad, text);
 
               pageEntries = tags.map(tag => ({
                 tag,
@@ -7011,10 +7139,11 @@
                   existing.lengthMeters = lengthMeters;
                   touched = true;
                 }
-                const forcedStraight = typeof window.spoolShouldForceStraightBySectorDiameter === 'function'
-                  && window.spoolShouldForceStraightBySectorDiameter(existing.area || loc.area, existing.diameter || diamStr);
-                if (forcedStraight && existing.type !== 'straight') {
-                  existing.type = 'straight';
+                const forcedType = typeof window.spoolResolveForcedTypeBySectorDiameter === 'function'
+                  ? window.spoolResolveForcedTypeBySectorDiameter(existing.area || loc.area, existing.diameter || diamStr)
+                  : '';
+                if (forcedType && existing.type !== 'valve' && existing.type !== forcedType) {
+                  existing.type = forcedType;
                   touched = true;
                 } else if (!existing.type && spoolType) {
                   existing.type = spoolType;
@@ -7029,10 +7158,10 @@
                   updated++;
                 }
               } else {
-                const effectiveType = (typeof window.spoolShouldForceStraightBySectorDiameter === 'function'
-                  && window.spoolShouldForceStraightBySectorDiameter(loc.area, diamStr))
-                  ? 'straight'
-                  : spoolType;
+                const forcedType = typeof window.spoolResolveForcedTypeBySectorDiameter === 'function'
+                  ? window.spoolResolveForcedTypeBySectorDiameter(loc.area, diamStr)
+                  : '';
+                const effectiveType = (forcedType && spoolType !== 'valve') ? forcedType : spoolType;
                 const newRec = {
                   id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
                   number: String(tag).trim(),
@@ -9624,7 +9753,7 @@
       }
     }).catch(() => { });
     if (hasPendingMarkupsSync() && navigator.onLine !== false) syncMarkupsNow();
-    else if (!markupsLoadedRemote) pullMarkupsRemote();
+    else if (navigator.onLine !== false) pullMarkupsRemote();
     if (hasPendingChillerSync() && navigator.onLine !== false) syncChillerConfigNow();
     else if (!chillerLoadedRemote) pullChillerConfigRemote();
   }
