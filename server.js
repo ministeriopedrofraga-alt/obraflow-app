@@ -30,24 +30,34 @@ http.createServer((req, res) => {
 
     const contentType = mimeTypes[extname] || 'application/octet-stream';
 
-    fs.readFile(filePath, (error, content) => {
-        if (error) {
-            if (error.code === 'ENOENT') {
+    const isStaticAsset = ['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.woff', '.woff2'].includes(extname);
+
+    fs.stat(filePath, (statErr, stats) => {
+        if (statErr || !stats.isFile()) {
+            if (statErr && statErr.code === 'ENOENT') {
                 res.writeHead(404, { 'Content-Type': 'text/html' });
                 res.end('404 Not Found', 'utf-8');
             } else {
                 res.writeHead(500);
-                res.end('Sorry, check with the site admin for error: ' + error.code + ' ..\n');
+                res.end('Sorry, check with the site admin for error: ' + (statErr ? statErr.code : 'NOT_FILE') + ' ..\n');
             }
-        } else {
-            res.writeHead(200, {
-                'Content-Type': contentType,
-                'Cache-Control': 'no-store, no-cache, must-revalidate',
-                'Pragma': 'no-cache',
-                'Expires': '0'
-            });
-            res.end(content, 'utf-8');
+            return;
         }
+        const headers = {
+            'Content-Type': contentType,
+            'Content-Length': stats.size,
+            'Cache-Control': isStaticAsset
+                ? 'public, max-age=3600'
+                : 'no-store, no-cache, must-revalidate'
+        };
+        if (!isStaticAsset) {
+            headers['Pragma'] = 'no-cache';
+            headers['Expires'] = '0';
+        }
+        res.writeHead(200, headers);
+        const stream = fs.createReadStream(filePath);
+        stream.on('error', () => { if (!res.headersSent) res.writeHead(500); res.end(); });
+        stream.pipe(res);
     });
 }).listen(PORT, () => {
     console.log(`Servidor rodando em http://localhost:${PORT}/`);

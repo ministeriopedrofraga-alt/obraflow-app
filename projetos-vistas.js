@@ -20,6 +20,7 @@
   const CHILLER_ACTIVE_UNIT_KEY = 'obraflow_proj_active_chiller_v1';
   const HIDDEN_DOCS_KEY = 'obraflow_proj_hidden_docs_v1';
   const DOC_KIND_OVERRIDES_KEY = 'obraflow_proj_doc_kind_overrides_v1';
+  const DOC_NAME_OVERRIDES_KEY = 'obraflow_proj_doc_name_overrides_v1';
 
   const STATUS_META = {
     'not-started': { label: 'Pendente', icon: '⚪', css: '#64748b', bg: '#f1f5f9', border: '#94a3b8', stroke: '#94a3b8' },
@@ -89,6 +90,7 @@
   // Modo Chiller (Prancha Típica 14x: 7 Sul + 7 Norte + Pins clicáveis na Planta Geral)
   let chillerConfigMap = {}; // dhId -> { dhId, typicalPranchaId, typicalPranchaCode, typicalTags[], generalPranchaId, generalPranchaCode, units[], pins{}, updatedAt }
   let activeChillerUnitId = localStorage.getItem(CHILLER_ACTIVE_UNIT_KEY) || 'CH-S01';
+  let typicalChillerViewportState = null; // { pranchaId, zoom, panX, panY } mantém posição/zoom ao trocar de Chiller
   let chillerPinEditMode = false;
   let chillerSyncTimer = null;
   let chillerLoadedRemote = false;
@@ -133,6 +135,28 @@
 
   function normalizeTag(raw) {
     return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+  }
+
+  function isValveTagCode(raw) {
+    const clean = String(raw || '').trim().replace(/\s*#\d+$/, '').trim();
+    return /^(?:VBO|VEF|VBL|VRE|VGV|VGL|VRT|VMO|VPC|VPR|VAG|EV)-[A-Z0-9]+(?:[.-][A-Z0-9]+)+/i.test(clean);
+  }
+
+  function getValveMarkupKey(tag) {
+    return `valve::${activeDhId || 'dh-04'}::${activePranchaId || 'none'}::${normalizeTag(tag)}`;
+  }
+
+  function findValveStatusRecord(tag) {
+    const norm = normalizeTag(tag);
+    if (!norm) return null;
+    const direct = markupsMap[getValveMarkupKey(tag)];
+    if (direct && !direct.deleted) return direct;
+    const pKey = getActivePranchaKey();
+    for (const m of Object.values(markupsMap || {})) {
+      if (!m || m.deleted || m.kind !== 'valve-status') continue;
+      if (m.pranchaKey === pKey && normalizeTag(m.tag) === norm) return m;
+    }
+    return null;
   }
 
   function stripTagInstanceSuffix(raw) {
@@ -248,10 +272,23 @@
       });
       const remoteVal = Array.isArray(rows) && rows[0]?.value?.markups ? rows[0].value.markups : null;
       if (remoteVal && typeof remoteVal === 'object') {
+        const hasLocalOnly = Object.keys(markupsMap || {}).some(k => {
+          const lv = markupsMap[k];
+          if (!lv) return false;
+          const rv = remoteVal[k];
+          return !rv || String(lv.updatedAt || '') > String(rv.updatedAt || '');
+        });
         markupsMap = mergeMarkups(markupsMap, remoteVal);
         saveMarkupsLocal();
         markupsLoadedRemote = true;
+        renderPranchaHotspots();
         renderPranchaMarkups();
+        renderPranchaTagsPanel();
+        if (hasLocalOnly) {
+          syncMarkupsNow();
+        }
+      } else if (Object.keys(markupsMap || {}).length > 0) {
+        syncMarkupsNow();
       }
     } catch (e) {
       console.warn('ProjetosVistas: aviso ao buscar marcações remotas:', e);
@@ -289,7 +326,9 @@
         });
         markupsLoadedRemote = true;
         setPendingMarkupsSync(false);
+        renderPranchaHotspots();
         renderPranchaMarkups();
+        renderPranchaTagsPanel();
         return true;
       } catch (e) {
         console.warn('ProjetosVistas: falha ao sincronizar marcações no Supabase (ficarão salvas offline):', e);
@@ -537,7 +576,7 @@
   }
 
   function parseChillerUnitFromTag(rawTag) {
-    const m = /-(CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*)$/i.exec(String(rawTag || '').trim());
+    const m = /\s*-\s*(CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*)$/i.exec(String(rawTag || '').trim());
     return m ? m[1].toUpperCase() : null;
   }
 
@@ -617,29 +656,6 @@
     const dhCode = (catalog?.dhs || []).find(d => d.id === dhId)?.dhCode || getActiveDhCode();
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
     const upUnit = String(unitId || '').trim().toUpperCase();
-    const unitObj = cfg?.units?.find(u => u.id.toUpperCase() === upUnit) || null;
-    const unitLabelNorm = unitObj ? normalizeTag(unitObj.label) : '';
-
-    // Indexa todos os spools deste Chiller direto do spoolDb (priorizando status instalado/mais recente)
-    const statusRank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
-    const byNorm = new Map();
-    const unitSpools = [];
-    const list = getSpoolsList();
-    for (const it of list) {
-      if (!it || !it.number) continue;
-      const itDh = typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh;
-      if (itDh !== dhNorm) continue;
-      const parsedUnit = parseChillerUnitFromTag(it.number);
-      const isThisUnit = parsedUnit === upUnit || (unitLabelNorm && normalizeTag(it.subArea) === unitLabelNorm);
-      if (!isThisUnit) continue;
-      unitSpools.push(it);
-      const n = normalizeTag(it.number);
-      const prev = byNorm.get(n);
-      if (!prev || (statusRank[it.status] || 0) > (statusRank[prev.status] || 0)
-        || ((statusRank[it.status] || 0) === (statusRank[prev.status] || 0) && String(it.updatedAt || '') > String(prev.updatedAt || ''))) {
-        byNorm.set(n, it);
-      }
-    }
 
     let tags = [];
     if (isCurrentPranchaTypical() && dhId === activeDhId && pranchaTags.length) {
@@ -651,9 +667,9 @@
     let total = 0, installed = 0, installedToday = 0, received = 0, rejected = 0, returned = 0, pending = 0;
     if (tags.length) {
       total = tags.length;
-      tags.forEach(baseTag => {
-        const scoped = formatScopedChillerTag(baseTag, upUnit);
-        const sp = byNorm.get(normalizeTag(scoped)) || findSpoolByTag(scoped, dhCode, { raw: true });
+      for (let i = 0; i < tags.length; i++) {
+        const scoped = formatScopedChillerTag(tags[i], upUnit);
+        const sp = findSpoolByTag(scoped, dhCode, { raw: true });
         const stKey = getVisualStatusKey(sp);
         if (stKey === 'installed-today') { installed++; installedToday++; }
         else if (stKey === 'installed') installed++;
@@ -661,9 +677,24 @@
         else if (stKey === 'rejected') rejected++;
         else if (stKey === 'returned') returned++;
         else pending++;
-      });
-    } else if (unitSpools.length) {
+      }
+    } else {
       // Fallback direto pelos spools cadastrados do Chiller caso typicalTags ainda não tenha sido lido
+      const statusRank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
+      const idx = getSpoolLookupIndex(getSpoolsList());
+      const unitSpools = idx.byUnitAll.get(upUnit) || [];
+      const byNorm = new Map();
+      for (let i = 0; i < unitSpools.length; i++) {
+        const it = unitSpools[i];
+        const itDh = typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh;
+        if (itDh !== dhNorm) continue;
+        const n = normalizeTag(it.number);
+        const prev = byNorm.get(n);
+        if (!prev || (statusRank[it.status] || 0) > (statusRank[prev.status] || 0)
+          || ((statusRank[it.status] || 0) === (statusRank[prev.status] || 0) && String(it.updatedAt || '') > String(prev.updatedAt || ''))) {
+          byNorm.set(n, it);
+        }
+      }
       const uniqueUnitSpools = Array.from(byNorm.values());
       total = uniqueUnitSpools.length;
       uniqueUnitSpools.forEach(sp => {
@@ -678,13 +709,14 @@
     }
 
     const pct = total ? Math.round((installed / total) * 100) : 0;
+    const receivedPct = total ? Math.round((received / total) * 100) : 0;
     let state = 'pending';
     if (total > 0 && installed >= total) state = 'done';
     else if (installedToday > 0) state = 'today';
     else if (installed > 0) state = 'progress';
     else if (received > 0) state = 'received';
     else if (rejected > 0) state = 'rejected';
-    return { total, installed, installedToday, received, rejected, returned, pending, pct, state };
+    return { total, installed, installedToday, received, rejected, returned, pending, pct, receivedPct, state };
   }
 
   loadMarkupsLocal();
@@ -1152,6 +1184,29 @@
       if (ovChanged) safeLocalSet(DOC_KIND_OVERRIDES_KEY, JSON.stringify(localOv));
     }
 
+    // 3b) Merge de nameOverrides (arquivos do manifest renomeados)
+    if (remoteVal.nameOverrides && typeof remoteVal.nameOverrides === 'object') {
+      const localNames = getDocNameOverrides();
+      let nameChanged = false;
+      for (const [docId, entry] of Object.entries(remoteVal.nameOverrides)) {
+        const remoteCode = typeof entry === 'string' ? entry.trim() : String(entry?.code || '').trim();
+        if (!remoteCode) continue;
+        const remoteTime = typeof entry === 'object' ? (Date.parse(entry?.updatedAt || '') || 0) : 0;
+        const localEntry = localNames[docId];
+        const localCode = typeof localEntry === 'string' ? localEntry.trim() : String(localEntry?.code || '').trim();
+        const localTime = typeof localEntry === 'object' ? (Date.parse(localEntry?.updatedAt || '') || 0) : 0;
+        if (!localCode || remoteTime > localTime) {
+          localNames[docId] = {
+            code: remoteCode,
+            updatedAt: (typeof entry === 'object' && entry?.updatedAt) ? entry.updatedAt : new Date().toISOString()
+          };
+          nameChanged = true;
+          updated++;
+        }
+      }
+      if (nameChanged) safeLocalSet(DOC_NAME_OVERRIDES_KEY, JSON.stringify(localNames));
+    }
+
     // 4) Merge de customDocs remotos
     if (Array.isArray(remoteVal.docs)) {
       for (const rd of remoteVal.docs) {
@@ -1165,6 +1220,7 @@
             existing.storageBucket = rd.storageBucket || CUSTOM_PDFS_BUCKET;
           }
           if (remoteTime > localTime) {
+            existing.code = rd.code || existing.code;
             existing.kind = rd.kind || existing.kind;
             existing.area = rd.area || existing.area;
             existing.rev = rd.rev || existing.rev;
@@ -1257,6 +1313,7 @@
             docs: docsPayload,
             revOverrides: revPayload,
             kindOverrides: getDocKindOverrides(),
+            nameOverrides: getDocNameOverrides(),
             hiddenIds: Array.from(getHiddenDocIds()),
             deletedIds: Array.from(deletedSet)
           }
@@ -1307,7 +1364,9 @@
         const res = await pullCustomDocsRemote({ silent });
         const unsyncedCount = customDocs.filter(d => d && d.arrayBuffer && !d.storagePath).length
           + Array.from(revOverrides.values()).filter(ov => ov && ov.arrayBuffer && !ov.storagePath).length;
-        const hasLocalOverrides = Object.keys(getDocKindOverrides()).length > 0 || getHiddenDocIds().size > 0;
+        const hasLocalOverrides = Object.keys(getDocKindOverrides()).length > 0
+          || Object.keys(getDocNameOverrides()).length > 0
+          || getHiddenDocIds().size > 0;
         let uploaded = 0;
         if (unsyncedCount > 0 || hasLocalOverrides) {
           const ok = await pushCustomDocsIndexToCloud({ uploadPendingBinaries: true });
@@ -1621,9 +1680,28 @@
     safeLocalSet(DOC_KIND_OVERRIDES_KEY, JSON.stringify(obj));
   }
 
+  function getDocNameOverrides() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(DOC_NAME_OVERRIDES_KEY) || '{}');
+      return (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function setDocNameOverride(docId, newName) {
+    const obj = getDocNameOverrides();
+    obj[String(docId)] = {
+      code: String(newName || '').trim(),
+      updatedAt: new Date().toISOString()
+    };
+    safeLocalSet(DOC_NAME_OVERRIDES_KEY, JSON.stringify(obj));
+  }
+
   function getAllManifestDocs(dhIdFilter = null) {
     const hidden = getHiddenDocIds();
     const overrides = getDocKindOverrides();
+    const nameOverrides = getDocNameOverrides();
     const out = [];
     const entries = dhIdFilter
       ? [[dhIdFilter, manifests.get(dhIdFilter)]]
@@ -1642,7 +1720,17 @@
         for (const item of arr) {
           if (!item || !item.id || hidden.has(String(item.id))) continue;
           const kind = overrides[String(item.id)] || defaultKind;
-          out.push({ ...item, dhId, dhCode, kind, isManifest: true });
+          const nameOv = nameOverrides[String(item.id)];
+          const customCode = (typeof nameOv === 'string' ? nameOv : nameOv?.code) || '';
+          out.push({
+            ...item,
+            code: customCode || item.code,
+            title: customCode || item.title,
+            dhId,
+            dhCode,
+            kind,
+            isManifest: true
+          });
         }
       }
     }
@@ -1693,27 +1781,281 @@
     return [...base, ...custom];
   }
 
+  let spoolLookupIndexCache = null;
+
+  function invalidateSpoolLookupIndex() {
+    spoolLookupIndexCache = null;
+  }
+
+  function stripTagDecorations(raw) {
+    return String(raw || '')
+      .trim()
+      .toUpperCase()
+      .replace(/^(?:TAG|SPOOL|TUBO|SP)\s*[:#._-]?\s*/i, '')
+      .replace(/\s*\([^)]*\)\s*$/g, '')
+      .replace(/\s+/g, '');
+  }
+
+  function addIndexKey(map, key, item) {
+    if (!key) return;
+    let arr = map.get(key);
+    if (!arr) {
+      map.set(key, [item]);
+    } else if (arr[arr.length - 1] !== item) {
+      arr.push(item);
+    }
+  }
+
+  function addNormalizedKeys(map, rawStr, item) {
+    const n = normalizeTag(rawStr);
+    if (n) {
+      addIndexKey(map, n, item);
+      if (n.startsWith('SP') && n.length > 2) addIndexKey(map, n.slice(2), item);
+      const dashIdx = n.lastIndexOf('-');
+      if (dashIdx > 0 && dashIdx < n.length - 1) addIndexKey(map, n.slice(dashIdx + 1), item);
+      const slashIdx = n.lastIndexOf('/');
+      if (slashIdx > 0 && slashIdx < n.length - 1) addIndexKey(map, n.slice(slashIdx + 1), item);
+    }
+    const clean = stripTagDecorations(rawStr);
+    if (clean && clean !== n) {
+      addIndexKey(map, clean, item);
+      const dashIdx = clean.lastIndexOf('-');
+      if (dashIdx > 0 && dashIdx < clean.length - 1) addIndexKey(map, clean.slice(dashIdx + 1), item);
+      const slashIdx = clean.lastIndexOf('/');
+      if (slashIdx > 0 && slashIdx < clean.length - 1) addIndexKey(map, clean.slice(slashIdx + 1), item);
+    }
+    if (/^0+\d{1,4}$/.test(clean)) {
+      const noZero = clean.replace(/^0+/, '');
+      if (noZero) addIndexKey(map, noZero, item);
+    }
+  }
+
+  function getSpoolLookupIndex(list) {
+    const rev = Number(window.__spoolIndexRev || 0);
+    const now = Date.now();
+    if (
+      spoolLookupIndexCache
+      && spoolLookupIndexCache.list === list
+      && spoolLookupIndexCache.len === list.length
+      && spoolLookupIndexCache.rev === rev
+      && (now - spoolLookupIndexCache.builtAt) < 150
+    ) {
+      return spoolLookupIndexCache;
+    }
+    const byNormAll = new Map();
+    const byNormNonChiller = new Map();
+    const byUnitAndBase = new Map();
+    const byUnitAll = new Map();
+    const byNonChillerBase = new Map();
+
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (!it || !it.number) continue;
+      const unit = parseChillerUnitFromTag(it.number);
+      addNormalizedKeys(byNormAll, it.number, it);
+      const stripped = stripTagInstanceSuffix(it.number);
+      const strippedNorm = normalizeTag(stripped);
+      const strippedClean = stripTagDecorations(stripped);
+      const strippedNoZero = /^0+\d{1,4}$/.test(strippedClean) ? strippedClean.replace(/^0+/, '') : '';
+
+      if (unit) {
+        addIndexKey(byUnitAll, unit, it);
+        if (strippedNorm) addIndexKey(byUnitAndBase, `${unit}::${strippedNorm}`, it);
+        if (strippedClean && strippedClean !== strippedNorm) addIndexKey(byUnitAndBase, `${unit}::${strippedClean}`, it);
+        if (strippedNoZero) addIndexKey(byUnitAndBase, `${unit}::${strippedNoZero}`, it);
+      } else {
+        addNormalizedKeys(byNormNonChiller, it.number, it);
+        if (strippedNorm) addIndexKey(byNonChillerBase, strippedNorm, it);
+        if (strippedClean && strippedClean !== strippedNorm) addIndexKey(byNonChillerBase, strippedClean, it);
+        if (strippedNoZero) addIndexKey(byNonChillerBase, strippedNoZero, it);
+      }
+    }
+
+    spoolLookupIndexCache = {
+      list,
+      len: list.length,
+      rev,
+      builtAt: now,
+      byNormAll,
+      byNormNonChiller,
+      byUnitAndBase,
+      byUnitAll,
+      byNonChillerBase
+    };
+    return spoolLookupIndexCache;
+  }
+
+  function lookupByIndexKey(map, targetNorm) {
+    if (!targetNorm) return [];
+    const direct = map.get(targetNorm);
+    if (/^0+\d{1,4}$/.test(targetNorm)) {
+      const noZero = map.get(targetNorm.replace(/^0+/, ''));
+      if (direct && noZero && direct !== noZero) {
+        const merged = direct.slice();
+        for (let i = 0; i < noZero.length; i++) {
+          if (!merged.includes(noZero[i])) merged.push(noZero[i]);
+        }
+        return merged;
+      }
+      return direct || noZero || [];
+    }
+    return direct || [];
+  }
+
   function findSpoolByTag(tag, dhCode = getActiveDhCode(), opts = null) {
+    if (isValveTagCode(tag)) {
+      const vm = findValveStatusRecord(tag);
+      if (!vm) return null;
+      return {
+        id: vm.id,
+        number: vm.tag || String(tag).trim(),
+        dh: typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode,
+        area: 'valvulas',
+        sectorName: 'Planta Executiva (Válvulas)',
+        status: vm.status || 'not-started',
+        installedDate: vm.installedDate || '',
+        receivedDate: vm.receivedDate || '',
+        statusDate: vm.statusDate || '',
+        updatedAt: vm.updatedAt || '',
+        isValveVisualOnly: true
+      };
+    }
     const effectiveTag = opts?.raw ? String(tag || '').trim() : resolveScopedTag(tag, opts?.unitId);
     const norm = normalizeTag(effectiveTag);
     if (!norm) return null;
     const list = getSpoolsList();
+    const idx = getSpoolLookupIndex(list);
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
-    // Busca exata ou sufixo (ex: "SP-1205" casa com "1205" ou "1205" exato)
-    const exact = list.filter(it => {
-      const n = normalizeTag(it.number);
-      return n === norm || n.endsWith('-' + norm) || n.endsWith('/' + norm) || n === ('SP' + norm);
-    });
-    if (!exact.length) return null;
-    const sameDhList = exact.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
-    const pool = sameDhList.length ? sameDhList : exact;
-    if (pool.length === 1) return pool[0];
-    const rank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
-    return pool.slice().sort((a, b) => {
-      const dr = (rank[b.status] || 0) - (rank[a.status] || 0);
-      if (dr !== 0) return dr;
-      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
-    })[0];
+    const isChillerScoped = Boolean(parseChillerUnitFromTag(effectiveTag));
+
+    const pickBest = (candidates, seqNum = null) => {
+      if (!candidates || !candidates.length) return null;
+      const sameDhList = candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
+      const pool = sameDhList.length ? sameDhList : candidates;
+      if (pool.length === 1) return pool[0];
+      if (seqNum && pool.length >= seqNum) {
+        const byPart = pool.find(it => {
+          const p = String(it.part || it.seq || '').trim();
+          const pm = p.match(/(\d+)/);
+          return pm && parseInt(pm[1], 10) === seqNum;
+        });
+        if (byPart) return byPart;
+        const rank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
+        const ordered = pool.slice().sort((a, b) => {
+          const dr = (rank[b.status] || 0) - (rank[a.status] || 0);
+          if (dr !== 0) return dr;
+          return String(a.id || '').localeCompare(String(b.id || ''));
+        });
+        return ordered[seqNum - 1];
+      }
+      const rank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
+      return pool.slice().sort((a, b) => {
+        const dr = (rank[b.status] || 0) - (rank[a.status] || 0);
+        if (dr !== 0) return dr;
+        return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+      })[0];
+    };
+
+    // 1) Busca exata O(1) (ex.: "1705 #1", "8004 #1-CH-4-4.6-1", "SP-1205", "0305")
+    const exact = lookupByIndexKey(isChillerScoped ? idx.byNormAll : idx.byNormNonChiller, norm);
+    const exactBest = exact.length ? pickBest(exact) : null;
+    if (exactBest && (opts?.exactOnly || (exactBest.status && exactBest.status !== 'not-started'))) {
+      return exactBest;
+    }
+
+    // 2) Fallbacks O(1) para TAGs com sufixo de Chiller (ex.: "8006 #2-CH-4-4.1-1" <-> "8006 #1-CH-4-4.1-1" <-> "8006")
+    if (!opts?.exactOnly && isChillerScoped) {
+      const chillerUnit = parseChillerUnitFromTag(effectiveTag);
+      const unitObj = chillerUnit ? getChillerUnitById(chillerUnit, activeDhId) : null;
+      const unitLabelNorm = unitObj ? normalizeTag(unitObj.label) : '';
+      const unitIdNorm = normalizeTag(chillerUnit);
+      const rawWithoutUnit = effectiveTag
+        .replace(new RegExp('\\s*-\\s*' + String(chillerUnit || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i'), '')
+        .trim();
+      const instMatch = rawWithoutUnit.match(/^(.+?)\s*#(\d+)$/);
+      const baseTagOnly = instMatch ? instMatch[1].trim() : rawWithoutUnit;
+      const baseNormOnly = normalizeTag(baseTagOnly);
+      const seqNum = instMatch ? parseInt(instMatch[2], 10) : null;
+
+      if (baseNormOnly && chillerUnit) {
+        const exactWasExplicitlyReset = Boolean(exactBest && exactBest.statusResetAt);
+
+        // 2a) Mesmo Chiller sem "#N" (ex.: lista tem "8006-CH-4-4.6-1" e prancha tem "8006 #1")
+        if (instMatch && !exactWasExplicitlyReset) {
+          const scopedBaseNorm = normalizeTag(formatScopedChillerTag(baseTagOnly, chillerUnit));
+          const sameUnitBase = lookupByIndexKey(idx.byNormAll, scopedBaseNorm);
+          const sameUnitBest = pickBest(sameUnitBase, seqNum);
+          if (sameUnitBest && (!exactBest || (sameUnitBest.status && sameUnitBest.status !== 'not-started'))) {
+            return sameUnitBest;
+          }
+        }
+
+        // 2b) Mesmo Chiller com "#N" (ex.: lista tem "8006 #1-CH-4-4.1-1" como Recebido e prancha mostra "8006" ou "8006 #2")
+        if (!exactWasExplicitlyReset) {
+          const unitBasePool = idx.byUnitAndBase.get(`${chillerUnit}::${baseNormOnly}`)
+            || (/^0+\d{1,4}$/.test(baseNormOnly) ? idx.byUnitAndBase.get(`${chillerUnit}::${baseNormOnly.replace(/^0+/, '')}`) : null)
+            || [];
+          const sameUnitInst = exactBest
+            ? unitBasePool.filter(it => it.status && it.status !== 'not-started')
+            : unitBasePool;
+          const sameUnitInstBest = pickBest(sameUnitInst);
+          if (sameUnitInstBest && (!exactBest || (sameUnitInstBest.status && sameUnitInstBest.status !== 'not-started'))) {
+            return sameUnitInstBest;
+          }
+        }
+
+        const nonChillerPool = !exactWasExplicitlyReset ? lookupByIndexKey(idx.byNonChillerBase, baseNormOnly) : [];
+
+        // 2c) Spool sem sufixo "-CH-..." na TAG, mas cuja subárea identifica este Chiller
+        if (nonChillerPool.length) {
+          const bySubArea = nonChillerPool.filter(it => {
+            const subN = normalizeTag(it.subArea);
+            return Boolean(subN && ((unitLabelNorm && subN === unitLabelNorm) || (unitIdNorm && subN.includes(unitIdNorm))));
+          });
+          const bySubAreaBest = pickBest(bySubArea, seqNum);
+          if (bySubAreaBest && (!exactBest || (bySubAreaBest.status && bySubAreaBest.status !== 'not-started'))) {
+            return bySubAreaBest;
+          }
+
+          // 2d) Spool genérico sem sufixo "-CH-..." (ex.: importado da planilha/caderno e marcado como Recebido na Lista)
+          const cfg = getChillerConfig(activeDhId);
+          const otherUnitNorms = (cfg?.units || [])
+            .filter(u => u && u.id && u.id.toUpperCase() !== chillerUnit)
+            .flatMap(u => [normalizeTag(u.label), normalizeTag(u.id)])
+            .filter(Boolean);
+          const genericBare = nonChillerPool.filter(it => {
+            if (!it.status || it.status === 'not-started') return false;
+            const subN = normalizeTag(it.subArea);
+            if (subN && otherUnitNorms.some(other => subN === other || subN.includes(other))) return false;
+            return true;
+          });
+          const genericBest = pickBest(genericBare, seqNum);
+          if (genericBest) {
+            return genericBest;
+          }
+        }
+      }
+      return exactBest;
+    }
+
+    // 3) Fallback O(1) para pranchas com TAGs repetidas (#1, #2... como Fan Walls / Planta + Corte)
+    if (!opts?.exactOnly && !isChillerScoped) {
+      const instMatch = effectiveTag.match(/^(.+?)\s*#(\d+)$/);
+      if (instMatch) {
+        const baseNorm = normalizeTag(instMatch[1]);
+        const seqNum = parseInt(instMatch[2], 10);
+        if (baseNorm) {
+          const baseCandidates = lookupByIndexKey(idx.byNormNonChiller, baseNorm);
+          if (baseCandidates.length) {
+            const baseBest = pickBest(baseCandidates, seqNum);
+            if (baseBest && (!exactBest || (baseBest.status && baseBest.status !== 'not-started'))) {
+              return baseBest;
+            }
+          }
+        }
+      }
+    }
+    return exactBest;
   }
 
   function resolveUniversalSector(rawAreaName = '', docObj = null) {
@@ -1734,7 +2076,7 @@
         return {
           area: classified.area,
           sectorName,
-          subArea: safeSubArea(sectorName)
+          subArea: classified.subArea || safeSubArea(sectorName)
         };
       }
     }
@@ -1751,15 +2093,18 @@
     }
     const norm = typeof normalizeSector === 'function' ? normalizeSector(cleanRaw) : cleanRaw;
     return {
-      area: norm || 'cobertura',
-      sectorName: cleanRaw || 'Cobertura',
+      area: norm || 'cag',
+      sectorName: cleanRaw || 'CAG',
       subArea: ''
     };
   }
 
   function ensureSpoolForTag(tag, areaName = '', dhCode = getActiveDhCode(), opts = null) {
     const effectiveTag = opts?.raw ? String(tag || '').trim() : resolveScopedTag(tag, opts?.unitId);
-    let existing = findSpoolByTag(effectiveTag, dhCode, { raw: true });
+    const isChillerScoped = Boolean(parseChillerUnitFromTag(effectiveTag));
+    // Para Chillers mantém cada Chiller isolado (exactOnly); para pranchas normais (FW, Super Core, etc.)
+    // reutiliza o registro já cadastrado pela planilha/caderno para manter o mesmo status sem duplicar!
+    let existing = findSpoolByTag(effectiveTag, dhCode, { raw: true, exactOnly: isChillerScoped });
     if (existing) return existing;
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
     const curDoc = (typeof getActiveSheetList === 'function' ? getActiveSheetList().find(p => p.id === activePranchaId) : null)
@@ -1818,11 +2163,39 @@
       updatedAt: new Date().toISOString()
     };
     spoolDb.push(newItem);
+    invalidateSpoolLookupIndex();
     if (!opts?.skipSave && typeof spoolSaveAll === 'function') spoolSaveAll(spoolDb);
     return newItem;
   }
 
   function applyStatusToTag(tag, newStatus, areaName = '') {
+    // Válvulas (VBO/VEF/...) são marcadas apenas visualmente na prancha e sincronizadas via prancha_markups_v1,
+    // sem entrar na Lista de Spools nem no Mapa por Setor.
+    if (!isAnySupportMode() && isValveTagCode(tag)) {
+      const isPrevInstalled = newStatus === 'installed-prev';
+      const isTodayInstalled = newStatus === 'installed-today';
+      const dbStatus = (isPrevInstalled || isTodayInstalled) ? 'installed' : newStatus;
+      const targetDate = isPrevInstalled ? yesterdayLocalStr() : todayLocalStr();
+      const now = new Date().toISOString();
+      const vKey = getValveMarkupKey(tag);
+      const prev = markupsMap[vKey];
+      markupsMap[vKey] = {
+        id: vKey,
+        kind: 'valve-status',
+        pranchaKey: getActivePranchaKey(),
+        tag: String(tag).trim(),
+        status: dbStatus,
+        statusDate: dbStatus === 'installed' ? targetDate : (dbStatus === 'received' ? todayLocalStr() : ''),
+        installedDate: dbStatus === 'installed' ? targetDate : '',
+        receivedDate: dbStatus === 'received' ? todayLocalStr() : (dbStatus === 'installed' ? (prev?.receivedDate || targetDate) : ''),
+        updatedAt: now,
+        updatedBy: window.currentUser?.name || 'Operador'
+      };
+      scheduleMarkupsSync();
+      refreshSpoolVisuals();
+      return;
+    }
+
     const item = ensureSpoolForTag(tag, areaName);
     if (!item) {
       if (typeof toast === 'function') toast('Não foi possível acessar o controle.', true);
@@ -2093,7 +2466,7 @@
     return await resp.arrayBuffer();
   }
 
-  async function loadPdfDocument(pdfjs, docObj) {
+  async function getDocPdfBytes(docObj) {
     if (!docObj) throw new Error('Documento PDF inválido.');
     const revOv = revOverrides.get(String(docObj.id || ''));
     if (revOv) {
@@ -2105,7 +2478,7 @@
         }
       }
       if (revOv.arrayBuffer) {
-        return await pdfjs.getDocument({ data: new Uint8Array(revOv.arrayBuffer.slice(0)) }).promise;
+        return new Uint8Array(revOv.arrayBuffer.slice(0));
       }
     }
     if (!docObj.arrayBuffer && docObj.storagePath) {
@@ -2116,11 +2489,16 @@
       }
     }
     if (docObj.arrayBuffer) {
-      return await pdfjs.getDocument({ data: new Uint8Array(docObj.arrayBuffer.slice(0)) }).promise;
+      return new Uint8Array(docObj.arrayBuffer.slice(0));
     }
     if (!docObj.file) throw new Error('Arquivo PDF não informado.');
     const buf = await fetchPdfArrayBufferCached(docObj.file);
-    return await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise;
+    return new Uint8Array(buf);
+  }
+
+  async function loadPdfDocument(pdfjs, docObj) {
+    const bytes = await getDocPdfBytes(docObj);
+    return await pdfjs.getDocument({ data: bytes }).promise;
   }
 
   async function collectAllProjectAssetUrls() {
@@ -2331,7 +2709,7 @@
         catalog = {
           version: 1,
           dhs: [
-            { id: 'dh-04', dhCode: 'DH 04', label: 'DH 04 — Setor 04', manifestUrl: './assets/projetos/dh-04/manifest.json', planta3dId: null },
+            { id: 'dh-04', dhCode: 'DH 04', label: 'DH 04 — Setor 04', manifestUrl: null, planta3dId: null },
             { id: 'dh-07', dhCode: 'DH 07', label: 'DH 07 — Maquete 3D', manifestUrl: null, planta3dId: 'dh-07' }
           ]
         };
@@ -2560,12 +2938,19 @@
     renderPranchaMarkups();
     renderPranchaTagsPanel();
     ensurePranchaCadernosScanned();
-    fitPranchaToViewport();
+    if (isCurrentPranchaTypical() && typicalChillerViewportState && typicalChillerViewportState.pranchaId === prancha.id) {
+      pranchaZoom = typicalChillerViewportState.zoom;
+      pranchaPanX = typicalChillerViewportState.panX;
+      pranchaPanY = typicalChillerViewportState.panY;
+      applyPranchaTransform();
+    } else {
+      fitPranchaToViewport();
+    }
 
     if (isCurrentPranchaTypical()) {
       const u = getActiveChillerUnit();
       const st = u ? computeChillerUnitStats(u.id, activeDhId) : null;
-      setStatusMsg(`❄️ ${u ? `${u.label} (${u.id})` : 'Prancha Típica'} · ${pranchaTags.length} TAGs · ${st ? `${st.installed}/${st.total} instalados (${st.pct}%)` : ''} · Pinte TAGs e tubos individualmente para este Chiller.`);
+      setStatusMsg(`❄️ ${u ? `${u.label} (${u.id})` : 'Prancha Típica'} · ${pranchaTags.length} TAGs · ${st ? `${st.installed}/${st.total} instalados (${st.pct}%) · ${st.received}/${st.total} recebidos (${st.receivedPct}%)` : ''} · Pinte TAGs e tubos individualmente para este Chiller.`);
     } else if (isCurrentPranchaGeneral()) {
       setStatusMsg(`🗺️ ${prancha.code} · Planta Geral dos Chillers · Clique em qualquer Chiller na planta para abrir e pintar seus spools (ou use 📍 Mover Pins para alinhar).`);
     } else if (pranchaTags.length === 0) {
@@ -2904,7 +3289,8 @@
       });
     }
 
-    // Em plantas executivas (DE-TUB) ou pranchas sem números de spool, usa as TAGs de válvulas (VBO/VEF...) detectadas
+    // Em plantas executivas (DE-TUB) ou pranchas sem números de spool, permite marcar válvulas (VBO/VEF...)
+    // apenas visualmente no projeto (salvas em prancha_markups_v1, sem entrar na Lista de Spools).
     if (!supportMode && valveTags.length && (pranchaTags.length === 0 || /^DE-TUB/i.test(String(prancha?.code || '')))) {
       pranchaTags = valveTags;
     }
@@ -3717,6 +4103,14 @@
     if (zLbl) zLbl.textContent = zText;
     const zTouchLbl = $('pvTouchZoomLbl');
     if (zTouchLbl) zTouchLbl.textContent = zText;
+    if (isCurrentPranchaTypical() && activePranchaId && pranchaBaseW > 0 && pranchaBaseH > 0) {
+      typicalChillerViewportState = {
+        pranchaId: activePranchaId,
+        zoom: pranchaZoom,
+        panX: pranchaPanX,
+        panY: pranchaPanY
+      };
+    }
     updateMarkupPopoverPosition();
     scheduleHiResViewportRender();
   }
@@ -5110,6 +5504,10 @@
       ).join('');
     }
     const hasDoc = Boolean(activePranchaId && list.some(p => p.id === activePranchaId));
+    const renBtn = $('pvBtnRenamePrancha');
+    if (renBtn) renBtn.hidden = !hasDoc;
+    const dlBtn = $('pvBtnDownloadPrancha');
+    if (dlBtn) dlBtn.hidden = !hasDoc;
     const repBtn = $('pvBtnReplaceRev');
     if (repBtn) repBtn.hidden = !hasDoc;
     const delBtn = $('pvBtnDelPrancha');
@@ -5154,6 +5552,13 @@
     if (!cfg || !Array.isArray(cfg.units)) return;
     const found = cfg.units.find(u => u.id === unitId);
     if (!found) return;
+    const savedZoom = pranchaZoom;
+    const savedPanX = pranchaPanX;
+    const savedPanY = pranchaPanY;
+    const savedScrollX = window.scrollX;
+    const savedScrollY = window.scrollY;
+    const vpBeforeTop = $('pvViewport')?.getBoundingClientRect?.().top ?? null;
+
     activeChillerUnitId = found.id;
     safeLocalSet(CHILLER_ACTIVE_UNIT_KEY, found.id);
     pranchaSelectedTag = null;
@@ -5163,9 +5568,30 @@
     renderPranchaHotspots();
     renderPranchaMarkups();
     renderPranchaTagsPanel();
+
+    // Mantém exatamente a mesma posição e zoom da vista anterior ao trocar de Chiller
+    if (window.scrollX !== savedScrollX || window.scrollY !== savedScrollY) {
+      window.scrollTo(savedScrollX, savedScrollY);
+    }
+    const vpAfterTop = $('pvViewport')?.getBoundingClientRect?.().top ?? null;
+    const deltaTop = (vpBeforeTop !== null && vpAfterTop !== null) ? (vpBeforeTop - vpAfterTop) : 0;
+    pranchaZoom = savedZoom;
+    pranchaPanX = savedPanX;
+    pranchaPanY = savedPanY + deltaTop;
+    if (Math.abs(deltaTop) > 0.5) {
+      applyPranchaTransform();
+    } else if (isCurrentPranchaTypical() && activePranchaId && pranchaBaseW > 0 && pranchaBaseH > 0) {
+      typicalChillerViewportState = {
+        pranchaId: activePranchaId,
+        zoom: pranchaZoom,
+        panX: pranchaPanX,
+        panY: pranchaPanY
+      };
+    }
+
     const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
     const st = computeChillerUnitStats(found.id, activeDhId);
-    setStatusMsg(`❄️ ${found.label} (${found.id}) · ${st.installed}/${st.total} instalados (${st.pct}%) · ${st.received} recebidos · ${curPrancha?.code || ''}`);
+    setStatusMsg(`❄️ ${found.label} (${found.id}) · 🟢 ${st.installed}/${st.total} instalados (${st.pct}%) · 🟡 ${st.received}/${st.total} recebidos (${st.receivedPct}%) · ${curPrancha?.code || ''}`);
   }
 
   async function openTypicalChiller(unitId) {
@@ -5248,7 +5674,8 @@
     // e migra o cadastro base existente para o 1º Chiller (evitando duplicar 15 chillers em vez de 14)
     baseTags.forEach(baseTag => {
       const bareNorm = normalizeTag(baseTag);
-      const bareSpool = existingByNorm.get(bareNorm);
+      const pureBaseNorm = normalizeTag(stripTagInstanceSuffix(baseTag));
+      const bareSpool = existingByNorm.get(bareNorm) || (pureBaseNorm && pureBaseNorm !== bareNorm ? existingByNorm.get(pureBaseNorm) : null);
       if (!bareSpool) return;
       baseSpecByTag.set(baseTag, {
         part: bareSpool.part || '',
@@ -5401,6 +5828,7 @@
       totRec += st.received;
     });
     const totPct = totAll ? Math.round((totInst / totAll) * 100) : 0;
+    const totRecPct = totAll ? Math.round((totRec / totAll) * 100) : 0;
 
     const sulUnits = units.filter(u => u.side === 'Sul');
     const norteUnits = units.filter(u => u.side === 'Norte');
@@ -5411,13 +5839,16 @@
         <div class="pv-ch-grp">
           <span class="pv-ch-side-lbl">${escHtml(label)}:</span>
           ${arr.map(u => {
-            const st = statsByUnit.get(u.id) || { total: 0, installed: 0, pct: 0, state: 'pending' };
+            const st = statsByUnit.get(u.id) || { total: 0, installed: 0, pct: 0, received: 0, receivedPct: 0, state: 'pending' };
             const isActive = isTyp && activeUnit && activeUnit.id === u.id;
-            const title = `${u.label} (${u.id}) · Instalados: ${st.installed}/${st.total} (${st.pct}%) · Hoje: ${st.installedToday} · Recebidos: ${st.received}`;
+            const title = `${u.label} (${u.id}) · Instalados: ${st.installed}/${st.total} (${st.pct}%) · Recebidos: ${st.received}/${st.total} (${st.receivedPct}%) · Hoje: ${st.installedToday}`;
+            const pctHtml = st.total
+              ? `🟡${st.receivedPct}% · 🟢${st.pct}%`
+              : '—';
             return `<button type="button" class="pv-ch-pill st-${st.state} ${isActive ? 'on' : ''}" data-ch-unit="${escHtml(u.id)}" title="${escHtml(title)}">
               <span class="pv-ch-dot"></span>
               <span class="pv-ch-code">${escHtml(u.id)}</span>
-              <span class="pv-ch-pct">${st.total ? `${st.pct}%` : '—'}</span>
+              <span class="pv-ch-pct">${pctHtml}</span>
             </button>`;
           }).join('')}
         </div>
@@ -5442,7 +5873,7 @@
       <div class="pv-ch-top">
         <div class="pv-ch-summary">
           <strong>${isTyp ? `❄️ ${escHtml(activeUnit?.label || 'Chiller')} (${escHtml(activeUnit?.id || '')})` : `🗺️ Planta Geral · ${units.length} Chillers`}</strong>
-          <span class="pv-ch-kpi">Total ${units.length} Ch.: <b>${totInst}/${totAll}</b> (${totPct}%) · 🔵 Hoje: <b>${totToday}</b> · 🟡 Receb.: <b>${totRec}</b></span>
+          <span class="pv-ch-kpi">Total ${units.length} Ch.: 🟢 Inst. <b>${totInst}/${totAll}</b> (${totPct}%) · 🟡 Receb. <b>${totRec}/${totAll}</b> (${totRecPct}%) · 🔵 Hoje: <b>${totToday}</b></span>
         </div>
         <div class="pv-ch-actions">${actionsHtml}</div>
       </div>
@@ -5522,8 +5953,8 @@
     layer.innerHTML = cfg.units.map(u => {
       const pin = cfg.pins?.[u.id] || { xPct: 0.5, yPct: 0.5 };
       const st = computeChillerUnitStats(u.id, activeDhId);
-      const countTxt = st.total ? `${st.installed}/${st.total} · ${st.pct}%` : 'Abrir típico';
-      const title = `${u.label} (${u.id}) · Instalados: ${st.installed}/${st.total} (${st.pct}%) · Hoje: ${st.installedToday} · Recebidos: ${st.received} · Pendentes: ${st.pending}`;
+      const countTxt = st.total ? `I:${st.pct}% · R:${st.receivedPct}%` : 'Abrir típico';
+      const title = `${u.label} (${u.id}) · Instalados: ${st.installed}/${st.total} (${st.pct}%) · Recebidos: ${st.received}/${st.total} (${st.receivedPct}%) · Hoje: ${st.installedToday} · Pendentes: ${st.pending}`;
       return `
         <div class="pv-chiller-pin st-${st.state} ${chillerPinEditMode ? 'is-draggable' : ''}" data-ch-pin="${escHtml(u.id)}" style="left:${(pin.xPct * 100).toFixed(3)}%;top:${(pin.yPct * 100).toFixed(3)}%;" title="${escHtml(title)}">
           <div class="pv-chpin-head">
@@ -5785,6 +6216,7 @@
 
     if (kpiEl) {
       const pct = uniqueTags.length ? Math.round((installed / uniqueTags.length) * 100) : 0;
+      const recPct = uniqueTags.length ? Math.round((received / uniqueTags.length) * 100) : 0;
       let typeSummaryHtml = '';
       if (isSupportMode() && pranchaTags.length) {
         const byType = new Map();
@@ -5802,7 +6234,7 @@
         <div class="pv-kpi-box"><span>${isSupportMode() ? 'Suportes' : 'TAGs'}</span><strong>${uniqueTags.length}</strong></div>
         <div class="pv-kpi-box today"><span>Hoje 🔵</span><strong>${installedToday}</strong></div>
         <div class="pv-kpi-box ok"><span>Inst. 🟢</span><strong>${installed} (${pct}%)</strong></div>
-        <div class="pv-kpi-box warn"><span>Receb.</span><strong>${received}</strong></div>
+        <div class="pv-kpi-box warn"><span>Receb. 🟡</span><strong>${received} (${recPct}%)</strong></div>
         ${typeSummaryHtml}
       `;
       kpiEl.querySelectorAll('[data-sup-type]').forEach(btn => {
@@ -6335,9 +6767,14 @@
     const hay = `${rawCombined} ${String(pageText || '').slice(0, 500)}`.toLowerCase();
     let area = '';
     let sectorName = '';
-    if (/super\s*core/.test(hay)) {
+    if (/0202-3\.0|0212-3\.0|anel\s*super\s*core/.test(hay) || (/cobertura|3\.0\d/.test(hay) && /super\s*core/.test(hay))) {
+      area = 'cag';
+      sectorName = 'CAG';
+      return { area, sectorName, subArea: 'Anel Supercore' };
+    } else if (/super\s*core/.test(hay)) {
       area = 'supercore';
       sectorName = 'SUPERCORE';
+      return { area, sectorName, subArea: '' };
     } else if (/corredor\s*ger\.?|gerador|0201-1\.0|0211-1\.0/.test(hay)) {
       area = 'gerador';
       sectorName = 'Corredor Gerador';
@@ -6353,12 +6790,14 @@
     } else if (/\brmu\b|trafo/.test(hay)) {
       area = 'rmus';
       sectorName = 'Salas RMUs';
-    } else if (/\bcag\b|chiller/.test(hay)) {
+    } else if (/\bcag\b|chiller|cobertura|3\.0\d|anel\s*principal|by\s*pass|shaft/.test(hay)) {
       area = 'cag';
       sectorName = 'CAG';
-    } else if (/cobertura|3\.0\d|anel\s*principal|shaft/.test(hay)) {
-      area = 'cobertura';
-      sectorName = 'Cobertura';
+      let subArea = '';
+      if (/0201-3\.0|0211-3\.0|anel\s*principal|by\s*pass/i.test(hay)) subArea = 'Anel Principal';
+      else if (/0203-3\.0|0213-3\.0|shafts?\s*norte|cag\s*norte/i.test(hay)) subArea = 'CAG Norte / Shafts Norte';
+      else if (/0204-3\.0|0214-3\.0|shafts?\s*sul|cag\s*sul/i.test(hay)) subArea = 'CAG Sul / Shafts Sul';
+      return { area, sectorName, subArea };
     } else if (/fan\s*wall|0212-1\.0/.test(hay)) {
       area = 'fw-a';
       sectorName = 'Corredor FW A';
@@ -6572,25 +7011,37 @@
                   existing.lengthMeters = lengthMeters;
                   touched = true;
                 }
-                if (spoolType === 'branch' && (!existing.type || existing.type === 'straight')) {
-                  existing.type = 'branch';
+                const forcedStraight = typeof window.spoolShouldForceStraightBySectorDiameter === 'function'
+                  && window.spoolShouldForceStraightBySectorDiameter(existing.area || loc.area, existing.diameter || diamStr);
+                if (forcedStraight && existing.type !== 'straight') {
+                  existing.type = 'straight';
+                  touched = true;
+                } else if (!existing.type && spoolType) {
+                  existing.type = spoolType;
                   touched = true;
                 }
                 if (!existing.cadernoCode && cad.code) { existing.cadernoCode = cad.code; touched = true; }
                 if (!existing.cadernoPage && p) { existing.cadernoPage = p; touched = true; }
+                const inferredSub = loc.subArea || (typeof window.spoolInferAutoSubArea === 'function' ? window.spoolInferAutoSubArea(existing) : '');
+                if (inferredSub && !existing.subArea) { existing.subArea = inferredSub; touched = true; }
                 if (touched) {
                   existing.updatedAt = now;
                   updated++;
                 }
               } else {
-                spoolDb.push({
+                const effectiveType = (typeof window.spoolShouldForceStraightBySectorDiameter === 'function'
+                  && window.spoolShouldForceStraightBySectorDiameter(loc.area, diamStr))
+                  ? 'straight'
+                  : spoolType;
+                const newRec = {
                   id: 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
                   number: String(tag).trim(),
                   part: '',
                   dh: dhNorm,
                   area: loc.area,
                   sectorName: loc.sectorName,
-                  type: spoolType,
+                  subArea: loc.subArea || '',
+                  type: effectiveType,
                   diameter: diamStr,
                   circuit,
                   lengthMeters: lengthMeters,
@@ -6600,7 +7051,11 @@
                   notes: `Caderno ${cad.code} (Pág. ${p})`,
                   createdAt: now,
                   updatedAt: now
-                });
+                };
+                if (!newRec.subArea && typeof window.spoolInferAutoSubArea === 'function') {
+                  newRec.subArea = window.spoolInferAutoSubArea(newRec);
+                }
+                spoolDb.push(newRec);
                 added++;
               }
             }
@@ -7178,8 +7633,13 @@
     sel.innerHTML = list.map(c =>
       `<option value="${escHtml(c.id)}" ${c.id === activeCadernoId ? 'selected' : ''}>📑 [${escHtml(c.pavimento)}] ${escHtml(c.code)} — ${escHtml(c.area)} (${c.pages || '?'} pág.)</option>`
     ).join('');
+    const hasDoc = Boolean(activeCadernoId && list.some(c => c.id === activeCadernoId));
+    const renBtn = $('pvBtnRenameCad');
+    if (renBtn) renBtn.hidden = !hasDoc;
+    const dlBtn = $('pvBtnDownloadCad');
+    if (dlBtn) dlBtn.hidden = !hasDoc;
     const delBtn = $('pvBtnDelCad');
-    if (delBtn) delBtn.hidden = !Boolean(activeCadernoId && list.some(c => c.id === activeCadernoId));
+    if (delBtn) delBtn.hidden = !hasDoc;
   }
 
   function renderCadernoPageTagsBar() {
@@ -7235,6 +7695,8 @@
             ${Object.entries(kindLabels).map(([k, lbl]) => `<option value="${k}" ${d.kind === k ? 'selected' : ''}>${lbl}</option>`).join('')}
           </select>
           <button type="button" class="pv-btn small primary" data-pdf-open="${escHtml(d.id)}">Abrir</button>
+          <button type="button" class="pv-btn small" data-pdf-rename="${escHtml(d.id)}" title="Editar nome do projeto">✏️ Renomear</button>
+          <button type="button" class="pv-btn small" data-pdf-dl="${escHtml(d.id)}" title="Baixar arquivo PDF">⬇️ Baixar</button>
           <button type="button" class="pv-btn small" data-pdf-del="${escHtml(d.id)}" style="color:#b91c1c;border-color:#fca5a5;">🗑️ Excluir</button>
         </div>
       `;
@@ -7246,9 +7708,10 @@
         <div class="pv-card-head" style="margin-bottom:10px;">
           <div>
             <h3 style="margin:0;font-size:15px;">📂 Meus Arquivos PDF (${allDocs.length})</h3>
-            <small style="color:#64748b;">Troque a aba (Tubos / Suportes / Cadernos), sincronize com a nuvem ou exclua qualquer arquivo.</small>
+            <small style="color:#64748b;">Renomeie projetos, baixe os PDFs, troque a aba (Tubos / Suportes / Cadernos), sincronize com a nuvem ou exclua qualquer arquivo.</small>
           </div>
-          <div style="display:flex;gap:8px;align-items:center;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="pv-btn small" id="pvPdfsDownloadAll" title="Baixar todos os arquivos PDF listados" ${!allDocs.length ? 'disabled' : ''}>⬇️ Baixar Todos</button>
             <button type="button" class="pv-btn small" id="pvPdfsSyncCloud" title="Enviar PDFs locais e baixar novos PDFs da nuvem">☁️ Sincronizar Nuvem</button>
             <button type="button" class="pv-card-x" id="pvPdfsClose" aria-label="Fechar">×</button>
           </div>
@@ -7257,6 +7720,22 @@
       </div>
     `;
     overlay.hidden = false;
+
+    const dlAllBtn = $('pvPdfsDownloadAll');
+    if (dlAllBtn) {
+      dlAllBtn.onclick = async () => {
+        dlAllBtn.disabled = true;
+        dlAllBtn.textContent = '⏳ Baixando…';
+        try {
+          await downloadAllProjectDocs(allDocs);
+        } finally {
+          if ($('pvPdfsDownloadAll')) {
+            $('pvPdfsDownloadAll').disabled = !allDocs.length;
+            $('pvPdfsDownloadAll').textContent = '⬇️ Baixar Todos';
+          }
+        }
+      };
+    }
 
     const syncModalBtn = $('pvPdfsSyncCloud');
     if (syncModalBtn) {
@@ -7326,6 +7805,17 @@
           renderShellBody();
           await loadPrancha(doc.id);
         }
+      };
+    });
+    overlay.querySelectorAll('[data-pdf-rename]').forEach(btn => {
+      btn.onclick = async () => {
+        const renamed = await renameProjectDoc(btn.dataset.pdfRename);
+        if (renamed) openManagePdfsModal();
+      };
+    });
+    overlay.querySelectorAll('[data-pdf-dl]').forEach(btn => {
+      btn.onclick = async () => {
+        await downloadProjectDocPdf(btn.dataset.pdfDl);
       };
     });
     overlay.querySelectorAll('[data-pdf-del]').forEach(btn => {
@@ -7407,6 +7897,111 @@
     renderShellBody();
     if (typeof toast === 'function') {
       toast(`"${doc.code}" movido para a aba ${newKind === 'suporte' ? '🔩 Pranchas Suportes' : '📐 Pranchas Tubos'}!`);
+    }
+  }
+
+  async function renameProjectDoc(docId) {
+    if (!docId) return false;
+    const customDoc = customDocs.find(d => String(d.id) === String(docId));
+    const mDoc = !customDoc ? getAllManifestDocs().find(d => String(d.id) === String(docId)) : null;
+    const doc = customDoc || mDoc;
+    if (!doc) return false;
+
+    const currentName = String(doc.code || doc.title || '').trim();
+    const rawNewName = prompt('Digite o novo nome do projeto:', currentName);
+    if (rawNewName === null) return false;
+    const newName = String(rawNewName).trim();
+    if (!newName) {
+      if (typeof toast === 'function') toast('O nome do projeto não pode ficar em branco.', true);
+      return false;
+    }
+    if (newName === currentName) return false;
+
+    if (customDoc) {
+      customDoc.code = newName;
+      customDoc.title = newName;
+      customDoc.updatedAt = new Date().toISOString();
+      await saveCustomDocToIdb(customDoc);
+      pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
+    } else {
+      setDocNameOverride(doc.id, newName);
+      pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
+    }
+
+    updateManagePdfsBadge();
+    renderPranchaSidebarList();
+    renderCadernoSelector();
+    if (typeof toast === 'function') toast(`✏️ Projeto renomeado para "${newName}"!`);
+    return true;
+  }
+
+  function sanitizePdfFilename(rawName) {
+    const clean = String(rawName || 'projeto')
+      .trim()
+      .replace(/[\\/:*?"<>|]+/g, '-')
+      .replace(/\s+/g, ' ')
+      .replace(/\.pdf$/i, '')
+      .trim();
+    return `${clean || 'projeto'}.pdf`;
+  }
+
+  async function downloadProjectDocPdf(docId, { silent = false } = {}) {
+    const doc = getAllManagedDocs().find(d => String(d.id) === String(docId));
+    if (!doc) {
+      if (!silent && typeof toast === 'function') toast('Arquivo PDF não encontrado.', true);
+      return false;
+    }
+    if (!silent) setBusy(`Preparando download de ${doc.code || 'PDF'}…`);
+    try {
+      const bytes = await getDocPdfBytes(doc);
+      const blob = new Blob([bytes], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const filename = sanitizePdfFilename(doc.code || doc.title || doc.file || doc.id);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 1500);
+      if (!silent && typeof toast === 'function') toast(`⬇️ Baixando "${filename}"…`);
+      return true;
+    } catch (err) {
+      console.error('ProjetosVistas: erro ao baixar PDF:', err);
+      if (!silent && typeof toast === 'function') {
+        toast(`Erro ao baixar PDF: ${err?.message || 'falha desconhecida'}`, true);
+      }
+      return false;
+    } finally {
+      if (!silent) setBusy('');
+    }
+  }
+
+  async function downloadAllProjectDocs(docsList = null) {
+    const docs = Array.isArray(docsList) ? docsList : getAllManagedDocs();
+    if (!docs.length) {
+      if (typeof toast === 'function') toast('Nenhum arquivo PDF disponível para baixar.', true);
+      return;
+    }
+    if (docs.length > 3 && !confirm(`Deseja baixar todos os ${docs.length} arquivos PDF?`)) return;
+    let okCount = 0;
+    let failCount = 0;
+    for (let i = 0; i < docs.length; i++) {
+      const d = docs[i];
+      setBusy(`Baixando arquivo ${i + 1} de ${docs.length}: ${d.code || 'PDF'}…`);
+      const ok = await downloadProjectDocPdf(d.id, { silent: true });
+      if (ok) okCount++;
+      else failCount++;
+      if (i < docs.length - 1) {
+        await new Promise(r => setTimeout(r, 450));
+      }
+    }
+    setBusy('');
+    if (typeof toast === 'function') {
+      if (failCount === 0) toast(`⬇️ ${okCount} arquivo(s) PDF baixado(s) com sucesso!`);
+      else toast(`⬇️ ${okCount} baixado(s), ${failCount} falha(s). Verifique sua conexão.`, failCount > 0 && okCount === 0);
     }
   }
 
@@ -8340,6 +8935,8 @@
           <div class="pv-cad-toolbar">
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
               <select id="pvCadSelect" class="pv-select" aria-label="Selecionar caderno"></select>
+              <button type="button" class="pv-btn" id="pvBtnRenameCad" title="Editar nome deste projeto/caderno" hidden>✏️ Renomear</button>
+              <button type="button" class="pv-btn" id="pvBtnDownloadCad" title="Baixar arquivo PDF deste caderno" hidden>⬇️ Baixar PDF</button>
               <button type="button" class="pv-btn" id="pvBtnDelCad" title="Excluir este caderno enviado" style="color:#b91c1c;border-color:#fca5a5;" hidden>🗑️ Excluir PDF</button>
             </div>
             <div class="pv-cad-search">
@@ -8383,6 +8980,8 @@
           <div class="pv-subbar">
             <div style="display:flex;gap:6px;align-items:center;min-width:0;flex:1;flex-wrap:wrap;">
               <select id="pvPranchaSelect" class="pv-select" aria-label="Selecionar prancha"></select>
+              <button type="button" class="pv-btn" id="pvBtnRenamePrancha" title="Editar nome deste projeto/prancha" style="flex-shrink:0;" hidden>✏️ Renomear</button>
+              <button type="button" class="pv-btn" id="pvBtnDownloadPrancha" title="Baixar o arquivo PDF original desta prancha" style="flex-shrink:0;" hidden>⬇️ Baixar PDF</button>
               <button type="button" class="pv-btn" id="pvBtnReplaceRev" title="Substituir o PDF desta prancha por uma revisão mais nova mantendo todas as marcações e status" style="flex-shrink:0;" hidden>🔄 Trocar Revisão</button>
               <input type="file" id="pvReplaceRevInput" accept=".pdf" hidden>
               <button type="button" class="pv-btn" id="pvBtnMoveCat" title="Mover este PDF entre Pranchas e Suportes" style="flex-shrink:0;" hidden>${isSupportMode() ? '📐 Mover p/ Pranchas' : '🔩 Mover p/ Suportes'}</button>
@@ -8493,6 +9092,12 @@
     bindViewportPanZoom();
     if ($('pvPranchaSelect')) {
       $('pvPranchaSelect').onchange = e => loadPrancha(e.target.value);
+    }
+    if ($('pvBtnRenamePrancha')) {
+      $('pvBtnRenamePrancha').onclick = () => renameProjectDoc(activePranchaId);
+    }
+    if ($('pvBtnDownloadPrancha')) {
+      $('pvBtnDownloadPrancha').onclick = () => downloadProjectDocPdf(activePranchaId);
     }
     if ($('pvBtnReplaceRev')) {
       $('pvBtnReplaceRev').onclick = () => $('pvReplaceRevInput')?.click();
@@ -8700,6 +9305,12 @@
     if ($('pvCadSelect')) {
       $('pvCadSelect').onchange = e => loadCaderno(e.target.value);
     }
+    if ($('pvBtnRenameCad')) {
+      $('pvBtnRenameCad').onclick = () => renameProjectDoc(activeCadernoId);
+    }
+    if ($('pvBtnDownloadCad')) {
+      $('pvBtnDownloadCad').onclick = () => downloadProjectDocPdf(activeCadernoId);
+    }
     if ($('pvBtnDelCad')) {
       $('pvBtnDelCad').onclick = () => deleteCustomDoc(activeCadernoId);
     }
@@ -8826,6 +9437,7 @@
   }
 
   function refreshSpoolVisuals() {
+    invalidateSpoolLookupIndex();
     if (isSheet2dMode()) {
       autoEnsureAllChillerSpools(activeDhId, { silent: false });
       renderChillerBar();
@@ -8837,7 +9449,7 @@
         const u = getActiveChillerUnit();
         const st = u ? computeChillerUnitStats(u.id, activeDhId) : null;
         if (u && st) {
-          setStatusMsg(`❄️ ${u.label} (${u.id}) · ${st.installed}/${st.total} instalados (${st.pct}%) · ${st.received} recebidos · Pinte TAGs e tubos individualmente para este Chiller.`);
+          setStatusMsg(`❄️ ${u.label} (${u.id}) · 🟢 ${st.installed}/${st.total} instalados (${st.pct}%) · 🟡 ${st.received}/${st.total} recebidos (${st.receivedPct}%) · Pinte TAGs e tubos individualmente para este Chiller.`);
         }
       }
       if (pranchaSelectedTag) {

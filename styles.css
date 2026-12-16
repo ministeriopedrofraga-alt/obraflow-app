@@ -11065,7 +11065,7 @@ body.sidebar-collapsed .mobile-menu {
 }
 
 .spool-table tr.status-received td:first-child {
-  box-shadow: inset 3px 0 #10b981;
+  box-shadow: inset 3px 0 #f59e0b;
 }
 
 .spool-table tr.status-rejected td:first-child {
@@ -11377,7 +11377,8 @@ body.sidebar-collapsed .mobile-menu {
   background: currentColor;
 }
 
-.spool-status.green {
+.spool-status.green,
+.spool-status.done {
   color: #065f46;
   background: #d1fae5;
 }
@@ -11392,9 +11393,11 @@ body.sidebar-collapsed .mobile-menu {
   background: #ffe4e6;
 }
 
-.spool-status.amber {
+.spool-status.amber,
+.spool-status.in-progress {
   color: #92400e;
   background: #fef3c7;
+  border: 1px solid #fcd34d;
 }
 
 .spool-status.blue {
@@ -12371,7 +12374,7 @@ body.sidebar-collapsed .mobile-menu {
 }
 
 .spool-kpi-card.tone-received {
-  border-left: 4px solid #0284c7;
+  border-left: 4px solid #f59e0b;
 }
 
 .spool-kpi-card.tone-straight {
@@ -12542,10 +12545,10 @@ body.sidebar-collapsed .mobile-menu {
 }
 
 .spool-pin.received {
-  background: #0284c7;
+  background: #d97706;
   color: #fff;
-  border-color: #38bdf8;
-  box-shadow: 0 0 12px rgba(56, 189, 248, 0.85);
+  border-color: #fbbf24;
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.85);
 }
 
 .spool-pin.pending {
@@ -12591,8 +12594,13 @@ body.sidebar-collapsed .mobile-menu {
 }
 
 .btn-spool-action.btn-received {
-  background: #0284c7;
-  color: #fff;
+  background: #f59e0b;
+  color: #451a03;
+}
+
+.btn-spool-action.btn-received.is-active {
+  background: #d97706;
+  color: #ffffff;
 }
 
 .btn-spool-action.btn-installed {
@@ -13038,13 +13046,13 @@ body.sidebar-collapsed .mobile-menu {
 }
 
 .spool-tube-card.status-received {
-  background: #f0f9ff !important;
-  border-color: #0284c7 !important;
-  box-shadow: 0 0 14px rgba(2, 132, 199, 0.3) !important;
+  background: #fffbeb !important;
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 14px rgba(245, 158, 11, 0.3) !important;
 }
 
 .spool-tube-card.status-received .tube-tag {
-  color: #0369a1 !important;
+  color: #b45309 !important;
 }
 
 .spool-tube-card.status-pending {
@@ -13273,7 +13281,7 @@ body.sidebar-collapsed .mobile-menu {
 }
 
 .spool-map-statuses .received {
-  color: #0369a1;
+  color: #b45309;
 }
 
 .spool-map-statuses .pending {
@@ -13335,10 +13343,10 @@ body.sidebar-collapsed .mobile-menu {
 }
 
 .spool-tag-pill.status-received {
-  background: #0284c7 !important;
+  background: #d97706 !important;
   color: #ffffff !important;
-  border: 1.5px solid #0369a1 !important;
-  box-shadow: 0 2px 6px rgba(2, 132, 199, 0.35) !important;
+  border: 1.5px solid #b45309 !important;
+  box-shadow: 0 2px 6px rgba(217, 119, 6, 0.35) !important;
 }
 
 .spool-tag-pill.status-installed {
@@ -17814,7 +17822,7 @@ body.sidebar-collapsed .pv-edge-left {
 }
 .pv-pdfs-modal[hidden] { display: none; }
 .pv-pdfs-box {
-  width: min(680px, 100%);
+  width: min(860px, 100%);
   max-height: 82vh;
   display: flex;
   flex-direction: column;
@@ -17977,6 +17985,7 @@ body.sidebar-collapsed .pv-edge-left {
   color: #1e293b;
   font-size: 11px;
   font-weight: 700;
+  white-space: nowrap;
   cursor: pointer;
   transition: transform 0.1s ease, box-shadow 0.12s ease;
 }
@@ -17999,8 +18008,8 @@ body.sidebar-collapsed .pv-edge-left {
 .pv-ch-pill.st-done .pv-ch-dot { background: #16a34a; }
 .pv-ch-pill.st-today { border-color: #2563eb; background: #dbeafe; color: #1e3a8a; }
 .pv-ch-pill.st-today .pv-ch-dot { background: #2563eb; }
-.pv-ch-pill.st-progress { border-color: #22c55e; background: #f0fdf4; color: #166534; }
-.pv-ch-pill.st-progress .pv-ch-dot { background: #22c55e; }
+.pv-ch-pill.st-progress { border-color: #0284c7; background: #e0f2fe; color: #075985; }
+.pv-ch-pill.st-progress .pv-ch-dot { background: #0284c7; }
 .pv-ch-pill.st-received { border-color: #f59e0b; background: #fef3c7; color: #78350f; }
 .pv-ch-pill.st-received .pv-ch-dot { background: #f59e0b; }
 .pv-ch-pill.st-rejected { border-color: #ef4444; background: #fee2e2; color: #7f1d1d; }
@@ -18105,9 +18114,9 @@ body.sidebar-collapsed .pv-edge-left {
 .pv-chiller-pin.st-today { border-color: #2563eb; background: rgba(219, 234, 254, 0.96); color: #1e3a8a; }
 .pv-chiller-pin.st-today .pv-chpin-dot,
 .pv-chiller-pin.st-today .pv-chpin-bar span { background: #2563eb; }
-.pv-chiller-pin.st-progress { border-color: #22c55e; background: rgba(240, 253, 244, 0.96); color: #166534; }
+.pv-chiller-pin.st-progress { border-color: #0284c7; background: rgba(224, 242, 254, 0.96); color: #075985; }
 .pv-chiller-pin.st-progress .pv-chpin-dot,
-.pv-chiller-pin.st-progress .pv-chpin-bar span { background: #22c55e; }
+.pv-chiller-pin.st-progress .pv-chpin-bar span { background: #0284c7; }
 .pv-chiller-pin.st-received { border-color: #f59e0b; background: rgba(254, 243, 199, 0.96); color: #78350f; }
 .pv-chiller-pin.st-received .pv-chpin-dot,
 .pv-chiller-pin.st-received .pv-chpin-bar span { background: #f59e0b; }

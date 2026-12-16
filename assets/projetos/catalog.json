@@ -1,15 +1,15 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-11",
+  "updatedAt": "2026-12-16",
   "dhs": [
     {
       "id": "dh-04",
       "dhCode": "DH 04",
       "label": "DH 04 — Setor 04 (Hidráulica Completa)",
-      "manifestUrl": "./assets/projetos/dh-04/manifest.json",
+      "manifestUrl": null,
       "planta3dId": null,
-      "pranchasCount": 6,
-      "cadernosCount": 6
+      "pranchasCount": 0,
+      "cadernosCount": 0
     },
     {
       "id": "dh-07",
@@ -22,4 +22,3 @@
     }
   ]
 }
-

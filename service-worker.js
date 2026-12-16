@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'datacenter-omnia-';
-const APP_VERSION = '20261215_modo_chiller_v183';
+const APP_VERSION = '20261216_perf_index_v191';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${APP_VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${APP_VERSION}`;
 const PROJECTS_CACHE = `${CACHE_PREFIX}projetos-v2`;
@@ -22,7 +22,6 @@ const APP_SHELL = [
   '/exceljs.min.js',
   '/assets/workforce-seed.json',
   '/assets/projetos/catalog.json',
-  '/assets/projetos/dh-04/manifest.json',
   '/assets/heating-cooling-logo.png',
   '/assets/heating-cooling-logo.jpg',
   '/assets/afonso-franca-logo.png',

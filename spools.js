@@ -54,6 +54,27 @@ function spoolNormalizeDiameter(rawDiameter) {
   return value;
 }
 
+function spoolDiameterInches(rawDiameter) {
+  const norm = spoolNormalizeDiameter(rawDiameter);
+  const m = norm.match(/^(\d+(?:[.,]\d+)?)"?$/);
+  if (!m) return null;
+  const val = Number(m[1].replace(',', '.'));
+  return Number.isFinite(val) ? val : null;
+}
+
+// Regras fixas da obra para Trecho Reto (Linha):
+// - Corredor FW A / FW B: 10" -> straight
+// - Corredor Gerador / SUPERCORE: 6" -> straight
+function spoolShouldForceStraightBySectorDiameter(rawArea, rawDiameter) {
+  const sec = normalizeSector(rawArea);
+  const diam = spoolDiameterInches(rawDiameter);
+  if (diam === null) return false;
+  if ((sec === 'fw-a' || sec === 'fw-b') && Math.abs(diam - 10) < 0.05) return true;
+  if ((sec === 'gerador' || sec === 'supercore') && Math.abs(diam - 6) < 0.05) return true;
+  return false;
+}
+window.spoolShouldForceStraightBySectorDiameter = spoolShouldForceStraightBySectorDiameter;
+
 // Comprimento fisico do spool, sempre armazenado em metros como numero.
 // Aceita tanto o formato brasileiro (5,418) quanto valores numericos do Excel.
 function spoolParseLengthMeters(rawLength) {
@@ -123,8 +144,8 @@ function normalizeSector(rawSec) {
   if (/\bpdu\b/.test(s)) return 'corredor-pdu';
   if (/\brmu\b|trafo/.test(s)) return 'rmus';
   if (/el[eé]tric|\bsle\b|mvsg|\bidf\b|riser|\bsub[\s._-]*[0-9z]/.test(s)) return 'eletricas';
-  if (/\bcag\b|chiller|gelada|central.*[aá]gua/.test(s)) return 'cag';
-  if (/cobertura|3\.0\d|anel\s*principal|shaft/.test(s)) return 'cobertura';
+  if (/\bcag\b|chiller|gelada|central.*[aá]gua|anel\s*principal|by\s*pass|shaft/.test(s)) return 'cag';
+  if (/cobertura|3\.0\d/.test(s)) return 'cag';
   const hasAag = /\b(?:cws|aag)\b/.test(s);
   const hasRag = /\b(?:cwr|rag)\b/.test(s);
   if (hasAag && !hasRag) return 'fw-a';
@@ -168,7 +189,8 @@ function spoolResolveCanonicalSector(rawArea, rawSectorName = '') {
   const candidate = spoolIsRawPranchaSectorLabel(rawName)
     ? normalizeSector(rawName)
     : (normalizeSector(rawId) || normalizeSector(rawName));
-  const official = SPOOL_SECTORS[candidate];
+  const canonicalId = candidate === 'cobertura' ? 'cag' : candidate;
+  const official = SPOOL_SECTORS[canonicalId];
   if (official) {
     return { id: official.id, name: official.name, icon: official.icon, line: official.line, isOfficial: true };
   }
@@ -186,7 +208,7 @@ function spoolSectorDisplayName(spool) {
 function spoolIsPlaceholderSector(raw) {
   const s = String(raw || '').trim().toLowerCase();
   if (!s) return true;
-  return /^(?:enviado\s+pelo\s+usu[áa]rio|projeto\s+de\s+suportes?|prancha\s+de\s+suportes?|caderno\s+de\s+suportes?|projeto\s+hidr[áa]ulico|sem\s+setor)$/.test(s);
+  return /^(?:enviado\s+pelo\s+usu[áa]rio|projeto\s+de\s+suportes?|prancha\s+de\s+suportes?|caderno\s+de\s+suportes?|projeto\s+hidr[áa]ulico|sem\s+setor|t[eé]rreo|planta\s+executiva.*)$/.test(s);
 }
 
 function spoolGetAvailableSectors(items = spoolDb) {
@@ -235,6 +257,10 @@ const SPOOL_AREA_TREE = {
     name: 'CAG (Central de Água Gelada)',
     icon: '❄️',
     subAreas: [
+      { id: 'anel-principal', name: 'Anel Principal' },
+      { id: 'anel-supercore', name: 'Anel Supercore' },
+      { id: 'cag-norte-shafts', name: 'CAG Norte / Shafts Norte' },
+      { id: 'cag-sul-shafts', name: 'CAG Sul / Shafts Sul' },
       { id: 'chillers', name: 'Chillers' },
       { id: 'bombas-primarias', name: 'Bombas Primárias (CWP/PCH)' },
       { id: 'bombas-secundarias', name: 'Bombas Secundárias (SCH)' },
@@ -247,29 +273,19 @@ const SPOOL_AREA_TREE = {
     id: 'supercore',
     name: 'SUPERCORE',
     icon: '⚡',
-    subAreas: [
-      { id: 'prumadas', name: 'Prumadas Principais' },
-      { id: 'barramento-sc', name: 'Barramento Supercore' },
-      { id: 'fw-feeds', name: 'Alimentadores Fanwalls' }
-    ]
+    subAreas: []
   },
   'fw-a': {
     id: 'fw-a',
     name: 'Corredor FW A',
     icon: '🏢',
-    subAreas: [
-      { id: 'ramal-fw-a', name: 'Ramais FW A' },
-      { id: 'linha-mestra-a', name: 'Linha Mestra FW A' }
-    ]
+    subAreas: []
   },
   'fw-b': {
     id: 'fw-b',
     name: 'Corredor FW B',
     icon: '🏢',
-    subAreas: [
-      { id: 'ramal-fw-b', name: 'Ramais FW B' },
-      { id: 'linha-mestra-b', name: 'Linha Mestra FW B' }
-    ]
+    subAreas: []
   },
   'gerador': {
     id: 'gerador',
@@ -338,6 +354,83 @@ function spoolResolveCircuit(spool) {
   const match = legacyText.match(/\bC\d+[A-Z]\d+\b/i);
   return match ? match[0].toUpperCase() : '';
 }
+
+function spoolExtractNumericTag(rawNumber) {
+  const clean = String(rawNumber || '')
+    .trim()
+    .replace(/-CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*$/i, '')
+    .replace(/\s*#\d+$/, '')
+    .trim();
+  const m = clean.match(/^(?:SP[-_]?|S[-_]?)?0*(\d{3,4})(?:[-/][0-9A-Za-z]{1,2}|[A-Za-z])?$/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+// Classificação automática de Subárea a partir das faixas oficiais de TAGs e cadernos do projeto
+// (dispensa preenchimento manual em planilha).
+function spoolIsRedundantSubArea(rawSubArea) {
+  const txt = String(rawSubArea || '').trim();
+  if (!txt) return false;
+  return /^(?:linha\s*mestra\s*fw\s*[ab]|ramais?\s*fw\s*[ab]|prumadas?\s*principais?|barramento\s*super\s*core|alimentadores\s*fanwalls?)$/i.test(txt);
+}
+
+function spoolIsAnelSupercore(item) {
+  if (!item || !item.number || spoolIsChillerRecord(item)) return false;
+  const src = `${item.cadernoCode || ''} ${item.notes || ''} ${item.sectorName || ''} ${item.subArea || ''}`.toLowerCase();
+  if (/0202-3\.0|0212-3\.0|anel\s*super\s*core/.test(src)) return true;
+  if (normalizeDh(item.dh) === 'DH 04') {
+    const num = spoolExtractNumericTag(item.number);
+    if (num !== null && num >= 1100 && num <= 1199) return true;
+  }
+  return false;
+}
+
+function spoolInferAutoSubArea(item) {
+  if (!item || !item.number) return '';
+  if (spoolIsChillerRecord(item)) return spoolSanitizeSubArea(item.subArea);
+
+  const dh = normalizeDh(item.dh);
+  const sec = normalizeSector(item.area);
+  const rawSub = spoolSanitizeSubArea(item.subArea);
+  const currentSub = spoolIsRedundantSubArea(rawSub) ? '' : rawSub;
+  const src = `${item.cadernoCode || ''} ${item.notes || ''} ${item.sectorName || ''}`.toLowerCase();
+  const num = spoolExtractNumericTag(item.number);
+
+  // 1) Identificação direta pelo código da prancha/caderno (funciona em qualquer DH)
+  if (spoolIsAnelSupercore(item)) {
+    return 'Anel Supercore';
+  }
+  if (/0201-3\.0|0211-3\.0|anel\s*principal|by\s*pass/i.test(src) && sec === 'cag') {
+    return 'Anel Principal';
+  }
+  if (/0203-3\.0|0213-3\.0|shafts?\s*norte|cag\s*norte/i.test(src) && sec === 'cag') {
+    return 'CAG Norte / Shafts Norte';
+  }
+  if (/0204-3\.0|0214-3\.0|shafts?\s*sul|cag\s*sul/i.test(src) && sec === 'cag') {
+    return 'CAG Sul / Shafts Sul';
+  }
+  if (sec === 'supercore' || sec === 'fw-a' || sec === 'fw-b') {
+    return '';
+  }
+
+  // 2) Faixas oficiais do DH 04 (manifest.json)
+  if (dh === 'DH 04' && num !== null) {
+    const isGenericCagSub = !currentSub || /^(?:geral\s*cag|barramento\s*\/\s*coletor\s*cag|anel\s*principal|cobertura)$/i.test(currentSub);
+    if (num >= 1200 && num <= 1308 && sec === 'cag' && isGenericCagSub) {
+      return 'Anel Principal';
+    }
+    if (num >= 1400 && num <= 1447 && sec === 'cag' && isGenericCagSub) {
+      return 'CAG Norte / Shafts Norte';
+    }
+    if (num >= 1500 && num <= 1599 && sec === 'cag' && isGenericCagSub) {
+      return 'CAG Sul / Shafts Sul';
+    }
+  }
+
+  return currentSub;
+}
+window.spoolInferAutoSubArea = spoolInferAutoSubArea;
 
 function spoolCanonicalSubArea(value, sectorId = '') {
   const cleanValue = spoolSanitizeSubArea(value);
@@ -732,6 +825,9 @@ async function spoolForceSyncNow() {
     button.textContent = '⏳ Atualizando...';
   }
   const updated = await syncSpoolsFromSupabase({ force: true });
+  if (window.ProjetosVistas && typeof window.ProjetosVistas.syncMarkups === 'function') {
+    await window.ProjetosVistas.syncMarkups().catch(() => false);
+  }
   if (updated) {
     renderSpools();
     toast('✅ Spools e suportes atualizados do servidor.');
@@ -746,6 +842,27 @@ async function spoolForceSyncNow() {
 
 function spoolMergeRecordCollections(localItems, remoteItems, { includeLocalOnly = true, kind = '', deletedRecords = [] } = {}) {
   const map = new Map();
+  const statusRank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
+  const putSafe = (normalized) => {
+    const key = spoolRecordKey(normalized);
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, normalized);
+      return;
+    }
+    const prevHasStatus = Boolean(prev.status && prev.status !== 'not-started');
+    const nextHasStatus = Boolean(normalized.status && normalized.status !== 'not-started');
+    if (prevHasStatus && !nextHasStatus && !normalized.statusResetAt) return;
+    if (nextHasStatus && !prevHasStatus && !prev.statusResetAt) {
+      map.set(key, { ...prev, ...normalized });
+      return;
+    }
+    const prevTs = spoolRecordTimestamp(prev);
+    const nextTs = spoolRecordTimestamp(normalized);
+    if (nextTs > prevTs || (nextTs === prevTs && (statusRank[normalized.status] || 0) > (statusRank[prev.status] || 0))) {
+      map.set(key, { ...prev, ...normalized });
+    }
+  };
   (Array.isArray(remoteItems) ? remoteItems : []).forEach(item => {
     if (!item?.number) return;
     const normalized = {
@@ -754,7 +871,7 @@ function spoolMergeRecordCollections(localItems, remoteItems, { includeLocalOnly
       area: normalizeSector(item.area || item.sectorName || ''),
       dh: normalizeDh(item.dh)
     };
-    map.set(spoolRecordKey(normalized), normalized);
+    putSafe(normalized);
   });
   (Array.isArray(localItems) ? localItems : []).forEach(item => {
     if (!item?.number) return;
@@ -1625,8 +1742,15 @@ function spoolIsChillerRecord(item) {
 }
 
 function spoolIsStaleValveChillerGarbage(item) {
-  return Boolean(item && item.number && (!item.status || item.status === 'not-started')
-    && /-CH-\d+\.\d+-\d+-0\d$/i.test(String(item.number).trim()));
+  if (!item || !item.number) return false;
+  const num = String(item.number).trim();
+  // Remove válvulas (VBO/VEF/VBL/VRE/VGV/VGL/VRT/VMO/VPC/VPR/VAG/EV-...) que vieram de plantas executivas (DE-TUB) —
+  // o controle operacional é apenas de Spools e Suportes, não de válvulas.
+  if (/^(?:VBO|VEF|VBL|VRE|VGV|VGL|VRT|VMO|VPC|VPR|VAG|EV)-[A-Z0-9]+(?:[.-][A-Z0-9]+)+/i.test(num)) {
+    return true;
+  }
+  return Boolean((!item.status || item.status === 'not-started')
+    && /-CH-\d+\.\d+-\d+-0\d$/i.test(num));
 }
 
 const SPOOL_CHILLER_IDB_NAME = 'obraflow_chiller_spools_idb_v1';
@@ -1681,7 +1805,7 @@ function spoolReadAllStoredSpools() {
   return chillers.length ? [...main, ...chillers] : main;
 }
 
-function spoolWriteLocalSplit(list) {
+function spoolWriteLocalSplit(list, options = {}) {
   const all = (Array.isArray(list) ? list : []).filter(it => !spoolIsStaleValveChillerGarbage(it));
   const main = [];
   const chillers = [];
@@ -1690,8 +1814,11 @@ function spoolWriteLocalSplit(list) {
     else main.push(it);
   }
   spoolLastSavedSnapshot = all.map(it => ({ ...it }));
-  // Spools de Chillers ficam no IndexedDB (sem limite de 5MB do localStorage!) e removemos a cópia do localStorage para liberar espaço
-  spoolSaveChillersToIdb(chillers);
+  // Spools de Chillers ficam no IndexedDB (sem limite de 5MB do localStorage!) e removemos a cópia do localStorage para liberar espaço.
+  // Nunca sobrescreve o IDB com lista vazia antes de terminar o carregamento inicial do próprio IDB.
+  if (!options.skipChillerIdbWrite && (chillers.length > 0 || spoolChillersIdbReady)) {
+    spoolSaveChillersToIdb(chillers);
+  }
   try { localStorage.removeItem(SPOOL_CHILLER_STORE_KEY); } catch (_) { }
   const writeMain = () => {
     localStorage.setItem(SPOOL_STORE_KEY, JSON.stringify(spoolCompactForStorage(main)));
@@ -1729,9 +1856,14 @@ function spoolLoadAll() {
     if (combined.length > 0) {
       list = combined.map(s => {
         s.dh = normalizeDh(s.dh);
+        const rawAreaLower = String(s.area || '').trim().toLowerCase();
         const rawSectorName = String(s.sectorName || '').trim();
+        const wasCoberturaOrAnel = rawAreaLower === 'cobertura' || /cobertura|anel\s*principal|3\.0\d|by\s*pass/.test(`${rawAreaLower} ${rawSectorName.toLowerCase()}`);
         const resolvedSector = spoolResolveCanonicalSector(s.area, rawSectorName);
         s.subArea = spoolSanitizeSubArea(s.subArea);
+        if (wasCoberturaOrAnel && resolvedSector.id === 'cag' && !s.subArea) {
+          s.subArea = 'Anel Principal';
+        }
         s.area = resolvedSector.id;
         if (resolvedSector.isOfficial) {
           s.sectorName = resolvedSector.name;
@@ -1744,6 +1876,20 @@ function spoolLoadAll() {
         if (inferredCircuit) s.circuit = inferredCircuit;
         if (!s.status) s.status = 'not-started';
         if (!s.type) s.type = 'straight';
+        if (s.type !== 'valve' && spoolShouldForceStraightBySectorDiameter(s.area, s.diameter)) {
+          s.type = 'straight';
+        }
+        if (spoolIsAnelSupercore(s)) {
+          s.area = 'cag';
+          s.sectorName = 'CAG';
+          s.subArea = 'Anel Supercore';
+        }
+        const autoSub = spoolInferAutoSubArea(s);
+        if (spoolIsRedundantSubArea(s.subArea)) {
+          s.subArea = autoSub || '';
+        } else if (autoSub && autoSub !== s.subArea) {
+          s.subArea = autoSub;
+        }
         return s;
       });
     }
@@ -1758,7 +1904,7 @@ function spoolLoadAll() {
     list = spoolDeduplicateList(list);
   }
 
-  spoolWriteLocalSplit(list);
+  spoolWriteLocalSplit(list, { skipChillerIdbWrite: !spoolChillersIdbReady });
 
   return list;
 }
@@ -1795,6 +1941,7 @@ function spoolSaveAll(spools, options = {}) {
       spoolPendingRecoverySnapshot = spoolStoreRecoveryBackup(previousSpools, options.reason || 'reducao-em-massa');
     }
     spoolDb = spoolStampChangedRecords(nextSpools, previousSpools);
+    if (typeof window !== 'undefined') window.__spoolIndexRev = (window.__spoolIndexRev || 0) + 1;
     const changedCount = spoolQueueChangedOperationalRecords(previousSpools, spoolDb);
     spoolTrackDeletedRecords('spools', previousSpools, spoolDb);
     if (changedCount > 0 && navigator.onLine !== false) {
@@ -1815,10 +1962,63 @@ function spoolSaveAll(spools, options = {}) {
   }
 }
 
+// Remove spools "avulsos" de Chiller (ex.: "8001" sem sufixo "-CH-...") quando já existem
+// registros individuais da mesma TAG para 2+ Chillers no mesmo DH (ex.: "8001 #1-CH-4-4.1-1"...).
+function spoolCleanOrphanBareChillerSpools(list) {
+  const arr = Array.isArray(list) ? list : [];
+  if (!arr.length) return arr;
+  const unitsByDhTag = new Map();
+  const extractBase = (num) => String(num || '')
+    .replace(/-CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*$/i, '')
+    .replace(/\s*#\d+$/, '')
+    .trim()
+    .toUpperCase();
+  for (const it of arr) {
+    if (!it || !it.number || !spoolIsChillerRecord(it)) continue;
+    const m = /-(CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)*)$/i.exec(String(it.number).trim());
+    if (!m) continue;
+    const dh = normalizeDh(it.dh);
+    const base = extractBase(it.number);
+    if (!base) continue;
+    const k = `${dh}::${base}`;
+    if (!unitsByDhTag.has(k)) unitsByDhTag.set(k, new Set());
+    unitsByDhTag.get(k).add(m[1].toUpperCase());
+  }
+  if (!unitsByDhTag.size) return arr;
+
+  const bareSpecs = new Map();
+  const filtered = arr.filter(it => {
+    if (!it || !it.number) return false;
+    if (spoolIsChillerRecord(it)) return true;
+    const dh = normalizeDh(it.dh);
+    const base = extractBase(it.number);
+    const units = unitsByDhTag.get(`${dh}::${base}`);
+    if (units && units.size >= 2) {
+      bareSpecs.set(`${dh}::${base}`, it);
+      return false;
+    }
+    return true;
+  });
+
+  if (bareSpecs.size) {
+    for (const it of filtered) {
+      if (!spoolIsChillerRecord(it)) continue;
+      const spec = bareSpecs.get(`${normalizeDh(it.dh)}::${extractBase(it.number)}`);
+      if (!spec) continue;
+      if (!it.diameter && spec.diameter) it.diameter = spec.diameter;
+      if ((it.lengthMeters == null || it.lengthMeters === '') && spec.lengthMeters != null && spec.lengthMeters !== '') {
+        it.lengthMeters = spec.lengthMeters;
+      }
+    }
+  }
+  return filtered;
+}
+
 // Deduplicação estrita de spools por DH, Setor, TAG e Parte/Sequência (ex: 1 de 2)
 function spoolDeduplicateList(list) {
+  const statusRank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
   const map = new Map();
-  (list || []).forEach(s => {
+  spoolCleanOrphanBareChillerSpools(list || []).forEach(s => {
     if (!s || !s.number) return;
     const normDh = normalizeDh(s.dh);
     const normSec = normalizeSector(s.area);
@@ -1832,9 +2032,11 @@ function spoolDeduplicateList(list) {
     if (!existing) {
       map.set(key, { ...s, dh: normDh, area: normSec });
     } else {
-      const t1 = new Date(s.installedAt || s.receivedAt || s.rejectedAt || s.returnedAt || 0).getTime();
-      const t2 = new Date(existing.installedAt || existing.receivedAt || existing.rejectedAt || existing.returnedAt || 0).getTime();
-      if (t1 > t2 || (s.status === 'installed' && existing.status !== 'installed')) {
+      const r1 = statusRank[s.status] || 0;
+      const r2 = statusRank[existing.status] || 0;
+      const t1 = spoolRecordTimestamp(s);
+      const t2 = spoolRecordTimestamp(existing);
+      if (r1 > r2 || (r1 === r2 && t1 > t2)) {
         map.set(key, { ...existing, ...s, dh: normDh, area: normSec });
       }
     }
@@ -2330,7 +2532,7 @@ let spoolPendingItemEvents = spoolLoadPendingItemEvents();
 // Auto-salvar apenas os dados sanitizados. Não reinsere setores ou spools que
 // tenham sido removidos/substituídos por uma planilha importada.
 if (spoolDb.length > 0) {
-  spoolWriteLocalSplit(spoolDb);
+  spoolWriteLocalSplit(spoolDb, { skipChillerIdbWrite: !spoolChillersIdbReady });
 }
 
 // Estado da Aplicação
@@ -2838,7 +3040,7 @@ function spoolAssetStatusMeta(status, kind = 'support') {
   const installedLabel = kind === 'iso' ? 'Liberado' : 'Instalado';
   const map = {
     'not-started': { label: 'Pendente', icon: '⚪', color: '#475569', bg: '#f1f5f9', border: '#cbd5e1' },
-    received: { label: 'Recebido', icon: '🟡', color: '#0369a1', bg: '#e0f2fe', border: '#7dd3fc' },
+    received: { label: 'Recebido', icon: '🟡', color: '#b45309', bg: '#fef3c7', border: '#f59e0b' },
     installed: { label: installedLabel, icon: '🟢', color: '#047857', bg: '#dcfce7', border: '#86efac' },
     rejected: { label: 'Reprovado', icon: '🔴', color: '#b91c1c', bg: '#fee2e2', border: '#fca5a5' },
     returned: { label: 'Devolvido', icon: '↩️', color: '#9a3412', bg: '#ffedd5', border: '#fdba74' }
@@ -2952,11 +3154,16 @@ function spoolNormalizeSpoolsInPlace() {
   let changed = false;
   for (const item of spoolDb) {
     if (!item || !item.number) continue;
+    const rawAreaLower = String(item.area || '').trim().toLowerCase();
     const rawSectorName = String(item.sectorName || '').trim();
+    const wasCoberturaOrAnel = rawAreaLower === 'cobertura' || /cobertura|anel\s*principal|3\.0\d|by\s*pass/.test(`${rawAreaLower} ${rawSectorName.toLowerCase()}`);
     const resolved = spoolResolveCanonicalSector(item.area, rawSectorName);
     if (!resolved.id) continue;
 
-    const cleanSubArea = spoolSanitizeSubArea(item.subArea);
+    let cleanSubArea = spoolSanitizeSubArea(item.subArea);
+    if (wasCoberturaOrAnel && resolved.id === 'cag' && !cleanSubArea) {
+      cleanSubArea = 'Anel Principal';
+    }
     if (String(item.subArea || '') !== cleanSubArea) {
       item.subArea = cleanSubArea;
       changed = true;
@@ -2969,9 +3176,39 @@ function spoolNormalizeSpoolsInPlace() {
       item.sectorName = resolved.name;
       changed = true;
     }
+    if (item.type !== 'valve' && item.type !== 'straight' && spoolShouldForceStraightBySectorDiameter(item.area, item.diameter)) {
+      item.type = 'straight';
+      item.updatedAt = new Date().toISOString();
+      changed = true;
+    }
+    if (spoolIsAnelSupercore(item)) {
+      if (item.area !== 'cag' || item.sectorName !== 'CAG' || item.subArea !== 'Anel Supercore') {
+        item.area = 'cag';
+        item.sectorName = 'CAG';
+        item.subArea = 'Anel Supercore';
+        item.updatedAt = new Date().toISOString();
+        changed = true;
+      }
+    }
+    const autoSub = spoolInferAutoSubArea(item);
+    if (spoolIsRedundantSubArea(item.subArea)) {
+      item.subArea = autoSub || '';
+      item.updatedAt = new Date().toISOString();
+      changed = true;
+    } else if (autoSub && autoSub !== String(item.subArea || '')) {
+      item.subArea = autoSub;
+      item.updatedAt = new Date().toISOString();
+      changed = true;
+    }
+  }
+  const beforeCount = spoolDb.length;
+  const cleaned = spoolDeduplicateList(spoolDb);
+  if (cleaned.length !== beforeCount) {
+    spoolDb = cleaned;
+    changed = true;
   }
   if (changed) {
-    spoolWriteLocalSplit(spoolDb);
+    spoolWriteLocalSplit(spoolDb, { skipChillerIdbWrite: !spoolChillersIdbReady });
   }
   return changed;
 }
@@ -4353,7 +4590,7 @@ function renderSpools() {
 
       <div class="spool-kpi-card tone-received ${spoolListFilter === 'received_today' ? 'is-active-tab' : ''}" onclick="spoolSetFilter('received_today')" title="Clique para ver os tubos recebidos no dia">
         <span class="spool-kpi-label">RECEBIDOS NO DIA <span class="spool-kpi-badge badge-good">VER LISTA 🟡</span></span>
-        <div class="spool-kpi-val">+${receivedToday.length} <small style="font-size:15px; color:#0369a1;">· ${formatSpoolMeters(receivedTodayLength, '0 m')}</small></div>
+        <div class="spool-kpi-val">+${receivedToday.length} <small style="font-size:15px; color:#b45309;">· ${formatSpoolMeters(receivedTodayLength, '0 m')}</small></div>
         <div class="spool-kpi-sub">Descarregados e conferidos · Clique p/ listar</div>
       </div>
 
@@ -4784,7 +5021,7 @@ function spoolRenderSearchResults(list, filterDate, pageMeta = {}) {
         </div>
         <div style="display:flex; gap:12px; font-size:11px; font-weight:800; color:#475569; align-items:center;">
           <span style="display:flex; align-items:center; gap:4px;"><i style="width:12px; height:12px; border-radius:3px; background:#ffffff; border:2px solid #cbd5e1; display:inline-block;"></i> Pendente</span>
-          <span style="display:flex; align-items:center; gap:4px;"><i style="width:12px; height:12px; border-radius:3px; background:#f0f9ff; border:2px solid #0284c7; display:inline-block;"></i> Recebido</span>
+          <span style="display:flex; align-items:center; gap:4px;"><i style="width:12px; height:12px; border-radius:3px; background:#fef3c7; border:2px solid #f59e0b; display:inline-block;"></i> Recebido</span>
           <span style="display:flex; align-items:center; gap:4px;"><i style="width:12px; height:12px; border-radius:3px; background:#ecfdf5; border:2px solid #10b981; display:inline-block;"></i> Instalado</span>
           <span style="display:flex; align-items:center; gap:4px;"><i style="width:12px; height:12px; border-radius:3px; background:#fef2f2; border:2px solid #ef4444; display:inline-block;"></i> Reprovado</span>
           <span style="display:flex; align-items:center; gap:4px;"><i style="width:12px;height:12px;border-radius:3px;background:#fff7ed;border:2px solid #f97316;display:inline-block;"></i> Devolvido</span>
@@ -4864,12 +5101,12 @@ function spoolRenderTubeSquares(list, filterDate) {
                   <span>🟢 Inst:</span> <span>${formatSpoolDateShort(spool.installedDate)}${spool.installedAt ? ` ${formatSpoolTime(spool.installedAt)}` : ''}</span>
                 </div>
                 ${spool.receivedDate ? `
-                  <div style="color:#0369a1; font-weight:700; font-size:9px; opacity:0.95;">
+                  <div style="color:#b45309; font-weight:700; font-size:9px; opacity:0.95;">
                     🟡 Rec: ${formatSpoolDateShort(spool.receivedDate)}${spool.receivedAt ? ` ${formatSpoolTime(spool.receivedAt)}` : ''}
                   </div>
                 ` : ''}
               ` : (isRec ? `
-                <div style="color:#0369a1; font-weight:800; display:flex; align-items:center; justify-content:center; gap:3px;">
+                <div style="color:#b45309; font-weight:800; display:flex; align-items:center; justify-content:center; gap:3px;">
                   <span>🟡 Rec:</span> <span>${formatSpoolDateShort(spool.receivedDate)}${spool.receivedAt ? ` ${formatSpoolTime(spool.receivedAt)}` : ''}</span>
                 </div>
               ` : (isRej ? `
@@ -4962,7 +5199,7 @@ function spoolRenderTubeTable(list, filterDate) {
           <button type="button" class="button compact" onclick="spoolBulkSetStatus('not-started')" style="background:#475569; color:#ffffff; font-weight:700; border:none; height:30px; padding:4px 10px; border-radius:6px; cursor:pointer; font-size:12px;">
             ⚪ Marcar Pendente
           </button>
-          <button type="button" class="button compact" onclick="spoolBulkSetStatus('received')" style="background:#0284c7; color:#ffffff; font-weight:700; border:none; height:30px; padding:4px 10px; border-radius:6px; cursor:pointer; font-size:12px;">
+          <button type="button" class="button compact" onclick="spoolBulkSetStatus('received')" style="background:#d97706; color:#ffffff; font-weight:700; border:none; height:30px; padding:4px 10px; border-radius:6px; cursor:pointer; font-size:12px;">
             🟡 Marcar Recebido
           </button>
           <button type="button" class="button compact" onclick="spoolBulkSetStatus('installed')" style="background:#059669; color:#ffffff; font-weight:700; border:none; height:30px; padding:4px 10px; border-radius:6px; cursor:pointer; font-size:12px;">
@@ -4986,7 +5223,7 @@ function spoolRenderTubeTable(list, filterDate) {
               <th style="width:110px; padding:12px 14px; font-weight:800; color:#166534;">COMPRIMENTO</th>
               <th style="width:110px; padding:12px 14px; font-weight:800; color:#1e293b;">STATUS</th>
               <th style="min-width:240px; text-align:center; padding:12px 14px; font-weight:800; color:#1e293b;">MUDAR STATUS (1 CLIQUE)</th>
-              <th style="min-width:130px; padding:12px 14px; font-weight:800; color:#0369a1;">🟡 RECEBIDO EM</th>
+              <th style="min-width:130px; padding:12px 14px; font-weight:800; color:#b45309;">🟡 RECEBIDO EM</th>
               <th style="min-width:140px; padding:12px 14px; font-weight:800; color:#047857;">🟢 INSTALADO EM</th>
             </tr>
           </thead>
@@ -4999,8 +5236,8 @@ function spoolRenderTubeTable(list, filterDate) {
     const sector = SPOOL_SECTORS[s.area] || { name: s.area || 'Geral' };
 
     // Estilização robusta inline para garantir 100% de visibilidade e contraste
-    const pillBg = isInstalled ? '#059669' : (isReceived ? '#0284c7' : (isRejected ? '#dc2626' : (isReturned ? '#ea580c' : '#0f172a')));
-    const pillBorder = isInstalled ? '#047857' : (isReceived ? '#0369a1' : (isRejected ? '#b91c1c' : (isReturned ? '#c2410c' : '#334155')));
+    const pillBg = isInstalled ? '#059669' : (isReceived ? '#d97706' : (isRejected ? '#dc2626' : (isReturned ? '#ea580c' : '#0f172a')));
+    const pillBorder = isInstalled ? '#047857' : (isReceived ? '#b45309' : (isRejected ? '#b91c1c' : (isReturned ? '#c2410c' : '#334155')));
 
     return `
                 <tr style="border-bottom:1px solid #e2e8f0; ${isRejected ? 'background:#fff8f8;' : (isReturned ? 'background:#fff7ed;' : '')}">
@@ -5088,8 +5325,8 @@ function spoolRenderTubeTable(list, filterDate) {
                       ${s.returnedReason ? `<small style="font-size:10px;color:#9a3412;font-weight:800;display:block;margin-top:2px;" title="${esc(s.returnedReason)}">Motivo: ${esc(s.returnedReason)}</small>` : ''}
                       ${s.returnedBy ? `<small style="font-size:9.5px;color:#64748b;display:block;margin-top:1px;">Por: ${esc(s.returnedBy)}</small>` : ''}
                     ` : (s.receivedDate ? `
-                      <span style="display:inline-block; font-size:12px; font-weight:800; color:#0369a1; background:#f0f9ff; padding:3px 8px; border-radius:6px; border:1px solid #bae6fd;">
-                        🟡 ${formatSpoolDateDisplay(s.receivedDate)}${s.receivedAt ? ` <small style="font-weight:600; color:#0284c7;">${formatSpoolTime(s.receivedAt)}</small>` : ''}
+                      <span style="display:inline-block; font-size:12px; font-weight:800; color:#92400e; background:#fef3c7; padding:3px 8px; border-radius:6px; border:1px solid #fcd34d;">
+                        🟡 ${formatSpoolDateDisplay(s.receivedDate)}${s.receivedAt ? ` <small style="font-weight:600; color:#b45309;">${formatSpoolTime(s.receivedAt)}</small>` : ''}
                       </span>
                       ${s.receivedBy ? `<small style="font-size:10px; color:#64748b; display:block; margin-top:2px;">Por: ${esc(s.receivedBy)}</small>` : ''}
                     ` : `
@@ -5558,7 +5795,7 @@ function spoolOpenQuickActionModal(spoolId) {
           <button type="button" class="button compact ${isInst ? 'button-green' : 'button-outline'}" style="font-weight:800; height:42px; justify-content:center;" onclick="spoolSetItemStatus('${spool.id}', 'installed'); closeModal();">
             🟢 ${isInst ? '✓ Instalado' : 'Marcar Instalado'}
           </button>
-          <button type="button" class="button compact" style="background:${isRec ? '#0284c7' : '#f0f9ff'}; color:${isRec ? '#ffffff' : '#0369a1'}; border:1.5px solid #0284c7; font-weight:800; height:42px; justify-content:center;" onclick="spoolSetItemStatus('${spool.id}', 'received'); closeModal();">
+          <button type="button" class="button compact" style="background:${isRec ? '#d97706' : '#fef3c7'}; color:${isRec ? '#ffffff' : '#92400e'}; border:1.5px solid #f59e0b; font-weight:800; height:42px; justify-content:center;" onclick="spoolSetItemStatus('${spool.id}', 'received'); closeModal();">
             🟡 ${isRec ? '✓ Recebido' : 'Marcar Recebido'}
           </button>
           <button type="button" class="button compact" style="background:${isRej ? '#dc2626' : '#fef2f2'}; color:${isRej ? '#ffffff' : '#991b1b'}; border:1.5px solid #ef4444; font-weight:800; height:42px; justify-content:center;" onclick="closeModal(); spoolPromptRejectItem('${spool.id}');">
@@ -7002,7 +7239,7 @@ async function spoolHandleExcelUpload(event) {
                 ${parsedSpools.slice(0, 30).map(s => `
                   <tr>
                     <td>
-                      <span class="spool-tag-pill status-${s.status === 'not-started' ? 'pending' : s.status}" style="display:inline-flex; align-items:center; justify-content:center; font-family:monospace; font-size:13px; font-weight:900; padding:4px 10px; border-radius:5px; background:${s.status === 'installed' ? '#059669' : (s.status === 'received' ? '#0284c7' : (s.status === 'rejected' ? '#dc2626' : '#0f172a'))}; color:#ffffff; border:1px solid #334155;">
+                      <span class="spool-tag-pill status-${s.status === 'not-started' ? 'pending' : s.status}" style="display:inline-flex; align-items:center; justify-content:center; font-family:monospace; font-size:13px; font-weight:900; padding:4px 10px; border-radius:5px; background:${s.status === 'installed' ? '#059669' : (s.status === 'received' ? '#d97706' : (s.status === 'rejected' ? '#dc2626' : '#0f172a'))}; color:#ffffff; border:1px solid #334155;">
                         ${esc(s.number)}
                       </span>
                       ${s.part ? `<small class="spool-part-badge" style="display:block; width:max-content; margin-top:3px;">${esc(s.part)}</small>` : ''}
@@ -8108,7 +8345,12 @@ function spoolBulkSetStatus(newStatus) {
 
   spoolDb = spoolDb.map(s => {
     if (!idSet.has(s.id)) return s;
-    const updated = { ...s, status: newStatus };
+    const updated = {
+      ...s,
+      status: newStatus,
+      updatedAt: now,
+      statusResetAt: newStatus === 'not-started' ? now : ''
+    };
     if (newStatus === 'received') {
       updated.receivedAt = now;
       updated.receivedDate = dateStr;
