@@ -54,26 +54,89 @@ function spoolNormalizeDiameter(rawDiameter) {
   return value;
 }
 
+const SPOOL_DN_TO_INCHES = {
+  15: 0.5,
+  20: 0.75,
+  25: 1,
+  32: 1.25,
+  40: 1.5,
+  50: 2,
+  65: 2.5,
+  80: 3,
+  100: 4,
+  125: 5,
+  150: 6,
+  200: 8,
+  250: 10,
+  300: 12,
+  350: 14,
+  400: 16,
+  450: 18,
+  500: 20,
+  600: 24
+};
+
 function spoolDiameterInches(rawDiameter) {
-  const norm = spoolNormalizeDiameter(rawDiameter);
-  const m = norm.match(/^(\d+(?:[.,]\d+)?)"?$/);
+  if (typeof rawDiameter === 'number') {
+    return Number.isFinite(rawDiameter) && rawDiameter > 0 ? rawDiameter : null;
+  }
+  const str = String(rawDiameter || '').trim();
+  if (!str) return null;
+  const upper = str.toUpperCase().replace(',', '.');
+  const dnMatch = upper.match(/\bDN\s*(\d{2,3})\b/);
+  if (dnMatch) {
+    const mm = parseInt(dnMatch[1], 10);
+    return SPOOL_DN_TO_INCHES[mm] ?? (Number.isFinite(mm) ? mm / 25.4 : null);
+  }
+  const norm = spoolNormalizeDiameter(str).replace(',', '.');
+  const mixedFrac = norm.match(/^(\d+)[\s.\-]+(\d+)\s*\/\s*(\d+)"?$/);
+  if (mixedFrac) {
+    const whole = Number(mixedFrac[1]);
+    const num = Number(mixedFrac[2]);
+    const den = Number(mixedFrac[3]);
+    return den > 0 ? whole + (num / den) : null;
+  }
+  const simpleFrac = norm.match(/^(\d+)\s*\/\s*(\d+)"?$/);
+  if (simpleFrac) {
+    const num = Number(simpleFrac[1]);
+    const den = Number(simpleFrac[2]);
+    return den > 0 ? (num / den) : null;
+  }
+  const m = norm.match(/^(\d+(?:\.\d+)?)"?$/);
   if (!m) return null;
-  const val = Number(m[1].replace(',', '.'));
+  const val = Number(m[1]);
   return Number.isFinite(val) ? val : null;
 }
 
-// Regras fixas da obra para Trecho Reto (Linha):
-// - Corredor FW A / FW B: 10" -> straight
-// - Corredor Gerador / SUPERCORE: 6" -> straight
-function spoolShouldForceStraightBySectorDiameter(rawArea, rawDiameter) {
+// Regras fixas da obra por setor e diâmetro:
+// - Corredor FW A / FW B (Fan Wall): 10" -> straight; abaixo de 10" (< 10") -> branch (derivação)
+// - Corredor Gerador / SUPERCORE: 6" -> straight; abaixo de 6" (< 6") -> branch (derivação)
+function spoolResolveForcedTypeBySectorDiameter(rawArea, rawDiameter) {
   const sec = normalizeSector(rawArea);
   const diam = spoolDiameterInches(rawDiameter);
-  if (diam === null) return false;
-  if ((sec === 'fw-a' || sec === 'fw-b') && Math.abs(diam - 10) < 0.05) return true;
-  if ((sec === 'gerador' || sec === 'supercore') && Math.abs(diam - 6) < 0.05) return true;
-  return false;
+  if (diam === null) return '';
+  if (sec === 'fw-a' || sec === 'fw-b') {
+    if (Math.abs(diam - 10) < 0.05) return 'straight';
+    if (diam < 9.95) return 'branch';
+  }
+  if (sec === 'gerador' || sec === 'supercore') {
+    if (Math.abs(diam - 6) < 0.05) return 'straight';
+    if (diam < 5.95) return 'branch';
+  }
+  return '';
 }
+
+function spoolShouldForceStraightBySectorDiameter(rawArea, rawDiameter) {
+  return spoolResolveForcedTypeBySectorDiameter(rawArea, rawDiameter) === 'straight';
+}
+
+function spoolShouldForceBranchBySectorDiameter(rawArea, rawDiameter) {
+  return spoolResolveForcedTypeBySectorDiameter(rawArea, rawDiameter) === 'branch';
+}
+window.spoolDiameterInches = spoolDiameterInches;
+window.spoolResolveForcedTypeBySectorDiameter = spoolResolveForcedTypeBySectorDiameter;
 window.spoolShouldForceStraightBySectorDiameter = spoolShouldForceStraightBySectorDiameter;
+window.spoolShouldForceBranchBySectorDiameter = spoolShouldForceBranchBySectorDiameter;
 
 // Comprimento fisico do spool, sempre armazenado em metros como numero.
 // Aceita tanto o formato brasileiro (5,418) quanto valores numericos do Excel.
@@ -137,7 +200,7 @@ function normalizeSector(rawSec) {
   const s = String(rawSec).toLowerCase().trim();
   if (!s) return '';
   if (SPOOL_SECTORS[s]) return s;
-  if (/super\s*core/.test(s)) return 'supercore';
+  if (/super\s*core|\bfw[\s._-]*scnr\b|\bscnr\b/.test(s)) return 'supercore';
   if (/corredor\s*ger\.?|gerador|0201-1\.0|0211-1\.0|0803-1\.0/.test(s)) return 'gerador';
   if (/fan\s*wall.*(?:0?\d)?a\b|\bfw[\s_-]*a\b|11\s*-\s*fan\s*wall\s*0?4a|1151\s*-\s*fanwall/.test(s)) return 'fw-a';
   if (/fan\s*wall.*(?:0?\d)?b\b|\bfw[\s_-]*b\b|12\s*-\s*fan\s*wall\s*0?4b|1152\s*-\s*fanwall|corridor\s*side\s*b/.test(s)) return 'fw-b';
@@ -1876,8 +1939,9 @@ function spoolLoadAll() {
         if (inferredCircuit) s.circuit = inferredCircuit;
         if (!s.status) s.status = 'not-started';
         if (!s.type) s.type = 'straight';
-        if (s.type !== 'valve' && spoolShouldForceStraightBySectorDiameter(s.area, s.diameter)) {
-          s.type = 'straight';
+        if (s.type !== 'valve') {
+          const forcedType = spoolResolveForcedTypeBySectorDiameter(s.area, s.diameter);
+          if (forcedType) s.type = forcedType;
         }
         if (spoolIsAnelSupercore(s)) {
           s.area = 'cag';
@@ -3176,10 +3240,13 @@ function spoolNormalizeSpoolsInPlace() {
       item.sectorName = resolved.name;
       changed = true;
     }
-    if (item.type !== 'valve' && item.type !== 'straight' && spoolShouldForceStraightBySectorDiameter(item.area, item.diameter)) {
-      item.type = 'straight';
-      item.updatedAt = new Date().toISOString();
-      changed = true;
+    if (item.type !== 'valve') {
+      const forcedType = spoolResolveForcedTypeBySectorDiameter(item.area, item.diameter);
+      if (forcedType && item.type !== forcedType) {
+        item.type = forcedType;
+        item.updatedAt = new Date().toISOString();
+        changed = true;
+      }
     }
     if (spoolIsAnelSupercore(item)) {
       if (item.area !== 'cag' || item.sectorName !== 'CAG' || item.subArea !== 'Anel Supercore') {
@@ -7045,6 +7112,10 @@ async function spoolHandleExcelUpload(event) {
               else if (!isNaN(numInt) && numInt > 0) finalType = 'branch';
             }
           }
+          if (finalType !== 'valve') {
+            const forcedType = spoolResolveForcedTypeBySectorDiameter(sectorVal, diaVal);
+            if (forcedType) finalType = forcedType;
+          }
 
           // Conta ocorrências para manter IDs temporários únicos; as partes são fechadas após ler toda a planilha.
           let partSuffix = partVal;
@@ -8542,9 +8613,11 @@ function spoolSaveManualBatch(event) {
   const form = event.target;
   const sector = form.elements.sector.value;
   const sectorName = spoolGetSectorMeta(sector, spoolDb).name;
-  const type = form.elements.type.value;
+  const rawType = form.elements.type.value;
   const dh = normalizeDh(form.elements.dh.value.trim() || 'DH 04');
-  const diameter = form.elements.diameter.value.trim() || (type === 'straight' ? '8"' : '2.1/2"');
+  const diameter = form.elements.diameter.value.trim() || (rawType === 'straight' ? '8"' : '2.1/2"');
+  const forcedManualType = rawType !== 'valve' ? spoolResolveForcedTypeBySectorDiameter(sector, diameter) : '';
+  const type = forcedManualType || rawType;
   const lengthMeters = spoolParseLengthMeters(form.elements.lengthMeters?.value);
   const subArea = (form.elements.subArea?.value || '').trim();
   const notes = (form.elements.notes?.value || '').trim();

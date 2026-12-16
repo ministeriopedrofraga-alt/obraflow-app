@@ -79,6 +79,21 @@
   let hiResRenderTask = null;
   let pranchaBaseRenderTask = null;
   let hiResToken = 0;
+  let pranchaTransformRaf = 0;
+  let pranchaInteracting = false;
+  let lastAppliedInvScale = '';
+  let lastAppliedZoomText = '';
+  let lastViewportDragEndMs = 0;
+  const hiResHeavyPageKeys = new Set();
+
+  function isTouchOrTabletDevice() {
+    try {
+      if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return true;
+      if ((navigator.maxTouchPoints || 0) > 0 && window.innerWidth <= 1400) return true;
+      if (/iPad|Android|Tablet|PlayBook|Silk/i.test(navigator.userAgent || '')) return true;
+    } catch (_) { }
+    return false;
+  }
 
   // Marcações de tubos (<=2" ou vinculados a TAG) e regiões de cavaletes salvas (Local + Supabase)
   let markupsMap = {}; // id -> markupObj (manuais / salvos)
@@ -2977,9 +2992,10 @@
     pranchaPdfPage = page;
     cachedCanvasPixels = null;
 
-    // Renderiza base nítida (3200px) para detecção precisa de flanges/acoplamentos e pan/zoom 60fps
+    // Renderiza base nítida (3200px no desktop; 2200px em tablet/touch para evitar estourar memória/GPU ao mover)
     const vp1 = page.getViewport({ scale: 1 });
-    const targetMaxPx = 3200;
+    const isTouch = isTouchOrTabletDevice();
+    const targetMaxPx = isTouch ? 2200 : 3200;
     const renderScale = targetMaxPx / Math.max(vp1.width, vp1.height);
     pranchaBaseScale = renderScale;
     const vp = page.getViewport({ scale: renderScale });
@@ -2988,6 +3004,8 @@
     canvas.height = Math.round(vp.height);
     pranchaBaseW = canvas.width;
     pranchaBaseH = canvas.height;
+    lastAppliedInvScale = '';
+    lastAppliedZoomText = '';
     stage.style.width = pranchaBaseW + 'px';
     stage.style.height = pranchaBaseH + 'px';
     const hw = $('pvHotspotsWrap');
@@ -3002,13 +3020,14 @@
       pranchaBaseRenderTask = null;
     }
 
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.restore();
 
+    const baseRenderStart = performance.now();
     try {
       pranchaBaseRenderTask = page.render({ canvasContext: ctx, viewport: vp });
       await pranchaBaseRenderTask.promise;
@@ -3019,6 +3038,10 @@
       pranchaBaseRenderTask = null;
     }
     if (token !== pranchaRenderToken) return;
+    const baseRenderMs = performance.now() - baseRenderStart;
+    if (isTouch && baseRenderMs > 850) {
+      hiResHeavyPageKeys.add(`${getActivePranchaKey()}::p${pranchaPageNum}`);
+    }
 
     // Extrai todos os textos vetoriais e anotações AutoCAD SHX da prancha para identificar TAGs automaticamente
     const [textContent, annotations] = await Promise.all([
@@ -3081,37 +3104,46 @@
       hiResRenderTask = null;
     }
     const hi = $('pvHiResCanvas');
-    if (hi) hi.style.opacity = '0';
+    if (hi && hi.style.opacity !== '0') hi.style.opacity = '0';
   }
 
   function scheduleHiResViewportRender() {
     clearHiResOverlay();
-    if (!pranchaPdfPage || !isSheet2dMode()) return;
-    // Renderiza overlay vetorial HD sempre que o zoom ultrapassar a nitidez real do canvas base (considerando DPR do tablet)
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (pranchaZoom * dpr <= 1.05) return;
+    if (pranchaInteracting || !pranchaPdfPage || !isSheet2dMode()) return;
+    const isTouch = isTouchOrTabletDevice();
+    const pageKey = `${getActivePranchaKey()}::p${pranchaPageNum}`;
+    // Em tablets com PDFs CAD pesados, evita re-render vetorial na thread principal (que travava ao mover a prancha)
+    if (isTouch && hiResHeavyPageKeys.has(pageKey)) return;
+    const dpr = isTouch ? Math.min(window.devicePixelRatio || 1, 1.35) : Math.min(window.devicePixelRatio || 1, 2);
+    // No tablet só ativa overlay HD em zoom alto (>= 220%), mantendo 60fps na navegação normal
+    if (isTouch ? pranchaZoom < 2.2 : (pranchaZoom * dpr <= 1.05)) return;
     hiResTimer = setTimeout(() => {
       hiResTimer = null;
+      if (pranchaInteracting) return;
       renderHiResViewportTile();
-    }, 160);
+    }, isTouch ? 480 : 200);
   }
 
   async function renderHiResViewportTile() {
+    if (pranchaInteracting) return;
     const vpEl = $('pvViewport');
     const hi = $('pvHiResCanvas');
     if (!vpEl || !hi || !pranchaPdfPage) return;
 
     const myToken = ++hiResToken;
+    const isTouch = isTouchOrTabletDevice();
     const vw = Math.max(100, vpEl.clientWidth);
     const vh = Math.max(100, vpEl.clientHeight);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = isTouch ? Math.min(window.devicePixelRatio || 1, 1.35) : Math.min(window.devicePixelRatio || 1, 2);
 
     // Escala vetorial real do PDF na tela atual
     const effectiveScale = pranchaBaseScale * pranchaZoom * dpr;
     const vp = pranchaPdfPage.getViewport({ scale: effectiveScale });
 
-    hi.width = Math.round(vw * dpr);
-    hi.height = Math.round(vh * dpr);
+    const targetW = Math.round(vw * dpr);
+    const targetH = Math.round(vh * dpr);
+    if (hi.width !== targetW) hi.width = targetW;
+    if (hi.height !== targetH) hi.height = targetH;
     hi.style.width = vw + 'px';
     hi.style.height = vh + 'px';
 
@@ -3127,6 +3159,7 @@
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(sheetX, sheetY, sheetW, sheetH);
 
+    const t0 = performance.now();
     try {
       hiResRenderTask = pranchaPdfPage.render({
         canvasContext: ctx,
@@ -3135,7 +3168,11 @@
       });
       await hiResRenderTask.promise;
       hiResRenderTask = null;
-      if (myToken === hiResToken) {
+      const elapsed = performance.now() - t0;
+      if (isTouch && elapsed > 380) {
+        hiResHeavyPageKeys.add(`${getActivePranchaKey()}::p${pranchaPageNum}`);
+      }
+      if (myToken === hiResToken && !pranchaInteracting) {
         hi.style.opacity = '1';
       }
     } catch (e) {
@@ -4198,24 +4235,29 @@
   const PRANCHA_MIN_ZOOM = 0.08;
   const PRANCHA_MAX_ZOOM = 24;
 
-  function applyPranchaTransform() {
+  function applyPranchaTransform(opts = {}) {
     const stage = $('pvStage');
     if (!stage) return;
-    const tf = `translate(${pranchaPanX}px, ${pranchaPanY}px) scale(${pranchaZoom})`;
+    const interactive = Boolean(opts && opts.interactive);
+    const tf = `translate3d(${pranchaPanX}px, ${pranchaPanY}px, 0) scale(${pranchaZoom})`;
     stage.style.transform = tf;
-    // Mantém etiquetas compactas (modo pill) sem ficarem gigantes no zoom alto
-    const invScale = Math.max(0.22, Math.min(1.15, 0.72 / Math.max(pranchaZoom, 0.55)));
-    stage.style.setProperty('--pv-inv-scale', invScale.toFixed(3));
+    // Só recalcula --pv-inv-scale quando o zoom muda (evita style recalc em centenas de hotspots durante pan!)
+    const invScaleStr = Math.max(0.22, Math.min(1.15, 0.72 / Math.max(pranchaZoom, 0.55))).toFixed(3);
     const hw = $('pvHotspotsWrap');
-    if (hw) {
-      hw.style.transform = tf;
-      hw.style.setProperty('--pv-inv-scale', invScale.toFixed(3));
+    if (hw) hw.style.transform = tf;
+    if (invScaleStr !== lastAppliedInvScale) {
+      lastAppliedInvScale = invScaleStr;
+      stage.style.setProperty('--pv-inv-scale', invScaleStr);
+      if (hw) hw.style.setProperty('--pv-inv-scale', invScaleStr);
     }
     const zText = Math.round(pranchaZoom * 100) + '%';
-    const zLbl = $('pvZoomLbl');
-    if (zLbl) zLbl.textContent = zText;
-    const zTouchLbl = $('pvTouchZoomLbl');
-    if (zTouchLbl) zTouchLbl.textContent = zText;
+    if (zText !== lastAppliedZoomText) {
+      lastAppliedZoomText = zText;
+      const zLbl = $('pvZoomLbl');
+      if (zLbl) zLbl.textContent = zText;
+      const zTouchLbl = $('pvTouchZoomLbl');
+      if (zTouchLbl) zTouchLbl.textContent = zText;
+    }
     if (isCurrentPranchaTypical() && activePranchaId && pranchaBaseW > 0 && pranchaBaseH > 0) {
       typicalChillerViewportState = {
         pranchaId: activePranchaId,
@@ -4224,8 +4266,22 @@
         panY: pranchaPanY
       };
     }
-    updateMarkupPopoverPosition();
-    scheduleHiResViewportRender();
+    if (pranchaSelectedMarkupId) {
+      updateMarkupPopoverPosition();
+    }
+    if (interactive) {
+      clearHiResOverlay();
+    } else {
+      scheduleHiResViewportRender();
+    }
+  }
+
+  function scheduleInteractivePranchaTransform() {
+    if (pranchaTransformRaf) return;
+    pranchaTransformRaf = requestAnimationFrame(() => {
+      pranchaTransformRaf = 0;
+      applyPranchaTransform({ interactive: true });
+    });
   }
 
   function zoomPranchaAt(targetZoom, anchorX = null, anchorY = null) {
@@ -5267,7 +5323,9 @@
       dragging = false;
       dragMoved = false;
       dragPointerId = null;
-      vp.classList.remove('is-grabbing');
+      pranchaInteracting = true;
+      clearHiResOverlay();
+      vp.classList.add('is-grabbing');
       if (draftShape && draftShape.isDrag) {
         draftShape = null;
         renderPranchaMarkups();
@@ -5304,7 +5362,8 @@
     });
 
     vp.addEventListener('pointerdown', e => {
-      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-bar, .pv-mark-bar, .pv-touch-zoom, .pv-edge-toggle, .pv-chiller-pin, .pv-chiller-modal-backdrop, button.pv-card-x')) return;
+      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-bar, .pv-mark-bar, .pv-touch-zoom, .pv-edge-toggle, .pv-chiller-modal-backdrop, button.pv-card-x')) return;
+      if (chillerPinEditMode && e.target.closest('.pv-chiller-pin')) return;
 
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -5373,7 +5432,7 @@
       }
 
       if (e.target.closest('button') && !e.target.closest('.pv-hotspot')) return;
-      startedOnInteractive = Boolean(e.target.closest('.pv-hotspot, [data-mk-id]'));
+      startedOnInteractive = Boolean(e.target.closest('.pv-hotspot, .pv-chiller-pin, [data-mk-id]'));
       if (!startedOnInteractive && pranchaSelectedMarkupId) {
         pranchaSelectedMarkupId = null;
         if ($('pvTagCard')) $('pvTagCard').hidden = true;
@@ -5411,7 +5470,7 @@
         pranchaPanX = curMidX - (pinchState.midX - pinchState.panX) * scaleRatio;
         pranchaPanY = curMidY - (pinchState.midY - pinchState.panY) * scaleRatio;
         pranchaZoom = newZoom;
-        applyPranchaTransform();
+        scheduleInteractivePranchaTransform();
         return;
       }
 
@@ -5435,6 +5494,10 @@
       const dx = e.clientX - startX;
       const dy = e.clientY - startY;
       if (!dragMoved && Math.hypot(dx, dy) < (startedOnInteractive ? 7 : 2)) return;
+      if (!dragMoved) {
+        pranchaInteracting = true;
+        clearHiResOverlay();
+      }
       dragMoved = true;
       if (!dragCaptured) {
         vp.classList.add('is-grabbing');
@@ -5442,10 +5505,11 @@
       }
       pranchaPanX = origX + dx;
       pranchaPanY = origY + dy;
-      applyPranchaTransform();
+      scheduleInteractivePranchaTransform();
     });
 
     const endDrag = (e) => {
+      const wasInteractivePanOrPinch = Boolean(pinchState || dragMoved);
       if (e && activePointers.has(e.pointerId)) {
         activePointers.delete(e.pointerId);
       }
@@ -5470,7 +5534,11 @@
         } else {
           dragging = false;
           dragPointerId = null;
+          pranchaInteracting = false;
+          lastViewportDragEndMs = Date.now();
           vp.classList.remove('is-grabbing');
+          if (pranchaTransformRaf) { cancelAnimationFrame(pranchaTransformRaf); pranchaTransformRaf = 0; }
+          applyPranchaTransform({ interactive: false });
         }
         return;
       }
@@ -5600,6 +5668,12 @@
       dragCaptured = false;
       dragPointerId = null;
       vp.classList.remove('is-grabbing');
+      if (wasInteractivePanOrPinch) {
+        pranchaInteracting = false;
+        lastViewportDragEndMs = Date.now();
+        if (pranchaTransformRaf) { cancelAnimationFrame(pranchaTransformRaf); pranchaTransformRaf = 0; }
+        applyPranchaTransform({ interactive: false });
+      }
     };
     vp.addEventListener('pointerup', endDrag);
     vp.addEventListener('pointercancel', endDrag);
@@ -6084,6 +6158,7 @@
       if (!chillerPinEditMode) {
         pinEl.onclick = e => {
           e.stopPropagation();
+          if (Date.now() - lastViewportDragEndMs < 250) return;
           openTypicalChiller(uid);
         };
       } else {
