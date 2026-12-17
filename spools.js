@@ -566,13 +566,16 @@ function spoolBuildStableId(spool) {
 
 function spoolRecordKey(item) {
   if (!item) return '';
+  const normSec = normalizeSector(item.area);
+  const part = spoolNormalizePart(item.part || item.seq || '');
+  const sub = part ? '' : spoolCanonicalSubArea(item.subArea, normSec);
   return [
     normalizeDh(item.dh),
-    normalizeSector(item.area),
+    normSec,
     item.number,
-    spoolNormalizePart(item.part || item.seq || ''),
+    part,
     spoolResolveCircuit(item),
-    spoolCanonicalSubArea(item.subArea, normalizeSector(item.area))
+    sub
   ].map(spoolTextKey).join('|');
 }
 
@@ -903,6 +906,40 @@ async function spoolForceSyncNow() {
   }
 }
 
+function spoolMergeWinningRecord(loser, winner) {
+  const merged = {
+    ...(loser || {}),
+    ...(winner || {}),
+    subArea: (winner && winner.subArea) || (loser && loser.subArea) || ''
+  };
+  const st = merged.status || 'not-started';
+  if (st !== 'installed') {
+    merged.installedDate = '';
+    merged.installedAt = '';
+    merged.installedBy = '';
+  }
+  if (st === 'not-started') {
+    merged.receivedDate = '';
+    merged.receivedAt = '';
+    merged.receivedBy = '';
+    merged.receivedLocation = '';
+    merged.receivedPool = false;
+  }
+  if (st !== 'rejected') {
+    merged.rejectedDate = '';
+    merged.rejectedAt = '';
+    merged.rejectedBy = '';
+    merged.rejectedReason = '';
+  }
+  if (st !== 'returned') {
+    merged.returnedDate = '';
+    merged.returnedAt = '';
+    merged.returnedBy = '';
+    merged.returnedReason = '';
+  }
+  return merged;
+}
+
 function spoolMergeRecordCollections(localItems, remoteItems, { includeLocalOnly = true, kind = '', deletedRecords = [] } = {}) {
   const map = new Map();
   const statusRank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
@@ -917,13 +954,13 @@ function spoolMergeRecordCollections(localItems, remoteItems, { includeLocalOnly
     const nextHasStatus = Boolean(normalized.status && normalized.status !== 'not-started');
     if (prevHasStatus && !nextHasStatus && !normalized.statusResetAt) return;
     if (nextHasStatus && !prevHasStatus && !prev.statusResetAt) {
-      map.set(key, { ...prev, ...normalized });
+      map.set(key, spoolMergeWinningRecord(prev, normalized));
       return;
     }
     const prevTs = spoolRecordTimestamp(prev);
     const nextTs = spoolRecordTimestamp(normalized);
     if (nextTs > prevTs || (nextTs === prevTs && (statusRank[normalized.status] || 0) > (statusRank[prev.status] || 0))) {
-      map.set(key, { ...prev, ...normalized });
+      map.set(key, spoolMergeWinningRecord(prev, normalized));
     }
   };
   (Array.isArray(remoteItems) ? remoteItems : []).forEach(item => {
@@ -960,11 +997,11 @@ function spoolMergeRecordCollections(localItems, remoteItems, { includeLocalOnly
       return;
     }
     if (localHasStatus && !remoteHasStatus && !remoteItem.statusResetAt) {
-      map.set(key, { ...remoteItem, ...normalized });
+      map.set(key, spoolMergeWinningRecord(remoteItem, normalized));
       return;
     }
     if (localTs > remoteTs) {
-      map.set(key, { ...remoteItem, ...normalized });
+      map.set(key, spoolMergeWinningRecord(remoteItem, normalized));
     }
   });
   return spoolApplyTombstones(
@@ -2143,17 +2180,25 @@ function spoolDeduplicateList(list) {
     if (!existing) {
       map.set(key, { ...s, dh: normDh, area: normSec });
     } else {
+      const sHasStatus = Boolean(s.status && s.status !== 'not-started');
+      const eHasStatus = Boolean(existing.status && existing.status !== 'not-started');
+      if (eHasStatus && !sHasStatus && !s.statusResetAt) {
+        if (!existing.subArea && s.subArea) map.set(key, { ...existing, subArea: s.subArea });
+        return;
+      }
+      if (sHasStatus && !eHasStatus && !existing.statusResetAt) {
+        map.set(key, { ...spoolMergeWinningRecord(existing, s), dh: normDh, area: normSec });
+        return;
+      }
       const r1 = statusRank[s.status] || 0;
       const r2 = statusRank[existing.status] || 0;
       const t1 = spoolRecordTimestamp(s);
       const t2 = spoolRecordTimestamp(existing);
-      if (r1 > r2 || (r1 === r2 && t1 > t2)) {
+      if (t1 > t2 || (t1 === t2 && r1 > r2)) {
         map.set(key, {
-          ...existing,
-          ...s,
+          ...spoolMergeWinningRecord(existing, s),
           dh: normDh,
-          area: normSec,
-          subArea: s.subArea || existing.subArea || ''
+          area: normSec
         });
       } else if (!existing.subArea && s.subArea) {
         map.set(key, { ...existing, subArea: s.subArea });
@@ -2393,16 +2438,22 @@ async function syncSpoolsFromSupabase(options = {}) {
           { flushPending: false, timeoutMs: 15000 }
         );
         if (!Array.isArray(markerRows) || markerRows.length === 0) {
+          if (spoolPendingItemEvents.length) {
+            await spoolFlushPendingItemEvents().catch(() => false);
+          }
           const fastItems = await spoolFetchRemoteItemRecords();
           const incoming = [...remoteChillerSpools, ...(fastItems || [])];
           if (incoming.length) {
             spoolDb = spoolDeduplicateList(spoolMergeRecordCollections(
-              incoming,
               spoolDb,
+              incoming,
               { includeLocalOnly: true, deletedRecords: spoolDeletedState.spools }
             ));
             spoolWriteLocalSplit(spoolDb);
             if (window.ProjetosVistas && window.ProjetosVistas.isMounted()) window.ProjetosVistas.refreshSpools();
+          }
+          if (spoolHasPendingSync()) {
+            spoolScheduleRemoteSync(100);
           }
           return true;
         }

@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'datacenter-omnia-';
-const APP_VERSION = '20261217_tablet_hd_zoom_v224';
+const APP_VERSION = '20261217_fix_status_revert_v225';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${APP_VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${APP_VERSION}`;
 const PROJECTS_CACHE = `${CACHE_PREFIX}projetos-v2`;

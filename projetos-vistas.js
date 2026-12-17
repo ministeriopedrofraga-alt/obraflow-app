@@ -423,7 +423,24 @@
     markupsSyncTimer = setTimeout(() => {
       markupsSyncTimer = null;
       syncMarkupsNow();
-    }, 900);
+    }, 350);
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && hasPendingMarkupsSync() && navigator.onLine !== false) {
+        if (markupsSyncTimer) { clearTimeout(markupsSyncTimer); markupsSyncTimer = null; }
+        syncMarkupsNow();
+      }
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => {
+      if (hasPendingMarkupsSync() && navigator.onLine !== false) {
+        if (markupsSyncTimer) { clearTimeout(markupsSyncTimer); markupsSyncTimer = null; }
+        syncMarkupsNow();
+      }
+    });
   }
 
   /* ================= Modo Chiller (Prancha Típica 14x + Pins na Planta Geral) ================= */
