@@ -603,7 +603,7 @@ function spoolOperationalFingerprint(item) {
   const fields = [
     'lengthMeters',
     'status',
-    'receivedDate', 'receivedAt', 'receivedBy',
+    'receivedDate', 'receivedAt', 'receivedBy', 'receivedLocation', 'receivedPool',
     'installedDate', 'installedAt', 'installedBy',
     'rejectedDate', 'rejectedAt', 'rejectedBy', 'rejectedReason',
     'returnedDate', 'returnedAt', 'returnedBy', 'returnedReason'
@@ -1861,6 +1861,32 @@ async function spoolLoadChillersFromIdb() {
   } catch (_) { return []; }
 }
 
+async function spoolSaveMainToIdb(mainList) {
+  try {
+    const db = await spoolOpenChillerIdb();
+    if (!db) return false;
+    return await new Promise(resolve => {
+      const tx = db.transaction('store', 'readwrite');
+      tx.objectStore('store').put(spoolCompactForStorage(mainList), 'main');
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+  } catch (_) { return false; }
+}
+
+async function spoolLoadMainFromIdb() {
+  try {
+    const db = await spoolOpenChillerIdb();
+    if (!db) return [];
+    return await new Promise(resolve => {
+      const tx = db.transaction('store', 'readonly');
+      const req = tx.objectStore('store').get('main');
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => resolve([]);
+    });
+  } catch (_) { return []; }
+}
+
 function spoolReadAllStoredSpools() {
   if (spoolLastSavedSnapshot.length > 0) return spoolLastSavedSnapshot;
   const main = spoolReadStoredList(SPOOL_STORE_KEY);
@@ -1881,6 +1907,9 @@ function spoolWriteLocalSplit(list, options = {}) {
   // Nunca sobrescreve o IDB com lista vazia antes de terminar o carregamento inicial do próprio IDB.
   if (!options.skipChillerIdbWrite && (chillers.length > 0 || spoolChillersIdbReady)) {
     spoolSaveChillersToIdb(chillers);
+  }
+  if (!options.skipChillerIdbWrite && (main.length > 0 || spoolChillersIdbReady)) {
+    spoolSaveMainToIdb(main);
   }
   try { localStorage.removeItem(SPOOL_CHILLER_STORE_KEY); } catch (_) { }
   const writeMain = () => {
@@ -1905,8 +1934,9 @@ function spoolWriteLocalSplit(list, options = {}) {
       writeMain();
       return true;
     } catch (retryErr) {
-      console.warn('localStorage cheio para spools principais (Chillers salvos com segurança no IndexedDB):', retryErr);
-      return false;
+      // Libera espaço no localStorage para outros módulos (ex.: Rádios), pois os spools já foram salvos no IndexedDB
+      try { localStorage.removeItem(SPOOL_STORE_KEY); } catch (_) { }
+      return true;
     }
   }
 }
@@ -1967,6 +1997,20 @@ function spoolLoadAll() {
   } else {
     list = spoolDeduplicateList(list);
   }
+  // Garante ID único em cada spool para evitar colisão em spoolSetItemStatus / projetos-vistas
+  const seenSpoolIds = new Set();
+  list.forEach((s, idx) => {
+    if (!s) return;
+    let curId = String(s.id || '').trim();
+    if (!curId || seenSpoolIds.has(curId)) {
+      const base = curId || `spool-${normalizeDh(s.dh).replace(/\s+/g, '')}-${s.area || 'geral'}-${s.number || idx}`;
+      let n = 2;
+      while (seenSpoolIds.has(`${base}-u${n}`)) n++;
+      curId = `${base}-u${n}`;
+      s.id = curId;
+    }
+    seenSpoolIds.add(curId);
+  });
 
   spoolWriteLocalSplit(list, { skipChillerIdbWrite: !spoolChillersIdbReady });
 
@@ -2090,8 +2134,11 @@ function spoolDeduplicateList(list) {
     const partKey = spoolTextKey(spoolNormalizePart(s.part || s.seq || ''));
     const subKey = spoolCanonicalSubArea(s.subArea, normSec);
     const circuitKey = spoolTextKey(spoolResolveCircuit(s));
-    // O identificador lógico remove duplicatas reais, mas preserva partes e subáreas distintas.
-    const key = `${normDh}_${normSec}_${numberKey}_${partKey}_${circuitKey}_${subKey}`;
+    // O identificador lógico remove duplicatas reais: quando há código de peça/parte específico (ex.: B-RAG-D8-1),
+    // uma cópia com subArea ("Ramal FW B") e outra sem subArea representam o mesmo spool físico e devem ser unificadas.
+    const key = partKey
+      ? `${normDh}_${normSec}_${numberKey}_${partKey}_${circuitKey}`
+      : `${normDh}_${normSec}_${numberKey}_${partKey}_${circuitKey}_${subKey}`;
     const existing = map.get(key);
     if (!existing) {
       map.set(key, { ...s, dh: normDh, area: normSec });
@@ -2101,7 +2148,15 @@ function spoolDeduplicateList(list) {
       const t1 = spoolRecordTimestamp(s);
       const t2 = spoolRecordTimestamp(existing);
       if (r1 > r2 || (r1 === r2 && t1 > t2)) {
-        map.set(key, { ...existing, ...s, dh: normDh, area: normSec });
+        map.set(key, {
+          ...existing,
+          ...s,
+          dh: normDh,
+          area: normSec,
+          subArea: s.subArea || existing.subArea || ''
+        });
+      } else if (!existing.subArea && s.subArea) {
+        map.set(key, { ...existing, subArea: s.subArea });
       }
     }
   });
@@ -2564,13 +2619,16 @@ function buildIsoFromLocalDateAndTime(dateStr, timeStr) {
 // Base principal de spools
 let spoolDb = spoolLoadAll().filter(it => !spoolIsStaleValveChillerGarbage(it));
 spoolLastSavedSnapshot = spoolDb.map(it => ({ ...it }));
-// Hidrata também do IndexedDB (onde os spools dos Chillers ficam salvos sem limite de 5MB)
-spoolChillersIdbPromise = spoolLoadChillersFromIdb().then(idbChillers => {
+// Hidrata também do IndexedDB (onde spools principais e de Chillers ficam salvos sem limite de 5MB)
+spoolChillersIdbPromise = Promise.all([spoolLoadMainFromIdb(), spoolLoadChillersFromIdb()]).then(([idbMain, idbChillers]) => {
   spoolChillersIdbReady = true;
-  const cleanIdb = (Array.isArray(idbChillers) ? idbChillers : []).filter(it => !spoolIsStaleValveChillerGarbage(it));
-  if (!cleanIdb.length) return;
+  const combinedIdb = [
+    ...(Array.isArray(idbMain) ? idbMain : []),
+    ...(Array.isArray(idbChillers) ? idbChillers : [])
+  ].filter(it => !spoolIsStaleValveChillerGarbage(it));
+  if (!combinedIdb.length) return;
   spoolDb = spoolDeduplicateList(spoolMergeRecordCollections(
-    cleanIdb,
+    combinedIdb,
     spoolDb,
     { includeLocalOnly: true, deletedRecords: spoolDeletedState.spools }
   ));
@@ -2796,13 +2854,16 @@ function spoolMatchesTagToken(spool, rawToken) {
   if (!token) return false;
 
   const number = spoolNormalizeTagSearchValue(spool?.number);
+  const baseNumber = typeof spoolBaseTagCode === 'function'
+    ? spoolNormalizeTagSearchValue(spoolBaseTagCode(spool?.number))
+    : number;
   const part = spoolNormalizeTagSearchValue(spool?.part || spool?.seq);
   const display = spoolNormalizeTagSearchValue(spoolDisplayNumber(spool));
   const numberWithPart = [number, part].filter(Boolean).join(' ');
 
   // In list mode tags are exact. This prevents "1104" from also returning
-  // "11040", while a tag without a part still returns all of its parts.
-  return token === number || token === display || token === numberWithPart;
+  // "11040", while a tag without a part still returns all of its parts and #N instances.
+  return token === number || token === baseNumber || token === display || token === numberWithPart;
 }
 
 function spoolGetTagSearchSummary(list, rawTerm = spoolSearchTerm) {
@@ -3674,6 +3735,10 @@ function spoolBuildSupportSectorSummary(items, availableSectors) {
   let totalFixed = 0;
   let totalMovable = 0;
   let totalInstalled = 0;
+  let totalPending = 0;
+  let totalReceived = 0;
+  let totalRejected = 0;
+  let totalReturned = 0;
 
   items.forEach(item => {
     const secId = item.area || 'cobertura';
@@ -3702,10 +3767,10 @@ function spoolBuildSupportSectorSummary(items, availableSectors) {
     if (isMovable) { sec.movable += 1; totalMovable += 1; }
     else { sec.fixed += 1; totalFixed += 1; }
     if (st === 'installed') { sec.installed += 1; totalInstalled += 1; }
-    else if (st === 'received') sec.received += 1;
-    else if (st === 'rejected') sec.rejected += 1;
-    else if (st === 'returned') sec.returned += 1;
-    else sec.pending += 1;
+    else if (st === 'received') { sec.received += 1; totalReceived += 1; }
+    else if (st === 'rejected') { sec.rejected += 1; totalRejected += 1; }
+    else if (st === 'returned') { sec.returned += 1; totalReturned += 1; }
+    else { sec.pending += 1; totalPending += 1; }
 
     if (!sec.typeMap.has(code)) {
       sec.typeMap.set(code, {
@@ -3724,13 +3789,19 @@ function spoolBuildSupportSectorSummary(items, availableSectors) {
 
     if (!globalTypeMap.has(code)) {
       globalTypeMap.set(code, {
-        code, total: 0, fixed: 0, movable: 0, installed: 0, bySector: new Map()
+        code, total: 0, fixed: 0, movable: 0,
+        installed: 0, received: 0, pending: 0, rejected: 0, returned: 0,
+        bySector: new Map()
       });
     }
     const gType = globalTypeMap.get(code);
     gType.total += 1;
     if (isMovable) gType.movable += 1; else gType.fixed += 1;
     if (st === 'installed') gType.installed += 1;
+    else if (st === 'received') gType.received += 1;
+    else if (st === 'rejected') gType.rejected += 1;
+    else if (st === 'returned') gType.returned += 1;
+    else gType.pending += 1;
     gType.bySector.set(secId, (gType.bySector.get(secId) || 0) + 1);
   });
 
@@ -3758,13 +3829,29 @@ function spoolBuildSupportSectorSummary(items, availableSectors) {
       sectorCount: sectors.length,
       fixed: totalFixed,
       movable: totalMovable,
-      installed: totalInstalled
+      installed: totalInstalled,
+      pending: totalPending,
+      received: totalReceived,
+      rejected: totalRejected,
+      returned: totalReturned
     }
   };
 }
 
 function spoolRenderSupportSectorSummary(byDh, availableSectors) {
-  const summary = spoolBuildSupportSectorSummary(byDh, availableSectors);
+  const statusFilter = spoolAuxStatusFilter || 'all';
+  const statusMeta = statusFilter !== 'all' ? spoolAssetStatusMeta(statusFilter, 'support') : null;
+  const summaryItems = statusFilter === 'all'
+    ? byDh
+    : byDh.filter(item => (item.status || 'not-started') === statusFilter);
+
+  const sectorAllTotals = new Map();
+  byDh.forEach(item => {
+    const secId = item.area || 'cobertura';
+    sectorAllTotals.set(secId, (sectorAllTotals.get(secId) || 0) + 1);
+  });
+
+  const summary = spoolBuildSupportSectorSummary(summaryItems, availableSectors);
   const { sectors, allTypes, totals } = summary;
   const dhLabel = spoolActiveDh === 'ALL' ? 'Todos os DHs' : normalizeDh(spoolActiveDh);
   const visibleSectors = spoolActiveSector === 'all'
@@ -3773,7 +3860,10 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
 
   const renderSectorCard = (sec, isSingle) => {
     const isActiveSector = spoolActiveSector === sec.id;
-    const pct = sec.total ? Math.round((sec.installed / sec.total) * 100) : 0;
+    const secAllTotal = sectorAllTotals.get(sec.id) || sec.total;
+    const pct = statusMeta
+      ? (secAllTotal ? Math.round((sec.total / secAllTotal) * 100) : 0)
+      : (sec.total ? Math.round((sec.installed / sec.total) * 100) : 0);
     return `
       <div class="spool-sup-sector-card ${isActiveSector ? 'active' : ''} ${isSingle ? 'single' : ''}">
         <div class="spool-sup-sector-card-head">
@@ -3787,18 +3877,22 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
           <div class="spool-sup-sector-substats">
             <span title="Suportes Fixos">🔒 ${sec.fixed}</span>
             ${sec.movable > 0 ? `<span title="Suportes Móveis">↔️ ${sec.movable}</span>` : ''}
-            <span title="Instalados neste setor" class="spool-sup-inst-tag">🟢 ${sec.installed}/${sec.total} (${pct}%)</span>
+            ${statusMeta
+        ? `<span title="${esc(statusMeta.label)} neste setor" class="spool-sup-inst-tag" style="color:${statusMeta.color};background:${statusMeta.bg};border:1px solid ${statusMeta.border};">${statusMeta.icon} ${sec.total}/${secAllTotal} (${pct}%)</span>`
+        : `<span title="Instalados neste setor" class="spool-sup-inst-tag">🟢 ${sec.installed}/${sec.total} (${pct}%)</span>`}
           </div>
         </div>
         <div class="spool-sup-type-list">
           ${sec.types.map(t => {
-      const isChipActive = spoolActiveSector === sec.id && spoolAuxTypeFilter === t.code;
-      const isCodeActive = spoolActiveSector === 'all' && spoolAuxTypeFilter === t.code;
-      const classLabel = t.fixed && t.movable
-        ? `Fixo: ${t.fixed} · Móvel: ${t.movable}`
-        : (t.movable ? `Móvel (${t.movable})` : `Fixo (${t.fixed})`);
-      const tip = `${t.code} em ${sec.name} — ${t.total} un. (${classLabel}) · Pendente: ${t.pending} · Recebido: ${t.received} · Instalado: ${t.installed}`;
-      return `
+          const isChipActive = spoolActiveSector === sec.id && spoolAuxTypeFilter === t.code;
+          const isCodeActive = spoolActiveSector === 'all' && spoolAuxTypeFilter === t.code;
+          const classLabel = t.fixed && t.movable
+            ? `Fixo: ${t.fixed} · Móvel: ${t.movable}`
+            : (t.movable ? `Móvel (${t.movable})` : `Fixo (${t.fixed})`);
+          const tip = statusMeta
+            ? `${t.code} em ${sec.name} — ${t.total} un. com status ${statusMeta.label} (${classLabel})`
+            : `${t.code} em ${sec.name} — ${t.total} un. (${classLabel}) · Pendente: ${t.pending} · Recebido: ${t.received} · Instalado: ${t.installed}`;
+          return `
               <button type="button"
                 class="spool-sup-type-chip ${isChipActive || isCodeActive ? 'active' : ''} ${t.movable && !t.fixed ? 'is-movable' : ''}"
                 onclick="spoolSelectAuxSectorAndType('${esc(sec.id)}','${esc(t.code)}')"
@@ -3806,10 +3900,10 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
                 <span class="spool-sup-type-code">${esc(t.code)}</span>
                 ${t.movable > 0 ? `<span class="spool-sup-type-mov" aria-label="Móvel">${t.fixed > 0 ? '🔒↔️' : '↔️'}</span>` : ''}
                 <strong class="spool-sup-type-qty">${t.total}</strong>
-                ${t.installed > 0 ? `<span class="spool-sup-type-done">${t.installed}✓</span>` : ''}
+                ${!statusMeta && t.installed > 0 ? `<span class="spool-sup-type-done">${t.installed}✓</span>` : ''}
               </button>
             `;
-    }).join('')}
+        }).join('')}
         </div>
       </div>
     `;
@@ -3829,8 +3923,8 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
                 </button>
               </th>
             `).join('')}
-            <th class="num-col total-col">TOTAL</th>
-            <th class="num-col">INSTAL.</th>
+            <th class="num-col total-col">${statusMeta ? `TOTAL (${esc(statusMeta.label.toUpperCase())})` : 'TOTAL'}</th>
+            ${statusMeta ? '' : '<th class="num-col">PEND.</th><th class="num-col">INSTAL.</th>'}
           </tr>
         </thead>
         <tbody>
@@ -3854,29 +3948,34 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
       return `
                     <td class="num-col ${spoolActiveSector === sec.id ? 'active-sec-col' : ''}">
                       ${q > 0
-          ? `<button type="button" class="spool-sup-matrix-cell-btn ${isActiveCell ? 'active' : ''}" onclick="spoolSelectAuxSectorAndType('${esc(sec.id)}','${esc(t.code)}')" title="Ver ${q} un. de ${esc(t.code)} em ${esc(sec.name)}">${q}</button>`
+          ? `<button type="button" class="spool-sup-matrix-cell-btn ${isActiveCell ? 'active' : ''}" onclick="spoolSelectAuxSectorAndType('${esc(sec.id)}','${esc(t.code)}')" title="Ver ${q} un. de ${esc(t.code)} em ${esc(sec.name)}${statusMeta ? ` (${esc(statusMeta.label)})` : ''}">${q}</button>`
           : '<span class="spool-sup-matrix-zero">—</span>'}
                     </td>
                   `;
     }).join('')}
                 <td class="num-col total-col"><strong>${t.total}</strong></td>
-                <td class="num-col">${t.installed > 0 ? `<span class="spool-sup-inst-tag">${t.installed}/${t.total}</span>` : `<span class="spool-sup-matrix-zero">0</span>`}</td>
+                ${statusMeta ? '' : `
+                  <td class="num-col">${t.pending > 0 ? `<strong>${t.pending}</strong>` : '<span class="spool-sup-matrix-zero">0</span>'}</td>
+                  <td class="num-col">${t.installed > 0 ? `<span class="spool-sup-inst-tag">${t.installed}/${t.total}</span>` : '<span class="spool-sup-matrix-zero">0</span>'}</td>
+                `}
               </tr>
             `;
   }).join('')}
         </tbody>
         <tfoot>
           <tr>
-            <th class="sticky-col">TOTAL POR SETOR (${allTypes.length} tipos)</th>
+            <th class="sticky-col">TOTAL POR SETOR (${allTypes.length} ${allTypes.length === 1 ? 'tipo' : 'tipos'})</th>
             <th>🔒 ${totals.fixed}${totals.movable ? ` · ↔️ ${totals.movable}` : ''}</th>
             ${sectors.map(sec => `<th class="num-col ${spoolActiveSector === sec.id ? 'active-sec-col' : ''}">${sec.total}</th>`).join('')}
             <th class="num-col total-col">${totals.total}</th>
-            <th class="num-col">${totals.installed}</th>
+            ${statusMeta ? '' : `<th class="num-col">${totals.pending}</th><th class="num-col">${totals.installed}</th>`}
           </tr>
         </tfoot>
       </table>
     </div>
   `;
+
+  const statusPct = byDh.length ? Math.round((totals.total / byDh.length) * 100) : 0;
 
   return `
     <section class="panel spool-sup-summary-panel" aria-label="Resumo de tipos de suportes por setor">
@@ -3884,12 +3983,14 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
         <div class="spool-sup-summary-title-wrap">
           <div class="spool-sup-summary-title-row">
             <strong>📊 Tipos de Suportes e Quantidades por Setor</strong>
-            <span class="spool-sup-summary-badge">${esc(dhLabel)} · ${totals.total} suportes · ${totals.sectorCount} ${totals.sectorCount === 1 ? 'setor' : 'setores'} · ${totals.distinctTypes} tipos</span>
+            <span class="spool-sup-summary-badge">${esc(dhLabel)}${statusMeta ? ` · ${statusMeta.icon} ${esc(statusMeta.label)}` : ''} · ${totals.total} ${totals.total === 1 ? 'suporte' : 'suportes'} · ${totals.sectorCount} ${totals.sectorCount === 1 ? 'setor' : 'setores'} · ${totals.distinctTypes} ${totals.distinctTypes === 1 ? 'tipo' : 'tipos'}</span>
           </div>
           <div class="spool-sup-summary-pills">
             <span>🔒 Fixo: <strong>${totals.fixed}</strong></span>
             <span>↔️ Móvel: <strong>${totals.movable}</strong></span>
-            <span>🟢 Instalados: <strong>${totals.installed}/${totals.total}</strong></span>
+            ${statusMeta
+      ? `<span style="color:${statusMeta.color};font-weight:700;">${statusMeta.icon} ${esc(statusMeta.label)}: <strong>${totals.total}/${byDh.length}</strong> (${statusPct}%)</span>`
+      : `<span>⚪ Pendentes: <strong>${totals.pending}</strong></span><span>🟢 Instalados: <strong>${totals.installed}/${totals.total}</strong></span>`}
             <span class="spool-sup-summary-hint">Clique em qualquer código ou setor para filtrar a lista abaixo.</span>
           </div>
         </div>
@@ -3912,7 +4013,11 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
 
       ${spoolSupSummaryOpen ? `
         <div class="spool-sup-summary-body">
-          ${spoolSupSummaryMode === 'matrix' ? renderMatrix() : `
+          ${totals.total === 0 ? `
+            <div style="padding:18px;text-align:center;color:#64748b;font-size:13px;font-weight:600;">
+              Nenhum suporte encontrado${statusMeta ? ` com status "${esc(statusMeta.label)}"` : ''} neste filtro.
+            </div>
+          ` : (spoolSupSummaryMode === 'matrix' ? renderMatrix() : `
             ${sectors.length > 1 ? `
               <div class="spool-sup-sector-strip" aria-label="Atalho de setores">
                 <button type="button" class="spool-sup-strip-btn ${spoolActiveSector === 'all' ? 'active' : ''}" onclick="spoolSetAuxSector('all')">
@@ -3920,7 +4025,7 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
                 </button>
                 ${sectors.map(sec => `
                   <button type="button" class="spool-sup-strip-btn ${spoolActiveSector === sec.id ? 'active' : ''}" onclick="spoolSetAuxSector('${esc(sec.id)}')">
-                    ${sec.icon} ${esc(sec.name)} <strong>${sec.total}</strong> <small>(${sec.types.length} tipos)</small>
+                    ${sec.icon} ${esc(sec.name)} <strong>${sec.total}</strong> <small>(${sec.types.length} ${sec.types.length === 1 ? 'tipo' : 'tipos'})</small>
                   </button>
                 `).join('')}
               </div>
@@ -3928,7 +4033,7 @@ function spoolRenderSupportSectorSummary(byDh, availableSectors) {
             <div class="spool-sup-sector-grid ${visibleSectors.length === 1 ? 'single-col' : ''}">
               ${visibleSectors.map(sec => renderSectorCard(sec, visibleSectors.length === 1)).join('')}
             </div>
-          `}
+          `)}
         </div>
       ` : ''}
     </section>
@@ -3974,10 +4079,16 @@ function spoolSelectAuxSectorAndType(sectorId, code) {
 
 function spoolExportSupportSummaryExcel() {
   const byDh = spoolSupportDb.filter(item => spoolActiveDh === 'ALL' || normalizeDh(item.dh) === normalizeDh(spoolActiveDh));
-  if (!byDh.length) return toast('Não há suportes para exportar neste filtro.', true);
-  const availableSectors = spoolGetAvailableSectors(byDh);
-  const summary = spoolBuildSupportSectorSummary(byDh, availableSectors);
+  const statusFilter = spoolAuxStatusFilter || 'all';
+  const statusMeta = statusFilter !== 'all' ? spoolAssetStatusMeta(statusFilter, 'support') : null;
+  const exportItems = statusFilter === 'all'
+    ? byDh
+    : byDh.filter(item => (item.status || 'not-started') === statusFilter);
+  if (!exportItems.length) return toast('Não há suportes para exportar neste filtro.', true);
+  const availableSectors = spoolGetAvailableSectors(exportItems);
+  const summary = spoolBuildSupportSectorSummary(exportItems, availableSectors);
   const dhSlug = spoolActiveDh === 'ALL' ? 'Todos_DHs' : normalizeDh(spoolActiveDh).replace(/\s+/g, '_');
+  const statusSlug = statusMeta ? `_${statusMeta.label.replace(/\s+/g, '_')}` : '';
 
   const detailRows = [['Setor', 'Código (Tipo)', 'Classificação', 'Total', 'Fixo', 'Móvel', 'Pendente', 'Recebido', 'Instalado', 'Reprovado', 'Devolvido']];
   summary.sectors.forEach(sec => {
@@ -3987,25 +4098,21 @@ function spoolExportSupportSummaryExcel() {
     });
   });
 
-  const matrixHeader = ['Código (Tipo)', 'Classificação', ...summary.sectors.map(s => s.name), 'TOTAL', 'Instalados'];
+  const matrixHeader = statusMeta
+    ? ['Código (Tipo)', 'Classificação', ...summary.sectors.map(s => s.name), `TOTAL (${statusMeta.label})`]
+    : ['Código (Tipo)', 'Classificação', ...summary.sectors.map(s => s.name), 'TOTAL', 'Pendentes', 'Instalados'];
   const matrixRows = [matrixHeader];
   summary.allTypes.forEach(t => {
     const cls = t.fixed && t.movable ? 'Fixo / Móvel' : (t.movable ? 'Móvel' : 'Fixo');
-    matrixRows.push([
-      t.code,
-      cls,
-      ...summary.sectors.map(sec => t.bySector.get(sec.id) || 0),
-      t.total,
-      t.installed
-    ]);
+    matrixRows.push(statusMeta
+      ? [t.code, cls, ...summary.sectors.map(sec => t.bySector.get(sec.id) || 0), t.total]
+      : [t.code, cls, ...summary.sectors.map(sec => t.bySector.get(sec.id) || 0), t.total, t.pending, t.installed]
+    );
   });
-  matrixRows.push([
-    'TOTAL POR SETOR',
-    `Fixo: ${summary.totals.fixed} / Móvel: ${summary.totals.movable}`,
-    ...summary.sectors.map(sec => sec.total),
-    summary.totals.total,
-    summary.totals.installed
-  ]);
+  matrixRows.push(statusMeta
+    ? ['TOTAL POR SETOR', `Fixo: ${summary.totals.fixed} / Móvel: ${summary.totals.movable}`, ...summary.sectors.map(sec => sec.total), summary.totals.total]
+    : ['TOTAL POR SETOR', `Fixo: ${summary.totals.fixed} / Móvel: ${summary.totals.movable}`, ...summary.sectors.map(sec => sec.total), summary.totals.total, summary.totals.pending, summary.totals.installed]
+  );
 
   if (typeof XLSX !== 'undefined') {
     const wb = XLSX.utils.book_new();
@@ -4013,15 +4120,15 @@ function spoolExportSupportSummaryExcel() {
     const wsMatrix = XLSX.utils.aoa_to_sheet(matrixRows);
     XLSX.utils.book_append_sheet(wb, wsDetail, 'Tipos_por_Setor');
     XLSX.utils.book_append_sheet(wb, wsMatrix, 'Matriz_Setores');
-    XLSX.writeFile(wb, `Suportes_Tipos_por_Setor_${dhSlug}.xlsx`);
-    toast(`📥 Planilha exportada: ${summary.totals.total} suportes em ${summary.totals.sectorCount} setor(es).`);
+    XLSX.writeFile(wb, `Suportes_Tipos_por_Setor_${dhSlug}${statusSlug}.xlsx`);
+    toast(`📥 Planilha exportada: ${summary.totals.total} suportes${statusMeta ? ` (${statusMeta.label})` : ''} em ${summary.totals.sectorCount} setor(es).`);
   } else {
     const csv = detailRows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';')).join('\n');
     const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Suportes_Tipos_por_Setor_${dhSlug}.csv`;
+    a.download = `Suportes_Tipos_por_Setor_${dhSlug}${statusSlug}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     toast('📥 CSV de tipos por setor exportado.');
@@ -4471,6 +4578,7 @@ function renderSpools() {
           <strong style="font-size:15px;color:#0f172a;">📐 Projetos Hidráulicos · Vista 2D Fiel ao Projeto & Cadernos</strong>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="button compact" onclick="spoolOpenQuickReceiveModal()" style="background:#f59e0b;color:#ffffff;font-weight:800;border:none;" title="Conferência matinal rápida: receba spools por TAG e quantidade sem sair desta tela">📥 Recebimento Rápido</button>
           <span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} Online (${spoolDb.length} spools)</span>
           <button id="spoolForceSyncButton" class="button button-outline compact" onclick="spoolForceSyncNow()" title="Sincronizar spools com Supabase">🔄 Atualizar</button>
         </div>
@@ -4609,6 +4717,7 @@ function renderSpools() {
     'Um único controle para os mesmos setores, subáreas e Data Halls. Use o filtro de tipo para alternar a lista.',
     'MÓDULO DE REFRIGERAÇÃO & TUBULAÇÃO',
     `<span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} Online (${spoolDb.length} spools)</span>
+       <button type="button" class="button" onclick="spoolOpenQuickReceiveModal()" style="background:#f59e0b; color:#ffffff; font-weight:800; border:none;" title="Conferência matinal rápida: receba spools por TAG, quantidade e local de descarga">📥 Recebimento Rápido</button>
        <button id="spoolForceSyncButton" class="button button-outline" onclick="spoolForceSyncNow()" title="Buscar agora as alterações feitas no tablet ou em outro computador">🔄 Atualizar agora</button>
        <button class="button ${spoolSafeTapMode ? 'button-green' : 'button-outline'}" onclick="spoolToggleSafeTapMode()" title="${spoolSafeTapMode ? 'Modo Seguro ATIVO: toque abre menu de ações deliberadas' : 'Modo Rápido: toque alterna status diretamente'}" style="font-size:12px;">${spoolSafeTapMode ? '🛡️ Modo Seguro' : '⚡ Modo Rápido'}</button>
        <button class="button ${spoolMultiSelectMode ? 'button-green' : 'button-outline'}" onclick="spoolToggleMultiSelectMode()" title="Selecionar vários spools e alterar status em lote" style="font-size:12px;">${spoolMultiSelectMode ? '☑️ Seleção Ativa' : '☑️ Selecionar Vários'}</button>
@@ -6080,6 +6189,7 @@ function spoolSetItemStatus(spoolId, newStatus) {
   const item = spoolDb.find(s => s.id === spoolId);
   if (!item) return;
 
+  const prevStatus = item.status || 'not-started';
   const today = getLocalDateStr();
   const now = new Date().toISOString();
 
@@ -6094,11 +6204,26 @@ function spoolSetItemStatus(spoolId, newStatus) {
     item.returnedReason = '';
   }
   if (newStatus === 'installed') {
-    // Se não tinha data de recebimento, ou se foi recebido hoje, garante horário idêntico
-    if (!item.receivedDate || item.receivedDate === today) {
+    let consumedDonor = null;
+    if (prevStatus === 'not-started') {
+      consumedDonor = spoolConsumePoolReceivedOnInstall(item, now);
+    }
+    if (consumedDonor) {
+      item.receivedDate = consumedDonor.receivedDate || today;
+      item.receivedAt = consumedDonor.receivedAt || now;
+      item.receivedBy = consumedDonor.receivedBy || user;
+      if (consumedDonor.receivedLocation && !item.receivedLocation) {
+        item.receivedLocation = consumedDonor.receivedLocation;
+      }
+      item.receivedPool = false;
+    } else if (!item.receivedDate || item.receivedDate === today) {
+      // Se não tinha data de recebimento, ou se foi recebido hoje, garante horário idêntico
       item.receivedDate = today;
       item.receivedAt = now;
       item.receivedBy = item.receivedBy || user;
+      item.receivedPool = false;
+    } else {
+      item.receivedPool = false;
     }
     item.installedDate = today;
     item.installedAt = now;
@@ -6107,7 +6232,9 @@ function spoolSetItemStatus(spoolId, newStatus) {
     item.rejectedAt = '';
     item.rejectedBy = '';
     item.rejectedReason = '';
-    toast(`🟢 Spool ${item.number} marcado como INSTALADO às ${formatSpoolTime(now)}!`);
+    toast(consumedDonor
+      ? `🟢 Spool ${item.number} INSTALADO às ${formatSpoolTime(now)} (baixa automática de 1 un. do estoque recebido)!`
+      : `🟢 Spool ${item.number} marcado como INSTALADO às ${formatSpoolTime(now)}!`);
   } else if (newStatus === 'received') {
     item.receivedDate = today;
     item.receivedAt = now;
@@ -6136,6 +6263,8 @@ function spoolSetItemStatus(spoolId, newStatus) {
     item.receivedDate = '';
     item.receivedAt = '';
     item.receivedBy = '';
+    item.receivedLocation = '';
+    item.receivedPool = false;
     item.rejectedDate = '';
     item.rejectedAt = '';
     item.rejectedBy = '';
@@ -9846,6 +9975,441 @@ async function spoolEnsureProjectSupportsLoaded() {
   }
 }
 
+/* ==========================================================================
+   RECEBIMENTO RÁPIDO POR TAG / QUANTIDADE (CONFERÊNCIA MATINAL)
+   Permite dar entrada por saldo de TAG repetida sem precisar clicar um por um,
+   registrando o canto/local de descarga e dando baixa automática na montagem.
+   ========================================================================== */
+
+function spoolBaseTagCode(rawNumber) {
+  let txt = String(rawNumber || '').trim().toUpperCase();
+  if (!txt) return '';
+  txt = txt.replace(/\s*-\s*CH-\d+-[\d.]+-\d+$/i, '').trim();
+  txt = txt.replace(/\s*#\d+$/i, '').trim();
+  return txt;
+}
+
+function spoolConsumePoolReceivedOnInstall(targetItem, nowIso = new Date().toISOString()) {
+  if (!targetItem || !Array.isArray(spoolDb)) return null;
+  const targetBase = spoolBaseTagCode(targetItem.number);
+  if (!targetBase) return null;
+  const targetDh = normalizeDh(targetItem.dh);
+  const targetArea = normalizeSector(targetItem.area || targetItem.sectorName || '');
+
+  const candidates = spoolDb.filter(s =>
+    s && s !== targetItem && s.status === 'received'
+    && spoolBaseTagCode(s.number) === targetBase
+    && normalizeDh(s.dh) === targetDh
+  );
+  if (!candidates.length) return null;
+
+  // Prioriza: 1) marcados via Recebimento Rápido (receivedPool), 2) mesmo setor, 3) mais recente
+  candidates.sort((a, b) => {
+    const pDiff = (b.receivedPool ? 1 : 0) - (a.receivedPool ? 1 : 0);
+    if (pDiff !== 0) return pDiff;
+    const aSameArea = normalizeSector(a.area || a.sectorName || '') === targetArea ? 1 : 0;
+    const bSameArea = normalizeSector(b.area || b.sectorName || '') === targetArea ? 1 : 0;
+    if (bSameArea !== aSameArea) return bSameArea - aSameArea;
+    return String(b.receivedAt || b.updatedAt || '').localeCompare(String(a.receivedAt || a.updatedAt || ''));
+  });
+
+  const donor = candidates[0];
+  const snapshot = {
+    receivedDate: donor.receivedDate || '',
+    receivedAt: donor.receivedAt || '',
+    receivedBy: donor.receivedBy || '',
+    receivedLocation: donor.receivedLocation || ''
+  };
+
+  donor.status = 'not-started';
+  donor.receivedDate = '';
+  donor.receivedAt = '';
+  donor.receivedBy = '';
+  donor.receivedLocation = '';
+  donor.receivedPool = false;
+  donor.statusResetAt = nowIso;
+  donor.updatedAt = nowIso;
+
+  return snapshot;
+}
+
+let spoolQuickReceiveState = {
+  search: '',
+  dh: 'ALL',
+  sector: 'all',
+  date: '',
+  location: '',
+  onlyPending: true,
+  sessionLog: []
+};
+
+function spoolQuickReceiveBuildGroups() {
+  const dhFilter = spoolQuickReceiveState.dh || 'ALL';
+  const sectorFilter = spoolQuickReceiveState.sector || 'all';
+  const map = new Map();
+
+  spoolDb.forEach(s => {
+    if (!s || !s.number) return;
+    const dh = normalizeDh(s.dh);
+    if (dhFilter !== 'ALL' && dh !== normalizeDh(dhFilter)) return;
+    const secId = normalizeSector(s.area || s.sectorName || '');
+    if (sectorFilter !== 'all' && secId !== sectorFilter) return;
+
+    const baseTag = spoolBaseTagCode(s.number);
+    if (!baseTag) return;
+    const key = `${dh}||${secId}||${baseTag}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        key,
+        baseTag,
+        dh,
+        sectorId: secId,
+        sectorName: spoolSectorDisplayName(s) || secId || '—',
+        diameter: s.diameter || '',
+        lengthMeters: spoolLengthMeters(s),
+        items: [],
+        total: 0,
+        pending: 0,
+        inYard: 0,
+        installed: 0,
+        rejected: 0,
+        returned: 0,
+        locations: new Set()
+      });
+    }
+    const g = map.get(key);
+    g.items.push(s);
+    g.total += 1;
+    if (!g.diameter && s.diameter) g.diameter = s.diameter;
+    if (g.lengthMeters === null) g.lengthMeters = spoolLengthMeters(s);
+    if (s.receivedLocation) g.locations.add(s.receivedLocation);
+
+    const st = s.status || 'not-started';
+    if (st === 'installed') g.installed += 1;
+    else if (st === 'received') g.inYard += 1;
+    else if (st === 'rejected') g.rejected += 1;
+    else if (st === 'returned') g.returned += 1;
+    else g.pending += 1;
+  });
+
+  const groups = Array.from(map.values()).map(g => ({
+    ...g,
+    receivedTotal: g.inYard + g.installed,
+    missing: Math.max(0, g.total - (g.inYard + g.installed)),
+    locationList: Array.from(g.locations)
+  }));
+
+  groups.sort((a, b) => a.baseTag.localeCompare(b.baseTag, 'pt-BR', { numeric: true }));
+  return groups;
+}
+
+function spoolQuickReceiveFilteredGroups() {
+  const allGroups = spoolQuickReceiveBuildGroups();
+  const rawQuery = String(spoolQuickReceiveState.search || '').trim();
+  const tokens = rawQuery
+    ? rawQuery.split(/[\s,;\n]+/).map(t => t.trim().toUpperCase()).filter(Boolean)
+    : [];
+
+  return allGroups.filter(g => {
+    if (spoolQuickReceiveState.onlyPending && !tokens.length && g.missing === 0) return false;
+    if (!tokens.length) return true;
+    return tokens.some(tok =>
+      g.baseTag.includes(tok)
+      || g.sectorName.toUpperCase().includes(tok)
+      || g.dh.toUpperCase().includes(tok)
+      || g.locationList.some(l => l.toUpperCase().includes(tok))
+    );
+  });
+}
+
+function spoolOpenQuickReceiveModal(initialTag = '') {
+  spoolNormalizeSpoolsInPlace();
+  const today = getLocalDateStr();
+  spoolQuickReceiveState.date = spoolQuickReceiveState.date || today;
+  spoolQuickReceiveState.dh = 'ALL';
+  spoolQuickReceiveState.sector = 'all';
+  spoolQuickReceiveState.location = '';
+  spoolQuickReceiveState.search = initialTag ? spoolBaseTagCode(initialTag) : '';
+  spoolQuickReceiveState.onlyPending = !initialTag;
+
+  modal(`
+    <div class="spool-qr-modal">
+      ${modalHead('📥 Recebimento Rápido por TAG (Conferência Matinal)', 'Lance a quantidade recebida de cada TAG sem precisar clicar peça por peça. O Projeto 2D mostra o saldo (recebidos/total) automaticamente.')}
+      <div class="modal-body spool-qr-body">
+        <div class="spool-qr-controls" style="grid-template-columns: minmax(160px, 220px);">
+          <label class="spool-qr-field">
+            <span>📅 Data</span>
+            <input type="date" id="spoolQrDate" value="${esc(spoolQuickReceiveState.date)}" onchange="spoolQuickReceiveUpdateField('date', this.value)" />
+          </label>
+        </div>
+
+        <div class="spool-qr-search-row">
+          <div class="spool-qr-search-wrap">
+            <input type="search" id="spoolQrSearch" placeholder="🔍 Digite a TAG (ex.: 1479) ou cole várias (1479, 1502, 1610)..." value="${esc(spoolQuickReceiveState.search)}" oninput="spoolQuickReceiveUpdateField('search', this.value)" autocomplete="off" />
+          </div>
+          <label class="spool-qr-check">
+            <input type="checkbox" id="spoolQrOnlyPending" ${spoolQuickReceiveState.onlyPending ? 'checked' : ''} onchange="spoolQuickReceiveUpdateField('onlyPending', this.checked)" />
+            <span>Só faltantes</span>
+          </label>
+        </div>
+
+        <div id="spoolQrSessionBar" class="spool-qr-session-bar"></div>
+        <div id="spoolQrList" class="spool-qr-list"></div>
+      </div>
+      <div class="modal-footer" style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+        <button type="button" class="button button-green compact" onclick="spoolQuickReceiveCopySummary()" title="Copiar resumo desta conferência para WhatsApp">📋 Copiar Resumo WhatsApp</button>
+        <button type="button" class="button button-dark compact" onclick="closeModal()">Concluir</button>
+      </div>
+    </div>
+  `);
+
+  spoolQuickReceiveRenderList();
+  setTimeout(() => {
+    const input = document.getElementById('spoolQrSearch');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, 60);
+}
+
+function spoolQuickReceiveUpdateField(field, value) {
+  spoolQuickReceiveState[field] = value;
+  if (field === 'search' || field === 'dh' || field === 'sector' || field === 'onlyPending') {
+    spoolQuickReceiveRenderList();
+  }
+}
+
+function spoolQuickReceiveApply(groupKey, delta) {
+  const amount = parseInt(delta, 10);
+  if (!Number.isFinite(amount) || amount === 0) return;
+
+  const groups = spoolQuickReceiveBuildGroups();
+  const group = groups.find(g => g.key === groupKey);
+  if (!group) return;
+
+  const targetDate = spoolQuickReceiveState.date || getLocalDateStr();
+  const now = new Date().toISOString();
+  const user = (window.currentUser?.name) || 'Pedro Alves';
+  const loc = String(spoolQuickReceiveState.location || '').trim();
+  const isRepeated = group.total > 1;
+  let changed = 0;
+  let metersChanged = 0;
+
+  if (amount > 0) {
+    const pendings = group.items
+      .filter(s => (s.status || 'not-started') === 'not-started')
+      .sort((a, b) => {
+        const pa = String(a.part || a.seq || '').match(/(\d+)/);
+        const pb = String(b.part || b.seq || '').match(/(\d+)/);
+        if (pa && pb) return parseInt(pa[1], 10) - parseInt(pb[1], 10);
+        return String(a.id || '').localeCompare(String(b.id || ''));
+      });
+    const toMark = pendings.slice(0, amount);
+    if (!toMark.length) {
+      toast(`TAG ${group.baseTag} já está 100% recebida (${group.receivedTotal}/${group.total})!`);
+      return;
+    }
+    toMark.forEach(item => {
+      item.status = 'received';
+      item.receivedDate = targetDate;
+      item.receivedAt = now;
+      item.receivedBy = user;
+      if (loc) item.receivedLocation = loc;
+      item.receivedPool = isRepeated;
+      item.statusResetAt = '';
+      item.updatedAt = now;
+      changed += 1;
+      metersChanged += (spoolLengthMeters(item) || 0);
+      spoolLogDailyAction(item.number, item.area, 'received', targetDate);
+    });
+  } else {
+    const removeCount = Math.abs(amount);
+    const inYard = group.items
+      .filter(s => s.status === 'received')
+      .sort((a, b) => String(b.receivedAt || b.updatedAt || '').localeCompare(String(a.receivedAt || a.updatedAt || '')));
+    const toUndo = inYard.slice(0, removeCount);
+    if (!toUndo.length) {
+      toast(`Não há tubos recebidos no pátio para estornar na TAG ${group.baseTag}.`, true);
+      return;
+    }
+    toUndo.forEach(item => {
+      item.status = 'not-started';
+      item.receivedDate = '';
+      item.receivedAt = '';
+      item.receivedBy = '';
+      item.receivedLocation = '';
+      item.receivedPool = false;
+      item.statusResetAt = now;
+      item.updatedAt = now;
+      changed -= 1;
+      metersChanged -= (spoolLengthMeters(item) || 0);
+    });
+  }
+
+  spoolQuickReceiveState.sessionLog.unshift({
+    baseTag: group.baseTag,
+    dh: group.dh,
+    sectorName: group.sectorName,
+    delta: changed,
+    meters: metersChanged,
+    location: loc,
+    afterReceived: group.receivedTotal + changed,
+    total: group.total,
+    at: now
+  });
+
+  spoolSaveAll(spoolDb, { syncDelayMs: 250 });
+  if (typeof spoolFlushPendingItemEvents === 'function') spoolFlushPendingItemEvents().catch(() => false);
+  spoolQuickReceiveRenderList();
+  if (spoolControlView === 'planta3d' && window.ProjetosVistas?.refreshSpools) {
+    window.ProjetosVistas.refreshSpools();
+  } else {
+    renderSpools();
+  }
+
+  const afterRec = group.receivedTotal + changed;
+  if (changed > 0) {
+    toast(`🟡 TAG ${group.baseTag}: +${changed} recebido(s) → ${afterRec}/${group.total} na obra${loc ? ` (${loc})` : ''}`);
+  } else if (changed < 0) {
+    toast(`↩️ TAG ${group.baseTag}: ${changed} estornado(s) → ${afterRec}/${group.total} na obra`);
+  }
+}
+
+function spoolQuickReceiveSubmitCustom(event, groupKey, inputId) {
+  if (event) event.preventDefault();
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  const val = parseInt(input.value, 10);
+  if (!Number.isFinite(val) || val <= 0) {
+    toast('Informe uma quantidade maior que zero.', true);
+    return;
+  }
+  spoolQuickReceiveApply(groupKey, val);
+}
+
+function spoolQuickReceiveRenderList() {
+  const listEl = document.getElementById('spoolQrList');
+  const sessionEl = document.getElementById('spoolQrSessionBar');
+  if (!listEl) return;
+
+  if (sessionEl) {
+    const netCount = spoolQuickReceiveState.sessionLog.reduce((sum, e) => sum + e.delta, 0);
+    const netMeters = spoolQuickReceiveState.sessionLog.reduce((sum, e) => sum + (e.meters || 0), 0);
+    if (spoolQuickReceiveState.sessionLog.length) {
+      const recent = spoolQuickReceiveState.sessionLog.slice(0, 5)
+        .map(e => `<span class="spool-qr-chip">${e.delta > 0 ? `+${e.delta}` : e.delta} TAG <b>${esc(e.baseTag)}</b> (${e.afterReceived}/${e.total})</span>`)
+        .join('');
+      sessionEl.innerHTML = `
+        <div class="spool-qr-session-inner">
+          <div><strong>📦 Conferência atual:</strong> ${netCount >= 0 ? '+' : ''}${netCount} tubo(s) · ${formatSpoolMeters(Math.max(0, netMeters), '0 m')}</div>
+          <div class="spool-qr-chips">${recent}</div>
+        </div>
+      `;
+      sessionEl.style.display = 'block';
+    } else {
+      sessionEl.style.display = 'none';
+    }
+  }
+
+  const groups = spoolQuickReceiveFilteredGroups();
+  if (!groups.length) {
+    listEl.innerHTML = `
+      <div class="spool-qr-empty">
+        Nenhuma TAG encontrada para este filtro.${spoolQuickReceiveState.onlyPending ? ' Desmarque <b>"Só faltantes"</b> para ver TAGs já 100% recebidas.' : ''}
+      </div>
+    `;
+    return;
+  }
+
+  const maxShow = 60;
+  const slice = groups.slice(0, maxShow);
+  listEl.innerHTML = slice.map((g, idx) => {
+    const pct = g.total ? Math.round((g.receivedTotal / g.total) * 100) : 0;
+    const isFull = g.missing === 0;
+    const isPartial = g.inYard > 0 && g.missing > 0;
+    const inputId = `spoolQrQty_${idx}`;
+    const safeKey = esc(g.key).replace(/'/g, '&#39;');
+    const unitMeta = [g.diameter, g.lengthMeters !== null ? formatSpoolMeters(g.lengthMeters) : ''].filter(Boolean).join(' · ');
+    const locBadge = g.locationList.length ? `<span class="spool-qr-loc">📍 ${esc(g.locationList.join(', '))}</span>` : '';
+
+    return `
+      <div class="spool-qr-card ${isFull ? 'is-full' : (isPartial ? 'is-partial' : '')}">
+        <div class="spool-qr-card-main">
+          <div class="spool-qr-card-head">
+            <strong class="spool-qr-tag">TAG ${esc(g.baseTag)}</strong>
+            <span class="spool-qr-ratio ${isFull ? 'is-full' : (g.receivedTotal > 0 ? 'is-partial' : '')}">${g.receivedTotal}/${g.total} recebidos</span>
+            ${unitMeta ? `<span class="spool-qr-meta">${esc(unitMeta)}</span>` : ''}
+            ${locBadge}
+          </div>
+          <div class="spool-qr-card-sub">
+            <span>${esc(g.dh)} · ${esc(g.sectorName)}</span>
+            <span>🟡 No pátio: <b>${g.inYard}</b></span>
+            <span>🟢 Instalados: <b>${g.installed}</b></span>
+            <span>⚪ Faltam: <b>${g.missing}</b></span>
+          </div>
+          <div class="spool-qr-bar"><i style="width:${pct}%"></i></div>
+        </div>
+        <div class="spool-qr-actions">
+          <button type="button" class="spool-qr-btn is-minus" onclick="spoolQuickReceiveApply('${safeKey}', -1)" ${g.inYard <= 0 ? 'disabled' : ''} title="Estornar 1 unidade recebida no pátio">-1</button>
+          <button type="button" class="spool-qr-btn is-add" onclick="spoolQuickReceiveApply('${safeKey}', 1)" ${g.missing <= 0 ? 'disabled' : ''}>+1</button>
+          ${g.missing >= 5 ? `<button type="button" class="spool-qr-btn is-add" onclick="spoolQuickReceiveApply('${safeKey}', 5)">+5</button>` : ''}
+          ${g.missing > 1 ? `
+            <form class="spool-qr-custom" onsubmit="spoolQuickReceiveSubmitCustom(event, '${safeKey}', '${inputId}')">
+              <input type="number" id="${inputId}" min="1" max="${g.missing}" placeholder="Qtd" inputmode="numeric" />
+              <button type="submit" class="spool-qr-btn is-confirm" title="Lançar quantidade digitada">✓</button>
+            </form>
+          ` : ''}
+          ${g.missing > 0 ? `<button type="button" class="spool-qr-btn is-all" onclick="spoolQuickReceiveApply('${safeKey}', ${g.missing})" title="Marcar todas as ${g.missing} restantes como recebidas">Tudo (${g.missing})</button>` : `<span class="spool-qr-done">✓ Completo</span>`}
+        </div>
+      </div>
+    `;
+  }).join('') + (groups.length > maxShow
+    ? `<div class="spool-qr-more">Mostrando ${maxShow} de ${groups.length} TAGs. Digite o número da TAG acima para filtrar instantaneamente.</div>`
+    : '');
+}
+
+function spoolQuickReceiveCopySummary() {
+  if (!spoolQuickReceiveState.sessionLog.length) {
+    toast('Nenhum tubo lançado nesta conferência ainda.', true);
+    return;
+  }
+  const byTag = new Map();
+  spoolQuickReceiveState.sessionLog.forEach(e => {
+    const key = `${e.dh}||${e.sectorName}||${e.baseTag}`;
+    const prev = byTag.get(key) || { ...e, delta: 0, meters: 0 };
+    prev.delta += e.delta;
+    prev.meters += (e.meters || 0);
+    prev.afterReceived = e.afterReceived;
+    if (e.location) prev.location = e.location;
+    byTag.set(key, prev);
+  });
+  const rows = Array.from(byTag.values()).filter(r => r.delta > 0);
+  if (!rows.length) {
+    toast('Saldo líquido da conferência é zero.', true);
+    return;
+  }
+  const totalQty = rows.reduce((s, r) => s + r.delta, 0);
+  const totalMeters = rows.reduce((s, r) => s + (r.meters || 0), 0);
+  const dateStr = formatSpoolDateDisplay(spoolQuickReceiveState.date || getLocalDateStr());
+  const lines = [
+    `📥 *CONFERÊNCIA DE RECEBIMENTO DE SPOOLS — ${dateStr}*`,
+    `Total conferido: *+${totalQty} tubos* (${formatSpoolMeters(totalMeters, '0 m')})`,
+    ''
+  ];
+  rows.forEach(r => {
+    lines.push(`• *TAG ${r.baseTag}* (${r.dh} · ${r.sectorName}): *+${r.delta}* → ${r.afterReceived}/${r.total} na obra${r.location ? ` · 📍 ${r.location}` : ''}`);
+  });
+  copyTextToClipboard(lines.join('\n'), `Resumo de ${totalQty} tubos copiado para o WhatsApp!`);
+}
+
+window.spoolBaseTagCode = spoolBaseTagCode;
+window.spoolConsumePoolReceivedOnInstall = spoolConsumePoolReceivedOnInstall;
+window.spoolOpenQuickReceiveModal = spoolOpenQuickReceiveModal;
+window.spoolQuickReceiveUpdateField = spoolQuickReceiveUpdateField;
+window.spoolQuickReceiveApply = spoolQuickReceiveApply;
+window.spoolQuickReceiveSubmitCustom = spoolQuickReceiveSubmitCustom;
+window.spoolQuickReceiveCopySummary = spoolQuickReceiveCopySummary;
 window.spoolClassifySupportLocation = spoolClassifySupportLocation;
 window.spoolResolveCanonicalSector = spoolResolveCanonicalSector;
 window.spoolIsRawPranchaSectorLabel = spoolIsRawPranchaSectorLabel;

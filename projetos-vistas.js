@@ -25,6 +25,7 @@
   const STATUS_META = {
     'not-started': { label: 'Pendente', icon: '⚪', css: '#64748b', bg: '#f1f5f9', border: '#94a3b8', stroke: '#94a3b8' },
     received: { label: 'Recebido', icon: '🟡', css: '#b45309', bg: '#fef3c7', border: '#f59e0b', stroke: '#f59e0b' },
+    'received-partial': { label: 'Recebido Parcial', icon: '🟡', css: '#b45309', bg: '#fef3c7', border: '#d97706', stroke: '#f59e0b' },
     installed: { label: 'Instalado', icon: '🟢', css: '#15803d', bg: '#dcfce7', border: '#16a34a', stroke: '#22c55e' },
     'installed-today': { label: 'Instalado Hoje', icon: '🔵', css: '#1d4ed8', bg: '#dbeafe', border: '#2563eb', stroke: '#2563eb' },
     rejected: { label: 'Reprovado', icon: '🔴', css: '#b91c1c', bg: '#fee2e2', border: '#ef4444', stroke: '#ef4444' },
@@ -61,6 +62,8 @@
   let pranchaPanX = 0;
   let pranchaPanY = 0;
   let pranchaTags = []; // [{ tag, xPct, yPct, wPct, hPct, raw }]
+  let pranchaTagSectorHintMap = new Map(); // normalizedTag -> 'fw-a' | 'fw-b' (quando ambos existem na mesma prancha)
+  let pranchaIsFanWallSheet = false;
   let pranchaTextItems = []; // [{ str, xPct, yPct }]
   let pranchaDetectedChillers = []; // [{ id, xPct, yPct }] detectados automaticamente no PDF (ex: CH-4-4.3-1)
   let pranchaShowHotspots = true;
@@ -131,6 +134,9 @@
   let pdfjsPromise = null;
   let pranchaRenderToken = 0;
   let cadernoRenderToken = 0;
+  let tagPreviewRenderToken = 0;
+  let tagPreviewPdfCache = new Map(); // fKey -> PDFDocumentProxy (máx 3 abertos)
+  let tagPreviewImgCache = new Map(); // `${fKey}::p${page}::w${w}` -> { dataUrl, numPages }
   let keyHandler = null;
 
   /* ================= Utilitários ================= */
@@ -1292,6 +1298,7 @@
             existing.code = rd.code || existing.code;
             existing.kind = rd.kind || existing.kind;
             existing.area = rd.area || existing.area;
+            if (typeof rd.customRenamed === 'boolean') existing.customRenamed = rd.customRenamed;
             existing.rev = rd.rev || existing.rev;
             existing.pavimento = rd.pavimento || existing.pavimento;
             existing.title = rd.title || existing.title;
@@ -1507,6 +1514,7 @@
   function matchesStatusFilter(stKey) {
     if (pranchaStatusFilter === 'all') return true;
     if (pranchaStatusFilter === 'installed') return stKey === 'installed' || stKey === 'installed-today';
+    if (pranchaStatusFilter === 'received') return stKey === 'received' || stKey === 'received-partial';
     if (pranchaStatusFilter === 'not-started') return stKey === 'not-started' || stKey === 'unregistered';
     return stKey === pranchaStatusFilter;
   }
@@ -1827,6 +1835,7 @@
             ...item,
             code: customCode || item.code,
             title: customCode || item.title,
+            customRenamed: Boolean(customCode),
             dhId,
             dhCode,
             kind,
@@ -1925,9 +1934,10 @@
       const slashIdx = clean.lastIndexOf('/');
       if (slashIdx > 0 && slashIdx < clean.length - 1) addIndexKey(map, clean.slice(slashIdx + 1), item);
     }
-    if (/^0+\d{1,4}$/.test(clean)) {
-      const noZero = clean.replace(/^0+/, '');
-      if (noZero) addIndexKey(map, noZero, item);
+    const zeroMatch = clean.match(/^0+(\d{1,4})(#\d+)?$/);
+    if (zeroMatch) {
+      const noZero = `${zeroMatch[1]}${zeroMatch[2] || ''}`;
+      if (noZero && noZero !== clean) addIndexKey(map, noZero, item);
     }
   }
 
@@ -1989,8 +1999,9 @@
   function lookupByIndexKey(map, targetNorm) {
     if (!targetNorm) return [];
     const direct = map.get(targetNorm);
-    if (/^0+\d{1,4}$/.test(targetNorm)) {
-      const noZero = map.get(targetNorm.replace(/^0+/, ''));
+    const zm = targetNorm.match(/^0+(\d{1,4})(#\d+)?$/);
+    if (zm) {
+      const noZero = map.get(`${zm[1]}${zm[2] || ''}`);
       if (direct && noZero && direct !== noZero) {
         const merged = direct.slice();
         for (let i = 0; i < noZero.length; i++) {
@@ -2028,11 +2039,24 @@
     const idx = getSpoolLookupIndex(list);
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
     const isChillerScoped = Boolean(parseChillerUnitFromTag(effectiveTag));
+    const sectorHint = opts?.sectorHint || (!isChillerScoped ? (pranchaTagSectorHintMap.get(norm) || '') : '');
 
     const pickBest = (candidates, seqNum = null) => {
       if (!candidates || !candidates.length) return null;
       const sameDhList = candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
-      const pool = sameDhList.length ? sameDhList : candidates;
+      let pool = sameDhList.length ? sameDhList : candidates;
+      if (sectorHint && pool.length > 1) {
+        const sameSector = pool.filter(it => it.area === sectorHint);
+        if (sameSector.length) {
+          pool = sameSector;
+        } else if (sectorHint === 'fw-a' || sectorHint === 'fw-b') {
+          const fwOnly = pool.filter(it => it.area === 'fw-a' || it.area === 'fw-b');
+          if (fwOnly.length) pool = fwOnly;
+        }
+      } else if (!sectorHint && pool.length > 1 && pranchaIsFanWallSheet) {
+        const fwOnly = pool.filter(it => it.area === 'fw-a' || it.area === 'fw-b');
+        if (fwOnly.length) pool = fwOnly;
+      }
       if (pool.length === 1) return pool[0];
       if (seqNum && pool.length >= seqNum) {
         const byPart = pool.find(it => {
@@ -2041,26 +2065,41 @@
           return pm && parseInt(pm[1], 10) === seqNum;
         });
         if (byPart) return byPart;
-        const rank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
+        // Ordenação determinística e estável (sem ordenar por status) para que a instância #N
+        // permaneça vinculada ao mesmo spool mesmo após mudar de status (evita "sumir" a marcação).
         const ordered = pool.slice().sort((a, b) => {
-          const dr = (rank[b.status] || 0) - (rank[a.status] || 0);
-          if (dr !== 0) return dr;
+          const pa = String(a.part || a.seq || '').trim().match(/(\d+)/);
+          const pb = String(b.part || b.seq || '').trim().match(/(\d+)/);
+          if (pa && pb) {
+            const dp = parseInt(pa[1], 10) - parseInt(pb[1], 10);
+            if (dp !== 0) return dp;
+          }
           return String(a.id || '').localeCompare(String(b.id || ''));
         });
         return ordered[seqNum - 1];
       }
       const rank = { installed: 5, received: 4, rejected: 3, returned: 2, 'not-started': 1 };
       return pool.slice().sort((a, b) => {
-        const dr = (rank[b.status] || 0) - (rank[a.status] || 0);
-        if (dr !== 0) return dr;
-        return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+        // Prioriza registros já movimentados (com status ativo ou reset explícito) sobre pendentes intocados,
+        // e entre eles prevalece o atualizado mais recentemente (permite voltar de Instalado para Recebido/Pendente!)
+        const aTouched = (a.status && a.status !== 'not-started') || Boolean(a.statusResetAt) ? 1 : 0;
+        const bTouched = (b.status && b.status !== 'not-started') || Boolean(b.statusResetAt) ? 1 : 0;
+        if (bTouched !== aTouched) return bTouched - aTouched;
+        const du = String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+        if (du !== 0) return du;
+        return (rank[b.status] || 0) - (rank[a.status] || 0);
       })[0];
     };
 
-    // 1) Busca exata O(1) (ex.: "1705 #1", "8004 #1-CH-4-4.6-1", "SP-1205", "0305")
+    // 1) Busca exata O(1) (ex.: "1705 #1", "8004 #1-CH-4-4.6-1", "SP-1205", "0305", "ST-0138 #12")
     const exact = lookupByIndexKey(isChillerScoped ? idx.byNormAll : idx.byNormNonChiller, norm);
     const exactBest = exact.length ? pickBest(exact) : null;
-    if (exactBest && (opts?.exactOnly || (exactBest.status && exactBest.status !== 'not-started'))) {
+    // Em modo Suportes, cada ocorrência numerada (ex.: "ST-0138 #1", "ST-0138 #12") é um suporte físico
+    // independente — nunca pode herdar nem alterar o status de outra unidade do mesmo tipo!
+    if (isAnySupportMode() || opts?.exactOnly) {
+      return exactBest;
+    }
+    if (exactBest && isChillerScoped && exactBest.status && exactBest.status !== 'not-started') {
       return exactBest;
     }
 
@@ -2140,17 +2179,60 @@
     }
 
     // 3) Fallback O(1) para pranchas com TAGs repetidas (#1, #2... como Fan Walls / Planta + Corte)
+    //    e para casos onde a Lista tem "1705" (sem #N) ou "1705 #1..#8" e a prancha tem mais ocorrências (#9..#16)
     if (!opts?.exactOnly && !isChillerScoped) {
+      const exactWasExplicitlyReset = Boolean(exactBest && exactBest.statusResetAt);
       const instMatch = effectiveTag.match(/^(.+?)\s*#(\d+)$/);
-      if (instMatch) {
-        const baseNorm = normalizeTag(instMatch[1]);
-        const seqNum = parseInt(instMatch[2], 10);
-        if (baseNorm) {
-          const baseCandidates = lookupByIndexKey(idx.byNormNonChiller, baseNorm);
-          if (baseCandidates.length) {
-            const baseBest = pickBest(baseCandidates, seqNum);
-            if (baseBest && (!exactBest || (baseBest.status && baseBest.status !== 'not-started'))) {
-              return baseBest;
+      const baseNorm = instMatch ? normalizeTag(instMatch[1]) : norm;
+      const seqNum = instMatch ? parseInt(instMatch[2], 10) : null;
+      if (baseNorm && !exactWasExplicitlyReset) {
+        const directBase = instMatch ? lookupByIndexKey(idx.byNormNonChiller, baseNorm) : [];
+        const allBase = lookupByIndexKey(idx.byNonChillerBase, baseNorm);
+        let baseCandidates = directBase;
+        if (allBase.length) {
+          if (!directBase.length) {
+            baseCandidates = allBase;
+          } else {
+            const seen = new Set(directBase);
+            baseCandidates = directBase.slice();
+            for (let i = 0; i < allBase.length; i++) {
+              if (!seen.has(allBase[i])) baseCandidates.push(allBase[i]);
+            }
+          }
+        }
+        if (baseCandidates.length) {
+          let baseBest = pickBest(baseCandidates, seqNum);
+          // Se o slot determinístico caiu em um registro pendente mas existem registros movimentados
+          // para esta mesma TAG/setor (ex.: duplicados ou Planta + Corte), prioriza o movimentado
+          if (baseBest && (!baseBest.status || baseBest.status === 'not-started') && !baseBest.statusResetAt) {
+            const touchedCandidates = baseCandidates.filter(it => it.status && it.status !== 'not-started');
+            if (touchedCandidates.length) {
+              const touchedBest = pickBest(touchedCandidates, seqNum);
+              if (touchedBest) baseBest = touchedBest;
+            }
+          }
+          if (baseBest) {
+            if (!exactBest || !exactBest.status || exactBest.status === 'not-started') {
+              if (!exactBest || (baseBest.status && baseBest.status !== 'not-started')) {
+                return baseBest;
+              }
+            } else if (baseBest !== exactBest && baseBest.status && baseBest.status !== 'not-started') {
+              const isFwSheet = pranchaIsFanWallSheet;
+              const isFwHint = sectorHint === 'fw-a' || sectorHint === 'fw-b';
+              const exactMatchesSector = isFwHint
+                ? (exactBest.area === 'fw-a' || exactBest.area === 'fw-b')
+                : (sectorHint ? exactBest.area === sectorHint : (!isFwSheet || exactBest.area === 'fw-a' || exactBest.area === 'fw-b'));
+              const baseMatchesSector = isFwHint
+                ? (baseBest.area === 'fw-a' || baseBest.area === 'fw-b')
+                : (sectorHint ? baseBest.area === sectorHint : (isFwSheet && (baseBest.area === 'fw-a' || baseBest.area === 'fw-b')));
+              // Se exactBest pertence a outro setor (ex.: legado/CAG/Projeto Hidráulico) e baseBest pertence ao setor desta prancha, prevalece o setor correto!
+              if (!exactMatchesSector && baseMatchesSector) {
+                return baseBest;
+              }
+              // Se o spool base foi atualizado na Lista de Spools MAIS RECENTEMENTE que uma instância #N antiga, prevalece o base!
+              if (String(baseBest.updatedAt || '') > String(exactBest.updatedAt || '')) {
+                return baseBest;
+              }
             }
           }
         }
@@ -2203,9 +2285,9 @@
   function ensureSpoolForTag(tag, areaName = '', dhCode = getActiveDhCode(), opts = null) {
     const effectiveTag = opts?.raw ? String(tag || '').trim() : resolveScopedTag(tag, opts?.unitId);
     const isChillerScoped = Boolean(parseChillerUnitFromTag(effectiveTag));
-    // Para Chillers mantém cada Chiller isolado (exactOnly); para pranchas normais (FW, Super Core, etc.)
-    // reutiliza o registro já cadastrado pela planilha/caderno para manter o mesmo status sem duplicar!
-    let existing = findSpoolByTag(effectiveTag, dhCode, { raw: true, exactOnly: isChillerScoped });
+    // Para Chillers e Suportes mantém cada unidade/ocorrência (#1, #2...) isolada (exactOnly);
+    // para pranchas normais de tubos (FW, Super Core, etc.) reutiliza o registro já cadastrado pela planilha/caderno!
+    let existing = findSpoolByTag(effectiveTag, dhCode, { raw: true, exactOnly: isChillerScoped || isAnySupportMode() });
     if (existing) return existing;
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
     const curDoc = (typeof getActiveSheetList === 'function' ? getActiveSheetList().find(p => p.id === activePranchaId) : null)
@@ -2232,6 +2314,7 @@
         updatedAt: new Date().toISOString()
       };
       spoolSupportDb.push(newSup);
+      invalidateSpoolLookupIndex();
       if (!opts?.skipSave && typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
       return newSup;
     }
@@ -2315,14 +2398,22 @@
         item.installedDate = targetDate;
         item.installedAt = now;
         item.statusDate = targetDate;
+        delete item.statusResetAt;
       } else if (dbStatus === 'received') {
         item.receivedDate = todayLocalStr();
         item.receivedAt = now;
         item.installedDate = '';
+        item.statusDate = todayLocalStr();
+        delete item.statusResetAt;
       } else if (dbStatus === 'not-started') {
         item.installedDate = '';
         item.receivedDate = '';
+        item.statusDate = '';
+        item.statusResetAt = now;
+      } else {
+        delete item.statusResetAt;
       }
+      invalidateSpoolLookupIndex();
       if (typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
       if (typeof renderSpools === 'function') renderSpools();
       refreshSpoolVisuals();
@@ -2338,16 +2429,29 @@
       return;
     }
 
+    // Garante que o objeto encontrado tenha ID único em spoolDb (evita colisão de IDs importados
+    // fazer spoolSetItemStatus alterar outro spool enquanto o clicado permanece com o status antigo!)
+    if (typeof spoolDb !== 'undefined' && Array.isArray(spoolDb)) {
+      const hasDupId = !item.id || spoolDb.some(s => s !== item && s.id === item.id);
+      if (hasDupId) {
+        item.id = 'sp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      }
+    }
+
     if (typeof spoolSetItemStatus === 'function') {
       spoolSetItemStatus(item.id, dbStatus);
     } else {
       item.status = dbStatus;
       item.updatedAt = new Date().toISOString();
     }
+    const liveItem = (typeof spoolDb !== 'undefined' && Array.isArray(spoolDb))
+      ? (spoolDb.includes(item) ? item : (spoolDb.find(s => s.id === item.id) || item))
+      : item;
+    if (liveItem.status !== dbStatus) {
+      liveItem.status = dbStatus;
+      liveItem.updatedAt = new Date().toISOString();
+    }
     if (dbStatus === 'installed') {
-      const liveItem = (typeof spoolDb !== 'undefined' && Array.isArray(spoolDb))
-        ? (spoolDb.find(s => s.id === item.id) || item)
-        : item;
       liveItem.installedDate = targetDate;
       liveItem.statusDate = targetDate;
       liveItem.updatedAt = new Date().toISOString();
@@ -2357,8 +2461,10 @@
       if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb, { syncDelayMs: 150 });
       if (typeof spoolFlushPendingItemEvents === 'function') spoolFlushPendingItemEvents().catch(() => false);
       if (typeof renderSpools === 'function') renderSpools();
-    } else if (typeof spoolFlushPendingItemEvents === 'function') {
-      spoolFlushPendingItemEvents().catch(() => false);
+    } else {
+      liveItem.statusDate = dbStatus === 'received' ? todayLocalStr() : '';
+      if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb, { syncDelayMs: 150 });
+      if (typeof spoolFlushPendingItemEvents === 'function') spoolFlushPendingItemEvents().catch(() => false);
     }
     // Se já houver marcação manual de tubo vinculada a esta TAG, sincroniza o status dela (sem traçar tubos automaticamente)
     if (activeMode === 'pranchas') {
@@ -2397,17 +2503,25 @@
     };
 
     const curManifest = getActiveManifest();
+    // 1) Cadernos de suportes enviados pelo usuário (mais recentes primeiro)
+    const customSupCads = customDocs.filter(d => {
+      const nm = String(d.code || d.file || '');
+      return d.kind === 'caderno-suporte'
+        || (d.kind === 'suporte' && (d.pages > 1 || /df[\s_-]*sup|caderno/i.test(nm)))
+        || (d.kind === 'caderno' && /df[\s_-]*sup|suport/i.test(nm))
+        || (d.kind === 'prancha' && d.pages > 1 && /df[\s_-]*sup|suport/i.test(nm));
+    });
+    [...customSupCads].reverse().forEach(c => {
+      if ((c.dhId || activeDhId) === activeDhId) pushUnique(c, c.dhId || activeDhId);
+    });
     (Array.isArray(curManifest?.cadernosSuporte) ? curManifest.cadernosSuporte : []).forEach(c => pushUnique(c, activeDhId));
+    [...customSupCads].reverse().forEach(c => {
+      if ((c.dhId || activeDhId) !== activeDhId) pushUnique(c, c.dhId || activeDhId);
+    });
     for (const [dhId, m] of manifests.entries()) {
       if (dhId === activeDhId) continue;
       (Array.isArray(m?.cadernosSuporte) ? m.cadernosSuporte : []).forEach(c => pushUnique(c, dhId));
     }
-    const baseCodes = new Set(all.map(c => stripCopySuffix(c.code)));
-    customDocs
-      .filter(d => d.kind === 'caderno-suporte')
-      .forEach(c => {
-        if (!baseCodes.has(stripCopySuffix(c.code))) pushUnique(c, c.dhId || activeDhId);
-      });
 
     const prefKey = extractDocGroupKey(preferredPrancha?.code || '');
     const prefDh = preferredPrancha?.dhId || activeDhId;
@@ -2992,10 +3106,10 @@
     pranchaPdfPage = page;
     cachedCanvasPixels = null;
 
-    // Renderiza base nítida (3200px no desktop; 2200px em tablet/touch para evitar estourar memória/GPU ao mover)
+    // Renderiza base nítida (3200px no desktop; 2600px em tablet/touch para equilibrar nitidez inicial e memória GPU)
     const vp1 = page.getViewport({ scale: 1 });
     const isTouch = isTouchOrTabletDevice();
-    const targetMaxPx = isTouch ? 2200 : 3200;
+    const targetMaxPx = isTouch ? 2600 : 3200;
     const renderScale = targetMaxPx / Math.max(vp1.width, vp1.height);
     pranchaBaseScale = renderScale;
     const vp = page.getViewport({ scale: renderScale });
@@ -3098,6 +3212,7 @@
   }
 
   function clearHiResOverlay() {
+    hiResToken++;
     if (hiResTimer) { clearTimeout(hiResTimer); hiResTimer = null; }
     if (hiResRenderTask) {
       try { hiResRenderTask.cancel(); } catch (_) { }
@@ -3107,21 +3222,38 @@
     if (hi && hi.style.opacity !== '0') hi.style.opacity = '0';
   }
 
+  function getHiResEffectiveDpr(vw, vh, isTouch) {
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Garante que o tile HD nunca estoure o limite de pixels de GPU em tablets de altíssima resolução
+    if (isTouch && vw > 0 && vh > 0) {
+      const maxPixels = 5200000;
+      const curPixels = vw * vh * dpr * dpr;
+      if (curPixels > maxPixels) {
+        dpr = Math.max(1.25, Math.sqrt(maxPixels / (vw * vh)));
+      }
+    }
+    return dpr;
+  }
+
   function scheduleHiResViewportRender() {
     clearHiResOverlay();
     if (pranchaInteracting || !pranchaPdfPage || !isSheet2dMode()) return;
     const isTouch = isTouchOrTabletDevice();
+    const vpEl = $('pvViewport');
+    const vw = vpEl ? Math.max(100, vpEl.clientWidth) : 1024;
+    const vh = vpEl ? Math.max(100, vpEl.clientHeight) : 768;
+    const dpr = getHiResEffectiveDpr(vw, vh, isTouch);
+    // Ativa overlay vetorial HD sempre que o zoom superar a resolução nativa do canvas base
+    if (pranchaZoom * dpr <= 1.05) return;
     const pageKey = `${getActivePranchaKey()}::p${pranchaPageNum}`;
-    // Em tablets com PDFs CAD pesados, evita re-render vetorial na thread principal (que travava ao mover a prancha)
-    if (isTouch && hiResHeavyPageKeys.has(pageKey)) return;
-    const dpr = isTouch ? Math.min(window.devicePixelRatio || 1, 1.35) : Math.min(window.devicePixelRatio || 1, 2);
-    // No tablet só ativa overlay HD em zoom alto (>= 220%), mantendo 60fps na navegação normal
-    if (isTouch ? pranchaZoom < 2.2 : (pranchaZoom * dpr <= 1.05)) return;
+    const isHeavy = isTouch && hiResHeavyPageKeys.has(pageKey);
+    // Em PDFs CAD pesados no tablet, usa apenas um debounce um pouco maior ao parar o dedo (sem nunca desligar o HD)
+    const delayMs = isTouch ? (isHeavy ? 420 : 260) : 200;
     hiResTimer = setTimeout(() => {
       hiResTimer = null;
       if (pranchaInteracting) return;
       renderHiResViewportTile();
-    }, isTouch ? 480 : 200);
+    }, delayMs);
   }
 
   async function renderHiResViewportTile() {
@@ -3134,7 +3266,7 @@
     const isTouch = isTouchOrTabletDevice();
     const vw = Math.max(100, vpEl.clientWidth);
     const vh = Math.max(100, vpEl.clientHeight);
-    const dpr = isTouch ? Math.min(window.devicePixelRatio || 1, 1.35) : Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = getHiResEffectiveDpr(vw, vh, isTouch);
 
     // Escala vetorial real do PDF na tela atual
     const effectiveScale = pranchaBaseScale * pranchaZoom * dpr;
@@ -3192,6 +3324,8 @@
 
   function extractTagsAndHeadingsFromText(textContent, vp, prancha, annotations = []) {
     pranchaTags = [];
+    pranchaTagSectorHintMap = new Map();
+    pranchaIsFanWallSheet = false;
     pranchaTextItems = [];
     pranchaDetectedChillers = [];
     const seenPositions = [];
@@ -3213,19 +3347,26 @@
     };
 
     const ranges = (Array.isArray(prancha?.tagRanges) && !revOverrides.has(String(prancha?.id || ''))) ? prancha.tagRanges : null;
-    const knownSpoolTags = new Set(
-      (typeof spoolDb !== 'undefined' && Array.isArray(spoolDb) ? spoolDb : [])
-        .map(s => normalizeTag(s?.number))
-        .filter(Boolean)
-    );
+    const knownSpoolTags = new Set();
+    for (const s of (typeof spoolDb !== 'undefined' && Array.isArray(spoolDb) ? spoolDb : [])) {
+      const base = stripTagDecorations(stripTagInstanceSuffix(s?.number || ''));
+      if (!base) continue;
+      knownSpoolTags.add(base);
+      if (/^0+\d{3}$/.test(base)) knownSpoolTags.add(base.replace(/^0+/, ''));
+      if (/^\d{3}$/.test(base)) knownSpoolTags.add('0' + base);
+    }
     const isLikelySpoolTag = (txt) => {
-      if (!/^\d{4}$/.test(txt)) return false;
+      if (!/^\d{3,4}$/.test(txt)) return false;
       const n = parseInt(txt, 10);
       // Ignora anos comuns de legenda (2020..2035) e códigos de carimbo
       if (n >= 2020 && n <= 2035) return false;
       if (txt === '9900' || txt === '3931') return false;
       if (ranges && ranges.length) {
         return ranges.some(([min, max]) => n >= min && n <= max);
+      }
+      // TAGs de 3 dígitos (ex.: Fan Wall 300..418) só entram se existirem no cadastro de spools para evitar cotas/diâmetros
+      if (txt.length === 3) {
+        return knownSpoolTags.has(txt) || knownSpoolTags.has('0' + txt);
       }
       if (knownSpoolTags.has(txt)) return true;
       return n >= 100 && n <= 9999;
@@ -3247,12 +3388,14 @@
       const wPx = Math.max(fontH * Math.min(1.6, Math.max(0.55, raw.length * 0.55)), (item.width || 6) * (vp.scale || 1));
       const isVertical = Math.abs(by) > Math.abs(bx);
 
-      const x0 = tx[4], y0 = tx[5];
-      const x1 = x0 + bx * wPx, y1 = y0 + by * wPx;
-      const x2 = x0 + ax * fontH, y2 = y0 + ay * fontH;
-      const x3 = x1 + ax * fontH, y3 = y1 + ay * fontH;
-      const minX = Math.min(x0, x1, x2, x3), maxX = Math.max(x0, x1, x2, x3);
-      const minY = Math.min(y0, y1, y2, y3), maxY = Math.max(y0, y1, y2, y3);
+      const descPx = fontH * 0.12;
+      const capPx = fontH * 0.82;
+      const bx0 = tx[4] - ax * descPx, by0 = tx[5] - ay * descPx;
+      const x1 = bx0 + bx * wPx, y1 = by0 + by * wPx;
+      const x2 = tx[4] + ax * capPx, y2 = tx[5] + ay * capPx;
+      const x3 = x2 + bx * wPx, y3 = y2 + by * wPx;
+      const minX = Math.min(bx0, x1, x2, x3), maxX = Math.max(bx0, x1, x2, x3);
+      const minY = Math.min(by0, y1, y2, y3), maxY = Math.max(by0, y1, y2, y3);
       rawBoxes.push({ raw, minX, maxX, minY, maxY, fontH, isVertical });
     }
 
@@ -3327,8 +3470,8 @@
       const { raw, minX, maxX, minY, maxY, isVertical } = box;
       const xPct = ((minX + maxX) * 0.5) / vp.width;
       const yPct = ((minY + maxY) * 0.5) / vp.height;
-      const wPct = Math.max(0.004, Math.min(0.08, ((maxX - minX) * 1.15) / vp.width));
-      const hPct = Math.max(0.004, Math.min(0.08, ((maxY - minY) * 1.15) / vp.height));
+      const wPct = Math.max(0.0022, Math.min(0.08, ((maxX - minX) * 1.02) / vp.width));
+      const hPct = Math.max(0.0020, Math.min(0.08, ((maxY - minY) * 1.02) / vp.height));
 
       if (xPct < 0 || xPct > 1 || yPct < 0 || yPct > 1) continue;
 
@@ -3336,7 +3479,10 @@
       if (xPct > 0.80 && yPct > 0.84) continue;
 
       // Guarda títulos de vistas para busca inteligente de Cortes/Shafts/Fechamentos (fora do carimbo)
-      if (!box.parts && raw.length >= 3 && /(CORTE|SHAFT|BY\s*PASS|FAN\s*WALL|CRAH|CDU|PLANTA|FECHAMENTO|CORREDOR|SUPER\s*CORE|CAG|ANEL)/i.test(raw)) {
+      if (raw.length >= 3 && (
+        (!box.parts && /(CORTE|SHAFT|BY\s*PASS|FAN\s*WALL|\bFW[-_\s]|CRAH|CDU|PLANTA|FECHAMENTO|CORREDOR|SUPER\s*CORE|CAG|ANEL)/i.test(raw))
+        || /(FAN\s*WALL|\bFW[-_\s]*0?\d*[AB]\b)/i.test(raw)
+      )) {
         pranchaTextItems.push({ str: raw.toUpperCase(), xPct, yPct });
       }
 
@@ -3414,17 +3560,17 @@
         });
       }
 
-      // Modo Tubos/Spools: detecta TAGs de 4 dígitos (aceita também SP-8025, 8025-1, 8025A; ignora cotas decimais como 5,183 ou 1.900)
+      // Modo Tubos/Spools: detecta TAGs de 3-4 dígitos (aceita também SP-8025, 8025-1, 8025A; ignora cotas decimais como 5,183 ou 1.900)
       const tokens = raw.split(/\s+/);
       tokens.forEach((tok, idx) => {
         if (/[.,]/.test(tok)) return;
-        const m4 = tok.match(/^(?:SP[-_]?|S[-_]?)?(\d{4})(?:[-/][0-9A-Za-z]{1,2}|[A-Za-z])?$/i);
+        const m4 = tok.match(/^(?:SP[-_]?|S[-_]?)?(\d{3,4})(?:[-/][0-9A-Za-z]{1,2}|[A-Za-z])?$/i);
         const clean = m4 ? m4[1] : tok.replace(/[^0-9]/g, '');
         if (!isLikelySpoolTag(clean)) return;
         const tokW = wPct / Math.max(1, tokens.length);
         const tokXPct = tokens.length > 1 ? Math.min(0.99, xPct - wPct * 0.5 + tokW * (idx + 0.5)) : xPct;
         // Deduplica apenas etiquetas realmente sobrepostas no mesmo ponto (não descarta tubos vizinhos com mesmo número!)
-        const boxW = Math.max(0.006, tokW);
+        const boxW = Math.max(0.0028, tokW);
         const dup = seenPositions.some(p => p.tag === clean && isSameTagPosition(p, tokXPct, yPct, boxW, hPct));
         if (dup) return;
         seenPositions.push({ tag: clean, xPct: tokXPct, yPct, wPct: boxW, hPct });
@@ -3461,6 +3607,99 @@
           t.tag = `${t.baseTag} #${seq}`;
         }
       });
+
+      // Detecta corredores FW A vs FW B na mesma prancha (ex.: Planta DH 04 ou Cortes 03A/03B)
+      // para vincular TAGs repetidas ao setor correto (Corredor FW A vs Corredor FW B)
+      const fwHeadings = [];
+      for (const it of pranchaTextItems) {
+        const s = String(it.str || '');
+        if (/FAN\s*WALL\s*0?\d*A\b|\bFW[\s_-]*0?\d*A\b|\bFW-[\d.]+-A\b/i.test(s)) {
+          fwHeadings.push({ sector: 'fw-a', xPct: it.xPct, yPct: it.yPct });
+        } else if (/FAN\s*WALL\s*0?\d*B\b|\bFW[\s_-]*0?\d*B\b|\bFW-[\d.]+-B\b/i.test(s)) {
+          fwHeadings.push({ sector: 'fw-b', xPct: it.xPct, yPct: it.yPct });
+        }
+      }
+      const hasFwA = fwHeadings.some(h => h.sector === 'fw-a');
+      const hasFwB = fwHeadings.some(h => h.sector === 'fw-b');
+      pranchaIsFanWallSheet = hasFwA || hasFwB
+        || /fan\s*wall|\bfw[\s_-]*[ab]|\bfw\s*0?\d|0202-1\.0|0212-1\.0/i.test(`${prancha?.code || ''} ${prancha?.title || ''} ${prancha?.area || ''}`)
+        || pranchaTextItems.some(it => /FAN\s*WALL/i.test(it.str || ''));
+      if (!pranchaIsFanWallSheet && !supportMode && pranchaTags.length) {
+        // Fallback robusto: se o PDF vetorizou o título "FAN WALL", identifica a prancha pelas próprias TAGs no banco de spools
+        const list = getSpoolsList();
+        const idx = getSpoolLookupIndex(list);
+        const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(getActiveDhCode()) : getActiveDhCode();
+        let fwTagHits = 0;
+        let matchedTags = 0;
+        const checkedBase = new Set();
+        for (const t of pranchaTags) {
+          const bn = normalizeTag(t.baseTag || stripTagInstanceSuffix(t.tag));
+          if (!bn || checkedBase.has(bn)) continue;
+          checkedBase.add(bn);
+          const cands = lookupByIndexKey(idx.byNonChillerBase, bn);
+          if (!cands.length) continue;
+          const dhCands = cands.filter(s => (typeof normalizeDh === 'function' ? normalizeDh(s.dh) : s.dh) === dhNorm);
+          const pool = dhCands.length ? dhCands : cands;
+          matchedTags++;
+          if (pool.some(s => s.area === 'fw-a' || s.area === 'fw-b')) fwTagHits++;
+        }
+        if (matchedTags >= 5 && (fwTagHits / matchedTags) >= 0.5) {
+          pranchaIsFanWallSheet = true;
+        }
+      }
+      if (hasFwA && hasFwB) {
+        for (const t of pranchaTags) {
+          let bestSector = '';
+          let bestDist = Infinity;
+          for (const h of fwHeadings) {
+            // Prioriza proximidade vertical (cortes e corredores são faixas horizontais)
+            const dist = Math.abs(h.yPct - t.yPct) * 4 + Math.abs(h.xPct - t.xPct) * 0.25;
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestSector = h.sector;
+            }
+          }
+          if (bestSector) {
+            t.sectorHint = bestSector;
+            pranchaTagSectorHintMap.set(normalizeTag(t.tag), bestSector);
+          }
+        }
+      }
+
+      // Evita sobreposição visual entre TAGs vizinhas (empilhadas ou lado a lado), mantendo folga limpa
+      const GAP_Y = 0.00055;
+      const GAP_X = 0.00055;
+      for (let i = 0; i < pranchaTags.length; i++) {
+        const a = pranchaTags[i];
+        for (let j = i + 1; j < pranchaTags.length; j++) {
+          const b = pranchaTags[j];
+          const dx = Math.abs(a.xPct - b.xPct);
+          const dy = Math.abs(a.yPct - b.yPct);
+          const halfW = (a.wPct + b.wPct) * 0.5;
+          const halfH = (a.hPct + b.hPct) * 0.5;
+          if (dx >= halfW + GAP_X || dy >= halfH + GAP_Y) continue;
+          // Decide eixo principal de separação (empilhadas verticalmente vs lado a lado)
+          const overlapX = halfW + GAP_X - dx;
+          const overlapY = halfH + GAP_Y - dy;
+          if (dy >= 0.0008 && (overlapY <= overlapX || dy >= dx * 0.45)) {
+            const maxSumH = Math.max(0.0024, (dy - GAP_Y) * 2);
+            const curSumH = a.hPct + b.hPct;
+            if (curSumH > maxSumH) {
+              const ratio = maxSumH / curSumH;
+              a.hPct = Math.max(0.0012, a.hPct * ratio);
+              b.hPct = Math.max(0.0012, b.hPct * ratio);
+            }
+          } else if (dx >= 0.0008) {
+            const maxSumW = Math.max(0.0032, (dx - GAP_X) * 2);
+            const curSumW = a.wPct + b.wPct;
+            if (curSumW > maxSumW) {
+              const ratio = maxSumW / curSumW;
+              a.wPct = Math.max(0.0016, a.wPct * ratio);
+              b.wPct = Math.max(0.0016, b.wPct * ratio);
+            }
+          }
+        }
+      }
     }
 
     // Restaura TAGs marcadas manualmente nesta prancha (útil para PDFs com texto 100% vetorizado/SHX sem anotações)
@@ -3479,6 +3718,74 @@
     });
   }
 
+  function buildPranchaTagStockMap() {
+    const stockMap = new Map();
+    if (isAnySupportMode() || typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return stockMap;
+
+    try {
+      const dhCode = typeof getActiveDhCode === 'function' ? getActiveDhCode() : '';
+      const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : String(dhCode || '').trim();
+      const canonBaseKey = (raw) => {
+        const n = normalizeTag(raw);
+        if (!n) return '';
+        return /^0+\d{1,4}$/.test(n) ? n.replace(/^0+/, '') : n;
+      };
+      const pranchaCounts = new Map();
+      pranchaTags.forEach(t => {
+        if (!t || isValveTagCode(t.tag)) return;
+        const baseNorm = canonBaseKey(t.baseTag || stripTagInstanceSuffix(t.tag));
+        if (!baseNorm) return;
+        pranchaCounts.set(baseNorm, (pranchaCounts.get(baseNorm) || 0) + 1);
+      });
+
+      const dbPools = new Map();
+      spoolDb.forEach(s => {
+        if (!s || !s.number) return;
+        const sDh = typeof normalizeDh === 'function' ? normalizeDh(s.dh) : String(s.dh || '').trim();
+        if (dhNorm && sDh && sDh !== dhNorm) return;
+        const baseCode = typeof spoolBaseTagCode === 'function'
+          ? spoolBaseTagCode(s.number)
+          : stripTagInstanceSuffix(s.number);
+        const baseNorm = canonBaseKey(baseCode);
+        if (!baseNorm) return;
+        if (!dbPools.has(baseNorm)) dbPools.set(baseNorm, []);
+        dbPools.get(baseNorm).push(s);
+      });
+
+      const isFwSheet = pranchaIsFanWallSheet;
+      const allKeys = new Set([...pranchaCounts.keys(), ...dbPools.keys()]);
+      allKeys.forEach(baseNorm => {
+        let pool = dbPools.get(baseNorm) || [];
+        if (isFwSheet && pool.length > 1) {
+          const fwPool = pool.filter(s => s.area === 'fw-a' || s.area === 'fw-b');
+          if (fwPool.length) pool = fwPool;
+        }
+        const pranchaCount = pranchaCounts.get(baseNorm) || 0;
+        const total = Math.max(pranchaCount, pool.length);
+        const installed = pool.filter(s => s.status === 'installed').length;
+        const inYard = pool.filter(s => s.status === 'received').length;
+        const receivedTotal = installed + inYard;
+        const missing = Math.max(0, total - receivedTotal);
+        const locations = [...new Set(pool.map(s => s.receivedLocation).filter(Boolean))];
+        stockMap.set(baseNorm, {
+          total,
+          pranchaCount,
+          dbCount: pool.length,
+          installed,
+          inYard,
+          receivedTotal,
+          missing,
+          locations,
+          isRepeated: total > 1
+        });
+      });
+    } catch (err) {
+      console.warn('buildPranchaTagStockMap falhou:', err);
+    }
+
+    return stockMap;
+  }
+
   function renderPranchaHotspots() {
     const layer = $('pvHotspots');
     if (!layer) return;
@@ -3489,12 +3796,36 @@
 
     const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
     const areaName = curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '';
+    const stockMap = buildPranchaTagStockMap();
+    const supportMode = isAnySupportMode();
 
     const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all';
     layer.className = 'pv-hotspots mode-' + pranchaTagStyle + (hasFilter ? ' has-filter' : '');
     layer.innerHTML = pranchaTags.map((t, idx) => {
       const sp = findSpoolByTag(t.tag);
-      const stKey = getVisualStatusKey(sp);
+      let stKey = getVisualStatusKey(sp);
+      const rawBaseNorm = normalizeTag(t.baseTag || stripTagInstanceSuffix(t.tag));
+      const baseNorm = /^0+\d{1,4}$/.test(rawBaseNorm) ? rawBaseNorm.replace(/^0+/, '') : rawBaseNorm;
+      const stock = (!supportMode && !isValveTagCode(t.tag)) ? stockMap.get(baseNorm) : null;
+      let ratioBadge = '';
+      let stockTitleSuffix = '';
+
+      if (stock && stock.isRepeated) {
+        const isTerminal = stKey === 'installed' || stKey === 'installed-today' || stKey === 'rejected' || stKey === 'returned';
+        if (!isTerminal) {
+          if (stock.inYard > 0) {
+            stKey = stock.missing === 0 ? 'received' : 'received-partial';
+            ratioBadge = `<span class="pv-hotspot-ratio ${stock.missing === 0 ? 'is-full' : 'is-partial'}">${stock.receivedTotal}/${stock.total}</span>`;
+          } else {
+            stKey = 'not-started';
+          }
+        }
+        if (stock.receivedTotal > 0) {
+          const locTxt = stock.locations.length ? ` · 📍 ${stock.locations.join(', ')}` : '';
+          stockTitleSuffix = ` · Estoque na obra: ${stock.receivedTotal}/${stock.total} (${stock.inYard} no pátio, ${stock.installed} inst.)${locTxt}`;
+        }
+      }
+
       const visible = !hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(t.tag));
       if (!visible) {
         // Oculta apenas o texto da TAG fora do filtro usando caixa justa (sem invadir tubos/linhas do desenho)
@@ -3508,8 +3839,10 @@
       const boxStyle = pranchaTagStyle === 'clean'
         ? `left:${(t.xPct * 100).toFixed(3)}%;top:${(t.yPct * 100).toFixed(3)}%;width:${((t.wPct || 0.012) * 100).toFixed(3)}%;height:${((t.hPct || 0.009) * 100).toFixed(3)}%;--pv-c:${st.css};--pv-bg:${st.bg};--pv-bd:${st.border};`
         : `left:${(t.xPct * 100).toFixed(3)}%;top:${(t.yPct * 100).toFixed(3)}%;--pv-c:${st.css};--pv-bg:${st.bg};--pv-bd:${st.border};`;
-      const innerTxt = pranchaTagStyle === 'clean' ? '' : escHtml(t.tag);
-      return `<button type="button" class="pv-hotspot ${pranchaTagStyle === 'clean' ? 'is-clean' : 'is-pill'} ${hasFilter ? 'is-filter-match' : ''} ${isSelected ? 'is-selected' : ''} st-${stKey}" data-pv-tag="${escHtml(t.tag)}" data-pv-idx="${idx}" style="${boxStyle}" title="TAG ${escHtml(t.tag)} · ${st.label}">${innerTxt}</button>`;
+      const innerTxt = pranchaTagStyle === 'clean'
+        ? ''
+        : `${escHtml(t.tag)}${ratioBadge ? ` ${ratioBadge}` : ''}`;
+      return `<button type="button" class="pv-hotspot ${pranchaTagStyle === 'clean' ? 'is-clean' : 'is-pill'} ${hasFilter ? 'is-filter-match' : ''} ${isSelected ? 'is-selected' : ''} st-${stKey}" data-pv-tag="${escHtml(t.tag)}" data-pv-idx="${idx}" style="${boxStyle}" title="TAG ${escHtml(t.tag)} · ${st.label}${escHtml(stockTitleSuffix)}">${innerTxt}</button>`;
     }).join('');
 
     layer.querySelectorAll('.pv-hotspot').forEach(btn => {
@@ -4060,16 +4393,538 @@
     `;
   }
 
+  function getCadernoPreviewKey(cad) {
+    if (!cad) return '';
+    const revOv = revOverrides.get(String(cad.id || ''));
+    return `${cad.id || ''}::${revOv?.updatedAt || cad.file || cad.code || ''}`;
+  }
+
+  function supportCodeLooseKey(raw) {
+    const norm = normalizeSupportCode(raw);
+    const m = norm.match(/^([A-Z]{2,3})-0*(\d+[A-Z]?)$/);
+    return m ? `${m[1]}-${m[2]}` : norm;
+  }
+
+  function getCachedSupportInfo(baseCode) {
+    const norm = normalizeSupportCode(baseCode);
+    if (!norm) return null;
+    if (supportInfoCache.has(norm)) return supportInfoCache.get(norm);
+    const loose = supportCodeLooseKey(norm);
+    for (const [k, v] of supportInfoCache.entries()) {
+      if (supportCodeLooseKey(k) === loose) return v;
+    }
+    return null;
+  }
+
+  function findCadernoDocForPreview(cadernoId, cadernoCode, isSup) {
+    const primaryList = isSup ? getAllSupportCadernosPrioritized() : getAllSpoolCadernosPrioritized();
+    const fallbackList = customDocs || [];
+    const searchPools = [primaryList, fallbackList];
+    if (cadernoId) {
+      for (const pool of searchPools) {
+        const byId = pool.find(c => String(c.id) === String(cadernoId));
+        if (byId) return byId;
+      }
+    }
+    if (cadernoCode) {
+      const cleanCode = (s) => String(s || '').replace(/\.pdf$/i, '').trim().toUpperCase();
+      const normCode = cleanCode(cadernoCode);
+      const baseNorm = cleanCode(stripCopySuffix(normCode));
+      const grpKey = extractDocGroupKey(normCode);
+      for (const pool of searchPools) {
+        const byExact = pool.find(c => cleanCode(c.code) === normCode);
+        if (byExact) return byExact;
+      }
+      for (const pool of searchPools) {
+        const byBase = pool.find(c => cleanCode(stripCopySuffix(c.code)) === baseNorm);
+        if (byBase) return byBase;
+      }
+      if (grpKey) {
+        for (const pool of searchPools) {
+          const byGrp = pool.find(c => extractDocGroupKey(c.code) === grpKey);
+          if (byGrp) return byGrp;
+        }
+      }
+    }
+    return null;
+  }
+
+  async function getPreviewPdfDoc(cad) {
+    if (!cad) return null;
+    if (cadernoPdfDoc && activeCadernoId && cad.id === activeCadernoId) {
+      return cadernoPdfDoc;
+    }
+    const fKey = getCadernoPreviewKey(cad);
+    if (tagPreviewPdfCache.has(fKey)) {
+      const hit = tagPreviewPdfCache.get(fKey);
+      tagPreviewPdfCache.delete(fKey);
+      tagPreviewPdfCache.set(fKey, hit);
+      return hit;
+    }
+    const pdfjs = await ensurePdfJs();
+    const doc = await loadPdfDocument(pdfjs, cad);
+    tagPreviewPdfCache.set(fKey, doc);
+    while (tagPreviewPdfCache.size > 3) {
+      const oldestKey = tagPreviewPdfCache.keys().next().value;
+      const oldestDoc = tagPreviewPdfCache.get(oldestKey);
+      tagPreviewPdfCache.delete(oldestKey);
+      if (oldestDoc && oldestDoc !== cadernoPdfDoc && typeof oldestDoc.destroy === 'function') {
+        try { oldestDoc.destroy(); } catch (_) { }
+      }
+    }
+    return doc;
+  }
+
+  async function renderCadernoPagePreviewDataUrl(cad, pageNum, targetWidthPx = 680) {
+    const pNum = Math.max(1, parseInt(pageNum, 10) || 1);
+    const fKey = getCadernoPreviewKey(cad);
+    const cacheKey = `${fKey}::p${pNum}::w${targetWidthPx}`;
+    if (tagPreviewImgCache.has(cacheKey)) {
+      const hit = tagPreviewImgCache.get(cacheKey);
+      tagPreviewImgCache.delete(cacheKey);
+      tagPreviewImgCache.set(cacheKey, hit);
+      return hit;
+    }
+
+    const pdfDoc = await getPreviewPdfDoc(cad);
+    if (!pdfDoc || pNum > pdfDoc.numPages) return null;
+
+    const page = await pdfDoc.getPage(pNum);
+    const vp1 = page.getViewport({ scale: 1 });
+    const maxSide = Math.max(targetWidthPx * 1.4, 2200);
+    const desiredScale = targetWidthPx / Math.max(vp1.width, 1);
+    const cappedScale = Math.min(desiredScale, maxSide / Math.max(vp1.width, vp1.height, 1));
+    const vp = page.getViewport({ scale: Math.max(0.25, cappedScale) });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(vp.width));
+    canvas.height = Math.max(1, Math.round(vp.height));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+
+    const result = {
+      dataUrl: canvas.toDataURL('image/png'),
+      numPages: pdfDoc.numPages,
+      width: canvas.width,
+      height: canvas.height
+    };
+    canvas.width = 1;
+    canvas.height = 1;
+
+    tagPreviewImgCache.set(cacheKey, result);
+    while (tagPreviewImgCache.size > 60) {
+      const oldestKey = tagPreviewImgCache.keys().next().value;
+      tagPreviewImgCache.delete(oldestKey);
+    }
+    return result;
+  }
+
+  function closeTagDrawingLightbox() {
+    const lb = document.getElementById('pvDrawingLightbox');
+    if (lb) lb.remove();
+  }
+
+  async function openTagDrawingLightbox({ cad, pageNum, numPages, tag, isSup, initialDataUrl }) {
+    closeTagDrawingLightbox();
+    let zoomPct = 100;
+    const titleLabel = `${isSup ? '🔩 Suporte' : '🧵 Spool TAG'} ${tag}`;
+    const subLabel = `${cad.code} · Pág. ${pageNum}${numPages ? `/${numPages}` : ''}`;
+
+    const overlay = document.createElement('div');
+    overlay.id = 'pvDrawingLightbox';
+    overlay.className = 'pv-drawing-lightbox';
+    overlay.innerHTML = `
+      <div class="pv-drawing-lb-card" role="dialog" aria-modal="true" aria-label="Desenho ${escHtml(tag)}">
+        <div class="pv-drawing-lb-head">
+          <div>
+            <strong>📐 ${escHtml(titleLabel)}</strong>
+            <span class="pv-drawing-lb-sub">${escHtml(subLabel)}</span>
+          </div>
+          <div class="pv-drawing-lb-tools">
+            <button type="button" class="pv-btn" id="pvLbZoomOut" title="Reduzir">−</button>
+            <span id="pvLbZoomLbl" class="pv-drawing-lb-zoom-lbl">100%</span>
+            <button type="button" class="pv-btn" id="pvLbZoomIn" title="Ampliar">+</button>
+            <button type="button" class="pv-btn" id="pvLbZoomReset" title="Ajustar">Ajustar</button>
+            <button type="button" class="pv-btn primary" id="pvLbOpenCad">📑 Abrir no Caderno</button>
+            <button type="button" class="pv-card-x" id="pvLbClose" aria-label="Fechar">×</button>
+          </div>
+        </div>
+        <div class="pv-drawing-lb-stage" id="pvLbStage">
+          ${initialDataUrl ? `<img id="pvLbImg" class="pv-drawing-lb-img" src="${initialDataUrl}" alt="Desenho ${escHtml(tag)}" />` : `<div id="pvLbLoading" class="pv-drawing-loading" style="min-width:240px;">⏳ Carregando página ${pageNum} em alta resolução…</div><img id="pvLbImg" class="pv-drawing-lb-img" alt="Desenho ${escHtml(tag)}" hidden />`}
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const stageEl = overlay.querySelector('#pvLbStage');
+    const imgEl = overlay.querySelector('#pvLbImg');
+    const lblEl = overlay.querySelector('#pvLbZoomLbl');
+    if (imgEl) imgEl.draggable = false;
+
+    let baseFitW = 0;
+    let ultraHdRequested = false;
+    const ensureBaseFitWidth = () => {
+      if (baseFitW > 80) return baseFitW;
+      if (imgEl && !imgEl.hidden && imgEl.clientWidth > 80) {
+        baseFitW = imgEl.clientWidth;
+      } else if (stageEl) {
+        baseFitW = Math.max(320, Math.round(stageEl.clientWidth * 0.55));
+      }
+      return baseFitW || 520;
+    };
+
+    const maybeLoadUltraHd = () => {
+      if (ultraHdRequested || zoomPct < 180) return;
+      ultraHdRequested = true;
+      renderCadernoPagePreviewDataUrl(cad, pageNum, 2600).then(uhd => {
+        if (uhd?.dataUrl && document.body.contains(overlay) && imgEl) {
+          imgEl.src = uhd.dataUrl;
+        }
+      }).catch(() => { });
+    };
+
+    const applyLbZoom = (nextZoom, focusClientX = null, focusClientY = null) => {
+      if (!imgEl || !stageEl) return;
+      const clamped = Math.max(50, Math.min(500, Math.round(nextZoom)));
+      const fitW = ensureBaseFitWidth();
+      const prevRect = imgEl.getBoundingClientRect();
+      const stageRect = stageEl.getBoundingClientRect();
+      const relX = (focusClientX !== null && prevRect.width > 0)
+        ? (focusClientX - prevRect.left) / prevRect.width
+        : 0.5;
+      const relY = (focusClientY !== null && prevRect.height > 0)
+        ? (focusClientY - prevRect.top) / prevRect.height
+        : 0.5;
+      const anchorViewX = focusClientX !== null ? (focusClientX - stageRect.left) : (stageRect.width * 0.5);
+      const anchorViewY = focusClientY !== null ? (focusClientY - stageRect.top) : (stageRect.height * 0.5);
+
+      zoomPct = clamped;
+      if (zoomPct === 100) {
+        imgEl.style.width = '';
+        imgEl.style.maxWidth = '100%';
+        imgEl.style.maxHeight = '100%';
+        stageEl.classList.remove('is-zoomed');
+        stageEl.scrollLeft = 0;
+        stageEl.scrollTop = 0;
+      } else {
+        imgEl.style.maxWidth = 'none';
+        imgEl.style.maxHeight = 'none';
+        imgEl.style.width = `${Math.max(180, Math.round(fitW * (zoomPct / 100)))}px`;
+        stageEl.classList.toggle('is-zoomed', zoomPct > 100);
+        requestAnimationFrame(() => {
+          const newW = imgEl.offsetWidth || 1;
+          const newH = imgEl.offsetHeight || 1;
+          stageEl.scrollLeft = Math.max(0, imgEl.offsetLeft + relX * newW - anchorViewX);
+          stageEl.scrollTop = Math.max(0, imgEl.offsetTop + relY * newH - anchorViewY);
+        });
+      }
+      if (lblEl) lblEl.textContent = `${zoomPct}%`;
+      maybeLoadUltraHd();
+    };
+
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        doClose();
+      } else if (ev.key === '+' || ev.key === '=') {
+        ev.preventDefault();
+        applyLbZoom(zoomPct * 1.25);
+      } else if (ev.key === '-' || ev.key === '_') {
+        ev.preventDefault();
+        applyLbZoom(zoomPct / 1.25);
+      } else if (ev.key === '0') {
+        ev.preventDefault();
+        applyLbZoom(100);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    const doClose = () => {
+      document.removeEventListener('keydown', onKeyDown);
+      closeTagDrawingLightbox();
+    };
+
+    // Zoom com a rodinha do mouse focado no cursor
+    if (stageEl) {
+      stageEl.addEventListener('wheel', (ev) => {
+        ev.preventDefault();
+        const factor = ev.deltaY < 0 ? 1.18 : (1 / 1.18);
+        applyLbZoom(zoomPct * factor, ev.clientX, ev.clientY);
+      }, { passive: false });
+
+      // Duplo clique alterna entre Ajustar (100%) e Zoom 240% no ponto clicado
+      stageEl.addEventListener('dblclick', (ev) => {
+        ev.preventDefault();
+        if (zoomPct <= 110) applyLbZoom(240, ev.clientX, ev.clientY);
+        else applyLbZoom(100);
+      });
+
+      // Arrastar com o mouse para mover o desenho ampliado
+      let dragging = false;
+      let dragStartX = 0, dragStartY = 0, startScrollL = 0, startScrollT = 0;
+      stageEl.addEventListener('mousedown', (ev) => {
+        if (ev.button !== 0 || zoomPct <= 100) return;
+        dragging = true;
+        dragStartX = ev.clientX;
+        dragStartY = ev.clientY;
+        startScrollL = stageEl.scrollLeft;
+        startScrollT = stageEl.scrollTop;
+        stageEl.classList.add('is-dragging');
+        ev.preventDefault();
+      });
+      const onMouseMove = (ev) => {
+        if (!dragging) return;
+        stageEl.scrollLeft = startScrollL - (ev.clientX - dragStartX);
+        stageEl.scrollTop = startScrollT - (ev.clientY - dragStartY);
+      };
+      const onMouseUp = () => {
+        if (!dragging) return;
+        dragging = false;
+        stageEl.classList.remove('is-dragging');
+      };
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+
+      // Pinça (pinch-to-zoom) em telas sensíveis ao toque
+      let pinchStartDist = 0;
+      let pinchStartZoom = 100;
+      stageEl.addEventListener('touchstart', (ev) => {
+        if (ev.touches.length === 2) {
+          pinchStartDist = Math.hypot(
+            ev.touches[0].clientX - ev.touches[1].clientX,
+            ev.touches[0].clientY - ev.touches[1].clientY
+          );
+          pinchStartZoom = zoomPct;
+        }
+      }, { passive: true });
+      stageEl.addEventListener('touchmove', (ev) => {
+        if (ev.touches.length === 2 && pinchStartDist > 10) {
+          ev.preventDefault();
+          const dist = Math.hypot(
+            ev.touches[0].clientX - ev.touches[1].clientX,
+            ev.touches[0].clientY - ev.touches[1].clientY
+          );
+          const midX = (ev.touches[0].clientX + ev.touches[1].clientX) * 0.5;
+          const midY = (ev.touches[0].clientY + ev.touches[1].clientY) * 0.5;
+          applyLbZoom(pinchStartZoom * (dist / pinchStartDist), midX, midY);
+        }
+      }, { passive: false });
+
+      const origClose = doClose;
+      overlay.querySelector('#pvLbClose').onclick = () => {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+        origClose();
+      };
+      overlay.addEventListener('click', (ev) => {
+        if (ev.target === overlay) {
+          window.removeEventListener('mousemove', onMouseMove);
+          window.removeEventListener('mouseup', onMouseUp);
+          origClose();
+        }
+      });
+    } else {
+      overlay.querySelector('#pvLbClose').onclick = doClose;
+      overlay.addEventListener('click', (ev) => { if (ev.target === overlay) doClose(); });
+    }
+
+    overlay.querySelector('#pvLbZoomIn').onclick = () => applyLbZoom(zoomPct * 1.28);
+    overlay.querySelector('#pvLbZoomOut').onclick = () => applyLbZoom(zoomPct / 1.28);
+    overlay.querySelector('#pvLbZoomReset').onclick = () => applyLbZoom(100);
+    overlay.querySelector('#pvLbOpenCad').onclick = () => {
+      doClose();
+      openCadernoAtTag(cad.id, tag);
+    };
+
+    try {
+      const hi = await renderCadernoPagePreviewDataUrl(cad, pageNum, 1650);
+      if (hi?.dataUrl && document.body.contains(overlay) && imgEl) {
+        const loadingEl = overlay.querySelector('#pvLbLoading');
+        if (loadingEl) loadingEl.remove();
+        imgEl.hidden = false;
+        imgEl.src = hi.dataUrl;
+        imgEl.onload = () => {
+          if (zoomPct === 100 && imgEl.clientWidth > 80) baseFitW = imgEl.clientWidth;
+        };
+      }
+    } catch (_) { }
+  }
+
+  function renderStraightPipeSvg(info, tag) {
+    const baseTag = stripTagInstanceSuffix(tag);
+    const diam = info?.diameter || '—';
+    const lenMmTxt = info?.lengthMm ? `${formatMmBr(info.lengthMm)} mm` : '';
+    const lenMTxt = info?.lengthMm
+      ? `(${(info.lengthMm / 1000).toFixed(2).replace('.', ',')} m)`
+      : (info?.lengthMeters ? `${Number(info.lengthMeters).toFixed(2).replace('.', ',')} m` : '');
+    const dimLabel = [lenMmTxt, lenMTxt].filter(Boolean).join(' ') || 'Comprimento conf. tabela';
+    const extRaw = String(info?.extremidades || 'Ranhurado').trim();
+    const isGrooved = /ranhur|groov|victaulic/i.test(extRaw) || !extRaw;
+    const isFlanged = /flang/i.test(extRaw);
+    const qtyTxt = info?.qty && info.qty > 1 ? ` · ${info.qty} un.` : '';
+
+    return `
+      <svg class="pv-pipe-svg" viewBox="0 0 320 148" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Desenho esquemático tubo reto TAG ${escHtml(baseTag)}">
+        <defs>
+          <linearGradient id="pvPipeGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#e2e8f0" />
+            <stop offset="28%" stop-color="#f8fafc" />
+            <stop offset="62%" stop-color="#cbd5e1" />
+            <stop offset="100%" stop-color="#94a3b8" />
+          </linearGradient>
+        </defs>
+        <rect x="0" y="0" width="320" height="148" fill="#ffffff" />
+        <!-- Cota de comprimento (topo) -->
+        <line x1="48" y1="24" x2="48" y2="56" stroke="#64748b" stroke-width="1" stroke-dasharray="2,2" />
+        <line x1="272" y1="24" x2="272" y2="56" stroke="#64748b" stroke-width="1" stroke-dasharray="2,2" />
+        <line x1="50" y1="30" x2="270" y2="30" stroke="#0f766e" stroke-width="1.4" />
+        <polygon points="48,30 56,26.5 56,33.5" fill="#0f766e" />
+        <polygon points="272,30 264,26.5 264,33.5" fill="#0f766e" />
+        <rect x="92" y="13" width="136" height="18" rx="4" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1" />
+        <text x="160" y="25.5" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="800" fill="#0f766e">L = ${escHtml(dimLabel)}</text>
+
+        <!-- Corpo do tubo -->
+        <rect x="48" y="56" width="224" height="40" rx="2" fill="url(#pvPipeGrad)" stroke="#334155" stroke-width="1.8" />
+        <!-- Linha de centro -->
+        <line x1="36" y1="76" x2="284" y2="76" stroke="#0ea5e9" stroke-width="0.9" stroke-dasharray="10,4,2,4" />
+
+        ${isGrooved ? `
+          <!-- Ranhuras (extremidades ranhuradas) -->
+          <rect x="57" y="55" width="4.5" height="42" fill="#475569" />
+          <rect x="258.5" y="55" width="4.5" height="42" fill="#475569" />
+        ` : isFlanged ? `
+          <!-- Flanges nas extremidades -->
+          <rect x="43" y="47" width="8" height="58" rx="1.5" fill="#64748b" stroke="#1e293b" stroke-width="1.4" />
+          <rect x="269" y="47" width="8" height="58" rx="1.5" fill="#64748b" stroke="#1e293b" stroke-width="1.4" />
+        ` : ''}
+
+        <!-- Cota de diâmetro (esquerda) -->
+        <line x1="28" y1="56" x2="46" y2="56" stroke="#64748b" stroke-width="1" />
+        <line x1="28" y1="96" x2="46" y2="96" stroke="#64748b" stroke-width="1" />
+        <line x1="33" y1="58" x2="33" y2="94" stroke="#0f172a" stroke-width="1.3" />
+        <polygon points="33,56 30,63 36,63" fill="#0f172a" />
+        <polygon points="33,96 30,89 36,89" fill="#0f172a" />
+        <text x="16" y="79" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="800" fill="#0f172a">Ø ${escHtml(diam)}</text>
+
+        <!-- Etiqueta central TAG -->
+        <rect x="112" y="64" width="96" height="24" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#1e293b" stroke-width="1.2" />
+        <text x="160" y="79.5" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="800" fill="#0f172a">TAG ${escHtml(baseTag)}</text>
+
+        <!-- Rodapé técnico -->
+        <text x="160" y="116" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700" fill="#334155">Tubo Reto · ${escHtml(extRaw)}${escHtml(qtyTxt)}</text>
+        <text x="160" y="133" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="9.5" font-weight="600" fill="#64748b">Sem isométrico individual no PDF (consta na Tabela de Tubos Ranhurados)</text>
+      </svg>
+    `;
+  }
+
+  async function renderTagDrawingPreviewIntoBox(boxEl, info, { tag, isSup, token, hideOnMiss = true }) {
+    if (!boxEl || !info || !info.page) {
+      if (boxEl && hideOnMiss) boxEl.hidden = true;
+      return false;
+    }
+    const cad = findCadernoDocForPreview(info.cadernoId, info.cadernoCode, isSup);
+    if (!cad) {
+      if (hideOnMiss) boxEl.hidden = true;
+      return false;
+    }
+    const pageNum = parseInt(info.page, 10) || 1;
+    const totalPages = info.numPages || cad.pages || '';
+    const titleTxt = isSup ? '📐 Desenho do Suporte' : '📐 Desenho do Spool';
+    boxEl.hidden = false;
+
+    // Tubos retos listados na "Tabela de Tubos Ranhurados" não possuem página de desenho individual no PDF:
+    // exibe desenho técnico esquemático com cotas reais (Ø, L, extremidades) + botão para abrir a tabela oficial do PDF.
+    if (!isSup && info.source === 'table') {
+      boxEl.innerHTML = `
+        <div class="pv-drawing-head">
+          <span class="pv-drawing-title">📐 Tubo Reto (Caderno)</span>
+          <div class="pv-drawing-head-right">
+            <span class="pv-drawing-meta">Tab. Pág. ${pageNum}${totalPages ? `/${totalPages}` : ''}</span>
+            <button type="button" class="pv-drawing-zoom-btn" id="pvTagDrawingZoomBtn" title="Ver tabela oficial no PDF">📄 Ver Tabela</button>
+          </div>
+        </div>
+        <div class="pv-drawing-frame pv-drawing-svg-wrap" id="pvTagDrawingFrameBtn" title="Clique para ver a tabela oficial no PDF">
+          ${renderStraightPipeSvg(info, tag)}
+        </div>
+      `;
+      const openTableLb = () => openTagDrawingLightbox({
+        cad,
+        pageNum,
+        numPages: totalPages,
+        tag,
+        isSup: false,
+        initialDataUrl: ''
+      });
+      const frameBtn = boxEl.querySelector('#pvTagDrawingFrameBtn');
+      const zoomBtn = boxEl.querySelector('#pvTagDrawingZoomBtn');
+      if (frameBtn) frameBtn.onclick = openTableLb;
+      if (zoomBtn) zoomBtn.onclick = openTableLb;
+      return true;
+    }
+
+    boxEl.innerHTML = `
+      <div class="pv-drawing-head">
+        <span class="pv-drawing-title">${titleTxt}</span>
+        <span class="pv-drawing-meta">Pág. ${pageNum}${totalPages ? `/${totalPages}` : ''}</span>
+      </div>
+      <div class="pv-drawing-loading">⏳ Renderizando desenho do caderno…</div>
+    `;
+
+    try {
+      const rendered = await renderCadernoPagePreviewDataUrl(cad, pageNum, 680);
+      const card = $('pvTagCard');
+      if (token !== tagPreviewRenderToken || pranchaSelectedTag !== tag || !card || card.hidden) return;
+      if (!rendered?.dataUrl) {
+        boxEl.hidden = true;
+        return;
+      }
+      const numP = rendered.numPages || totalPages;
+      boxEl.innerHTML = `
+        <div class="pv-drawing-head">
+          <span class="pv-drawing-title">${titleTxt}</span>
+          <div class="pv-drawing-head-right">
+            <span class="pv-drawing-meta">Pág. ${pageNum}${numP ? `/${numP}` : ''}</span>
+            <button type="button" class="pv-drawing-zoom-btn" id="pvTagDrawingZoomBtn" title="Ampliar desenho">🔍 Ampliar</button>
+          </div>
+        </div>
+        <button type="button" class="pv-drawing-frame" id="pvTagDrawingFrameBtn" title="Clique para ampliar o desenho">
+          <img class="pv-drawing-img" src="${rendered.dataUrl}" alt="Desenho ${escHtml(tag)} (${escHtml(cad.code)} pág. ${pageNum})" />
+        </button>
+      `;
+      const openLb = () => openTagDrawingLightbox({
+        cad,
+        pageNum,
+        numPages: numP,
+        tag,
+        isSup,
+        initialDataUrl: rendered.dataUrl
+      });
+      const frameBtn = boxEl.querySelector('#pvTagDrawingFrameBtn');
+      const zoomBtn = boxEl.querySelector('#pvTagDrawingZoomBtn');
+      if (frameBtn) frameBtn.onclick = openLb;
+      if (zoomBtn) zoomBtn.onclick = openLb;
+      return true;
+    } catch (err) {
+      console.warn('ProjetosVistas: falha ao renderizar miniatura do caderno:', err);
+      if (token === tagPreviewRenderToken && boxEl && hideOnMiss) {
+        boxEl.hidden = true;
+      }
+      return false;
+    }
+  }
+
   function showTagInspectorCard(tag, areaName = '') {
     const card = $('pvTagCard');
     if (!card) return;
+    const previewToken = ++tagPreviewRenderToken;
     const sp = findSpoolByTag(tag);
     const stKey = getVisualStatusKey(sp);
     const st = STATUS_META[stKey] || STATUS_META['not-started'];
     const dhCode = getActiveDhCode();
     const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
     const caderno = findCadernoForTag(tag);
-    const isSup = isSupportMode();
+    const isSup = isSupportMode() || SUPPORT_TAG_FLEX_RE.test(String(tag || ''));
+    SUPPORT_TAG_FLEX_RE.lastIndex = 0;
     const baseTagStr = stripTagInstanceSuffix(tag);
     const baseCode = isSup ? normalizeSupportCode(baseTagStr) : normalizeTag(baseTagStr);
     const sameTypeItems = isSup
@@ -4080,7 +4935,7 @@
       const rec = findSpoolByTag(t.tag);
       return rec && rec.status === 'installed';
     }).length;
-    const cachedSupInfo = isSup ? supportInfoCache.get(baseCode) : null;
+    const cachedSupInfo = isSup ? getCachedSupportInfo(baseCode) : null;
     const cachedSpoolInfo = !isSup ? spoolInfoCache.get(baseCode) : null;
     const techHtml = isSup
       ? renderSupportTechHtml(cachedSupInfo, sp)
@@ -4089,6 +4944,10 @@
     const allSpoolCads = !isSup ? getAllSpoolCadernosPrioritized(curPrancha, tag) : [];
     const hasSpoolCadernos = !isSup && allSpoolCads.length > 0;
     const targetPage = cachedSupInfo?.page || cachedSpoolInfo?.page || sp?.cadernoPage || null;
+    const initialPreviewInfo = isSup
+      ? (cachedSupInfo || (sp?.cadernoCode && sp?.cadernoPage ? { cadernoCode: sp.cadernoCode, page: sp.cadernoPage } : null))
+      : (cachedSpoolInfo || (sp?.cadernoCode && sp?.cadernoPage ? { cadernoCode: sp.cadernoCode, page: sp.cadernoPage } : null));
+    const canHaveDrawing = !isValveTagCode(tag) && Boolean(initialPreviewInfo?.page || hasSupportCadernos || hasSpoolCadernos);
     const len = !isSup && sp && typeof spoolLengthMeters === 'function' ? spoolLengthMeters(sp) : (sp?.lengthMeters || null);
     const sector = sp && typeof spoolSectorDisplayName === 'function'
       ? spoolSectorDisplayName(sp)
@@ -4096,6 +4955,21 @@
 
     const activeChUnit = !isSup ? getActiveChillerUnit() : null;
     const displayTagHeading = activeChUnit ? `${tag} · ${activeChUnit.id}` : tag;
+    const tagStock = (!isSup && !isValveTagCode(tag)) ? buildPranchaTagStockMap().get(baseCode) : null;
+    const stockBoxHtml = (tagStock && tagStock.isRepeated) ? `
+      <div class="pv-stock-box ${tagStock.inYard > 0 ? 'has-stock' : ''}">
+        <div class="pv-stock-box-head">
+          <strong>🟡 Estoque na Obra — TAG ${escHtml(baseTagStr)}</strong>
+          <span class="pv-stock-ratio">${tagStock.receivedTotal}/${tagStock.total} recebidos</span>
+        </div>
+        <div class="pv-stock-box-meta">
+          <span>🟡 Livres no pátio: <b>${tagStock.inYard}</b></span>
+          <span>🟢 Instalados: <b>${tagStock.installed}</b></span>
+          <span>⚪ Faltam chegar: <b>${tagStock.missing}</b></span>
+        </div>
+        ${tagStock.locations.length ? `<div class="pv-stock-box-loc">📍 Local de descarga: <b>${escHtml(tagStock.locations.join(', '))}</b></div>` : ''}
+      </div>
+    ` : '';
 
     card.innerHTML = `
       <div class="pv-card-head">
@@ -4106,6 +4980,16 @@
         </div>
         <button type="button" class="pv-card-x" id="pvTagCardClose" aria-label="Fechar">×</button>
       </div>
+      ${stockBoxHtml}
+      ${canHaveDrawing ? `
+        <div id="pvTagDrawingBox" class="pv-drawing-box">
+          <div class="pv-drawing-head">
+            <span class="pv-drawing-title">${isSup ? '📐 Desenho do Suporte' : '📐 Desenho do Spool'}</span>
+            ${targetPage ? `<span class="pv-drawing-meta">Pág. ${targetPage}</span>` : ''}
+          </div>
+          <div class="pv-drawing-loading">⏳ Carregando desenho do caderno…</div>
+        </div>
+      ` : ''}
       ${!isSup && (hasSpoolCadernos || techHtml) ? `
         <div id="pvSpoolTechInfo" class="pv-sup-tech-box">
           ${techHtml || `<div class="pv-sup-tech-loading">⏳ Lendo diâmetro, dimensão e conexões de ${escHtml(tag)} no caderno…</div>`}
@@ -4137,6 +5021,7 @@
         <button type="button" class="pv-st-btn ${sp?.status === 'not-started' ? 'active-gray' : ''}" data-pv-st="not-started">⚪ Pendente</button>
       </div>
       <div class="pv-card-actions">
+        ${!isSup && !isValveTagCode(tag) ? `<button type="button" class="pv-btn" id="pvQuickReceiveTagBtn" style="background:#fef3c7;color:#92400e;border-color:#f59e0b;font-weight:800;">📥 Receber ${escHtml(baseTagStr)}</button>` : ''}
         ${(caderno || hasSupportCadernos || hasSpoolCadernos) ? `<button type="button" class="pv-btn primary" id="pvOpenCadernoForTag">📑 Abrir Ficha no Caderno${targetPage ? ` (Pág. ${targetPage})` : ''}</button>` : ''}
         ${sp ? `<button type="button" class="pv-btn" id="pvOpenSpoolModal">📝 Ficha / Obs</button>`
         : `<button type="button" class="pv-btn" id="pvRegisterTag">➕ Cadastrar no Controle</button>`}
@@ -4144,21 +5029,58 @@
     `;
     card.hidden = false;
 
+    const drawingBox = $('pvTagDrawingBox');
+    let initialDrawingRendered = false;
+    if (drawingBox && initialPreviewInfo?.page) {
+      const willFallbackLookup = (isSup && !cachedSupInfo && hasSupportCadernos) || (!isSup && !cachedSpoolInfo && hasSpoolCadernos);
+      renderTagDrawingPreviewIntoBox(drawingBox, initialPreviewInfo, {
+        tag,
+        isSup,
+        token: previewToken,
+        hideOnMiss: !willFallbackLookup
+      }).then(ok => { initialDrawingRendered = Boolean(ok); });
+    }
+
     if (isSup && !cachedSupInfo && hasSupportCadernos) {
       lookupSupportInfoInCadernos(baseCode, { silent: true }).then(info => {
         if (pranchaSelectedTag !== tag || card.hidden) return;
         const box = $('pvSupportTechInfo');
         const btn = $('pvOpenCadernoForTag');
+        const dBox = $('pvTagDrawingBox');
         if (info) {
           if (box) box.innerHTML = renderSupportTechHtml(info, sp) || `<div class="pv-sup-tech-loading">Localizado em ${escHtml(info.cadernoCode)} · Pág. ${info.page}.</div>`;
           if (btn && info.page) {
             btn.textContent = `📑 Abrir Ficha no Caderno (Pág. ${info.page})`;
             btn.onclick = () => openCadernoAtTag(info.cadernoId, tag);
           }
-        } else if (box && !techHtml) {
-          box.innerHTML = `<div class="pv-sup-tech-loading">Ficha de ${escHtml(baseCode)} não encontrada nos cadernos carregados.</div>`;
+          if (dBox && info.page) {
+            renderTagDrawingPreviewIntoBox(dBox, info, { tag, isSup: true, token: previewToken, hideOnMiss: true });
+          } else if (dBox && !initialDrawingRendered) {
+            dBox.hidden = true;
+          }
+        } else {
+          if (box && !techHtml) {
+            box.innerHTML = `<div class="pv-sup-tech-loading">Ficha de ${escHtml(baseCode)} não encontrada nos cadernos carregados.</div>`;
+          }
+          if (dBox && !initialDrawingRendered) {
+            const supCads = getAllSupportCadernosPrioritized(curPrancha);
+            const cadNames = supCads.map(c => c.code).slice(0, 5).join(', ');
+            dBox.hidden = false;
+            dBox.innerHTML = `
+              <div class="pv-drawing-head">
+                <span class="pv-drawing-title">📐 Desenho do Suporte</span>
+              </div>
+              <div class="pv-drawing-loading" style="text-align:left;padding:8px 10px;line-height:1.4;">
+                <b>${escHtml(baseCode)}</b> não consta nos ${supCads.length} caderno(s) de suportes carregado(s)${cadNames ? ` (${escHtml(cadNames)}${supCads.length > 5 ? '…' : ''})` : ''}.<br>
+                <span style="font-weight:500;">Suba o caderno <b>DF-SUP</b> correspondente em <b>📤 Subir PDF</b> para exibir o desenho aqui.</span>
+              </div>
+            `;
+          }
         }
-      }).catch(() => { });
+      }).catch(() => {
+        const dBox = $('pvTagDrawingBox');
+        if (dBox && !initialDrawingRendered) dBox.hidden = true;
+      });
     }
 
     if (!isSup && !cachedSpoolInfo && hasSpoolCadernos) {
@@ -4166,6 +5088,7 @@
         if (pranchaSelectedTag !== tag || card.hidden) return;
         const box = $('pvSpoolTechInfo');
         const btn = $('pvOpenCadernoForTag');
+        const dBox = $('pvTagDrawingBox');
         if (info) {
           if (sp) {
             let changed = false;
@@ -4180,11 +5103,22 @@
             btn.textContent = `📑 Abrir Ficha no Caderno (Pág. ${info.page})`;
             btn.onclick = () => openCadernoAtTag(info.cadernoId, tag);
           }
-        } else if (box && !techHtml) {
-          const cadNames = allSpoolCads.map(c => c.code).slice(0, 8).join(', ');
-          box.innerHTML = `<div class="pv-sup-tech-loading">TAG ${escHtml(tag)} não encontrada nos ${allSpoolCads.length} caderno(s) carregado(s).<br><span style="font-weight:500;opacity:.85;">Verificados: ${escHtml(cadNames)}${allSpoolCads.length > 8 ? '…' : ''}.</span><br>Suba o caderno desta revisão em <b>Subir PDF</b>.</div>`;
+          if (dBox && info.page) {
+            renderTagDrawingPreviewIntoBox(dBox, info, { tag, isSup: false, token: previewToken });
+          } else if (dBox && !initialPreviewInfo?.page) {
+            dBox.hidden = true;
+          }
+        } else {
+          if (box && !techHtml) {
+            const cadNames = allSpoolCads.map(c => c.code).slice(0, 8).join(', ');
+            box.innerHTML = `<div class="pv-sup-tech-loading">TAG ${escHtml(tag)} não encontrada nos ${allSpoolCads.length} caderno(s) carregado(s).<br><span style="font-weight:500;opacity:.85;">Verificados: ${escHtml(cadNames)}${allSpoolCads.length > 8 ? '…' : ''}.</span><br>Suba o caderno desta revisão em <b>Subir PDF</b>.</div>`;
+          }
+          if (dBox && !initialPreviewInfo?.page) dBox.hidden = true;
         }
-      }).catch(() => { });
+      }).catch(() => {
+        const dBox = $('pvTagDrawingBox');
+        if (dBox && !initialPreviewInfo?.page) dBox.hidden = true;
+      });
     }
 
     $('pvTagCardClose').onclick = () => {
@@ -4198,6 +5132,14 @@
         showTagInspectorCard(tag, areaName);
       };
     });
+    const quickRecBtn = $('pvQuickReceiveTagBtn');
+    if (quickRecBtn) {
+      quickRecBtn.onclick = () => {
+        if (typeof spoolOpenQuickReceiveModal === 'function') {
+          spoolOpenQuickReceiveModal(baseTagStr);
+        }
+      };
+    }
     const openCadBtn = $('pvOpenCadernoForTag');
     if (openCadBtn && (caderno || hasSupportCadernos || hasSpoolCadernos)) {
       openCadBtn.onclick = () => openCadernoAtTag(cachedSupInfo?.cadernoId || cachedSpoolInfo?.cadernoId || caderno?.id || null, tag);
@@ -5685,9 +6627,10 @@
     const list = getActiveSheetList();
     const icon = isSupportMode() ? '🔩' : '📐';
     if (el) {
-      el.innerHTML = list.map(p =>
-        `<option value="${escHtml(p.id)}" ${p.id === activePranchaId ? 'selected' : ''}>${icon} [${escHtml(p.pavimento)}] ${escHtml(p.code)} — ${escHtml(p.area)}</option>`
-      ).join('');
+      el.innerHTML = list.map(p => {
+        const suffix = (!p.customRenamed && p.area) ? ` — ${escHtml(p.area)}` : '';
+        return `<option value="${escHtml(p.id)}" ${p.id === activePranchaId ? 'selected' : ''}>${icon} [${escHtml(p.pavimento)}] ${escHtml(p.code)}${suffix}</option>`;
+      }).join('');
     }
     const hasDoc = Boolean(activePranchaId && list.some(p => p.id === activePranchaId));
     const renBtn = $('pvBtnRenamePrancha');
@@ -6025,18 +6968,18 @@
         <div class="pv-ch-grp">
           <span class="pv-ch-side-lbl">${escHtml(label)}:</span>
           ${arr.map(u => {
-            const st = statsByUnit.get(u.id) || { total: 0, installed: 0, pct: 0, received: 0, receivedPct: 0, state: 'pending' };
-            const isActive = isTyp && activeUnit && activeUnit.id === u.id;
-            const title = `${u.label} (${u.id}) · Instalados: ${st.installed}/${st.total} (${st.pct}%) · Recebidos: ${st.received}/${st.total} (${st.receivedPct}%) · Hoje: ${st.installedToday}`;
-            const pctHtml = st.total
-              ? `🟡${st.receivedPct}% · 🟢${st.pct}%`
-              : '—';
-            return `<button type="button" class="pv-ch-pill st-${st.state} ${isActive ? 'on' : ''}" data-ch-unit="${escHtml(u.id)}" title="${escHtml(title)}">
+        const st = statsByUnit.get(u.id) || { total: 0, installed: 0, pct: 0, received: 0, receivedPct: 0, state: 'pending' };
+        const isActive = isTyp && activeUnit && activeUnit.id === u.id;
+        const title = `${u.label} (${u.id}) · Instalados: ${st.installed}/${st.total} (${st.pct}%) · Recebidos: ${st.received}/${st.total} (${st.receivedPct}%) · Hoje: ${st.installedToday}`;
+        const pctHtml = st.total
+          ? `🟡${st.receivedPct}% · 🟢${st.pct}%`
+          : '—';
+        return `<button type="button" class="pv-ch-pill st-${st.state} ${isActive ? 'on' : ''}" data-ch-unit="${escHtml(u.id)}" title="${escHtml(title)}">
               <span class="pv-ch-dot"></span>
               <span class="pv-ch-code">${escHtml(u.id)}</span>
               <span class="pv-ch-pct">${pctHtml}</span>
             </button>`;
-          }).join('')}
+      }).join('')}
         </div>
       `;
     };
@@ -7559,7 +8502,8 @@
 
   async function indexSupportCaderno(cad, existingDoc = null, { silent = false } = {}) {
     if (!cad) return new Map();
-    const key = cad.id + '::' + (cad.file || cad.code || '');
+    const revOv = revOverrides.get(String(cad.id || ''));
+    const key = `${cad.id}::${revOv?.updatedAt || cad.file || cad.code || ''}`;
     let index = cadernoTagIndexCache.get(key);
     if (index && supportCadernoIndexedKeys.has(key)) return index;
 
@@ -7572,7 +8516,7 @@
     let doc = existingDoc;
     let shouldDestroy = false;
     if (!doc) {
-      if (!cad.arrayBuffer && !cad.storagePath && !cad.file) return index;
+      if (!revOv?.arrayBuffer && !revOv?.storagePath && !cad.arrayBuffer && !cad.storagePath && !cad.file) return index;
       doc = await loadPdfDocument(pdfjs, cad);
       shouldDestroy = true;
     }
@@ -7637,23 +8581,35 @@
   async function lookupSupportInfoInCadernos(baseCode, { silent = true } = {}) {
     const norm = normalizeSupportCode(String(baseCode || '').replace(/\s*#\d+$/, ''));
     if (!norm) return null;
-    if (supportInfoCache.has(norm)) return supportInfoCache.get(norm);
+    const cachedHit = getCachedSupportInfo(norm);
+    if (cachedHit) return cachedHit;
     if (supportLookupInFlight.has(norm)) return supportLookupInFlight.get(norm);
 
+    const loose = supportCodeLooseKey(norm);
     const job = (async () => {
       const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId) || null;
       const cadernos = getAllSupportCadernosPrioritized(curPrancha);
       for (const cad of cadernos) {
         try {
           const idx = await indexSupportCaderno(cad, null, { silent });
-          if (supportInfoCache.has(norm)) return supportInfoCache.get(norm);
-          if (idx.has(norm)) {
+          const afterHit = getCachedSupportInfo(norm);
+          if (afterHit) return afterHit;
+          let matchedPage = idx.has(norm) ? idx.get(norm) : null;
+          if (!matchedPage) {
+            for (const [k, p] of idx.entries()) {
+              if (supportCodeLooseKey(k) === loose) {
+                matchedPage = p;
+                break;
+              }
+            }
+          }
+          if (matchedPage) {
             return {
               code: norm,
               cadernoId: cad.id,
               cadernoCode: cad.code,
               dhId: cad.dhId || activeDhId,
-              page: idx.get(norm),
+              page: matchedPage,
               numPages: cad.pages || 0,
               diameter: '',
               structure: [],
@@ -7834,9 +8790,10 @@
     const sel = $('pvCadSelect');
     if (!sel) return;
     const list = getCadernosList();
-    sel.innerHTML = list.map(c =>
-      `<option value="${escHtml(c.id)}" ${c.id === activeCadernoId ? 'selected' : ''}>📑 [${escHtml(c.pavimento)}] ${escHtml(c.code)} — ${escHtml(c.area)} (${c.pages || '?'} pág.)</option>`
-    ).join('');
+    sel.innerHTML = list.map(c => {
+      const suffix = (!c.customRenamed && c.area) ? ` — ${escHtml(c.area)}` : '';
+      return `<option value="${escHtml(c.id)}" ${c.id === activeCadernoId ? 'selected' : ''}>📑 [${escHtml(c.pavimento)}] ${escHtml(c.code)}${suffix} (${c.pages || '?'} pág.)</option>`;
+    }).join('');
     const hasDoc = Boolean(activeCadernoId && list.some(c => c.id === activeCadernoId));
     const renBtn = $('pvBtnRenameCad');
     if (renBtn) renBtn.hidden = !hasDoc;
@@ -8119,11 +9076,12 @@
       if (typeof toast === 'function') toast('O nome do projeto não pode ficar em branco.', true);
       return false;
     }
-    if (newName === currentName) return false;
+    if (newName === currentName && doc.customRenamed) return false;
 
     if (customDoc) {
       customDoc.code = newName;
       customDoc.title = newName;
+      customDoc.customRenamed = true;
       customDoc.updatedAt = new Date().toISOString();
       await saveCustomDocToIdb(customDoc);
       pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
@@ -8617,7 +9575,7 @@
     const pad = Math.max(18, Math.round(sheetW * 0.012));
     octx.fillStyle = '#ffffff';
     octx.font = `800 ${titleSz}px system-ui, -apple-system, sans-serif`;
-    const prTitle = `${dhCode} · ${curPrancha?.code || 'Prancha 2D'}${curPrancha?.area ? ` — ${curPrancha.area}` : ''}`;
+    const prTitle = `${dhCode} · ${curPrancha?.code || 'Prancha 2D'}${(!curPrancha?.customRenamed && curPrancha?.area) ? ` — ${curPrancha.area}` : ''}`;
     octx.fillText(prTitle, pad, Math.round(headH * 0.46));
 
     octx.fillStyle = '#cbd5e1';
@@ -8958,7 +9916,7 @@
       <img src="${baseOrigin}assets/heating-cooling-logo.png" alt="Heating Cooling" onerror="this.style.display='none'" />
       <div class="hdr-mid">
         <h1>Relatório de Avanço em Planta — ${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</h1>
-        <p>${escHtml(curPrancha?.area || curPrancha?.title || '')} · Filtro: <strong>${escHtml(filterLbl)}</strong> · Emitido em ${escHtml(nowStr)} por ${escHtml(userName)}</p>
+        <p>${escHtml((!curPrancha?.customRenamed && curPrancha?.area) ? curPrancha.area : (curPrancha?.pavimento || ''))} · Filtro: <strong>${escHtml(filterLbl)}</strong> · Emitido em ${escHtml(nowStr)} por ${escHtml(userName)}</p>
       </div>
       <img src="${baseOrigin}assets/afonso-franca-logo.png" alt="Afonso França" onerror="this.style.display='none'" />
     </div>
@@ -9388,14 +10346,19 @@
       btn.onclick = () => {
         pranchaMarkStatus = btn.dataset.pvMst;
         document.querySelectorAll('[data-pv-mst]').forEach(b => b.classList.toggle('on', b.dataset.pvMst === pranchaMarkStatus));
-        // Se já houver uma marcação selecionada na prancha, aplica o novo status nela imediatamente!
+        // Se já houver uma marcação desenhada (tubo/cavalete) selecionada na prancha, aplica o novo status nela!
         if (pranchaSelectedMarkupId && markupsMap[pranchaSelectedMarkupId]) {
           updateMarkupStatus(pranchaSelectedMarkupId, pranchaMarkStatus);
           return;
         }
+        // Sempre garante o modo Pintar TAG ativo ao escolher uma cor de pincel na barra superior
+        // (evita ficar em modo navegação e não pintar ao clicar na TAG desejada)
+        if (pranchaTool === 'pan') {
+          setPranchaTool('mark');
+        }
         const metaKey = pranchaMarkStatus === 'installed-prev' ? 'installed' : pranchaMarkStatus;
         const meta = STATUS_META[metaKey] || STATUS_META['installed-today'];
-        setStatusMsg(`Pincel: ${meta.icon} ${pranchaMarkStatus === 'installed-prev' ? 'Instalado (Anterior)' : meta.label}.`);
+        setStatusMsg(`Pincel: ${meta.icon} ${pranchaMarkStatus === 'installed-prev' ? 'Instalado (Anterior)' : meta.label} · Clique nas TAGs para aplicar.`);
       };
     });
     document.querySelectorAll('[data-pv-thick]').forEach(btn => {
