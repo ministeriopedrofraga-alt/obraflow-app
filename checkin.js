@@ -6151,39 +6151,43 @@ function checkinOpenReportPDF(initialScope = '') {
                 <strong>📅 ${esc(dayGroup.label)}</strong>
                 <span>${dayGroup.completed} concl. · ${dayGroup.partial} parc.${dayGroup.inProgress ? ` · ${dayGroup.inProgress} inic.` : ''} · ${dayGroup.notExecuted} não exec. · Prev: ${checkinNumber(dayGroup.plannedM)} / Exec: ${checkinNumber(dayGroup.executedM)}</span>
               </div>
-              ${orderedDiscs.map(discGroup => `
-                <div class="checkin-pdf-disc-subhead">
-                  <strong>${esc(discGroup.discipline)}</strong>
-                  <span>${discGroup.items.length} ${discGroup.items.length === 1 ? 'atividade' : 'atividades'} · ${discGroup.completed} concl. · ${discGroup.partial} parc.${discGroup.inProgress ? ` · ${discGroup.inProgress} inic.` : ''} · ${discGroup.notExecuted} não exec. · Prev: ${checkinNumber(discGroup.plannedM)} / Exec: ${checkinNumber(discGroup.executedM)}</span>
-                </div>
-                <table class="checkin-pdf-table checkin-pdf-table-tasks">
-                  <colgroup>
-                    <col style="width:7%;">
-                    <col style="width:11%;">
-                    <col style="width:27%;">
-                    <col style="width:7.5%;">
-                    <col style="width:4.5%;">
-                    <col style="width:6%;">
-                    <col style="width:6%;">
-                    <col style="width:5.5%;">
-                    <col style="width:10.5%;">
-                    <col style="width:15%;">
-                  </colgroup>
-                  <thead>
-                    <tr>
-                      <th class="col-center">DH / TURNO</th>
-                      <th class="col-left">ENG. / EMPRESA</th>
-                      <th class="col-left">LOCAL / ATIVIDADE</th>
-                      <th class="col-center">INÍCIO / FIM</th>
-                      <th class="col-center">EFET.</th>
-                      <th class="col-center">PREV.</th>
-                      <th class="col-center">EXEC.</th>
-                      <th class="col-center">SALDO</th>
-                      <th class="col-center">STATUS</th>
-                      <th class="col-left">OBSERVAÇÕES</th>
+              <table class="checkin-pdf-table checkin-pdf-table-tasks">
+                <colgroup>
+                  <col style="width:7%;">
+                  <col style="width:11%;">
+                  <col style="width:27%;">
+                  <col style="width:7.5%;">
+                  <col style="width:4.5%;">
+                  <col style="width:6%;">
+                  <col style="width:6%;">
+                  <col style="width:5.5%;">
+                  <col style="width:10.5%;">
+                  <col style="width:15%;">
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th class="col-center">DH / TURNO</th>
+                    <th class="col-left">ENG. / EMPRESA</th>
+                    <th class="col-left">LOCAL / ATIVIDADE</th>
+                    <th class="col-center">INÍCIO / FIM</th>
+                    <th class="col-center">EFET.</th>
+                    <th class="col-center">PREV.</th>
+                    <th class="col-center">EXEC.</th>
+                    <th class="col-center">SALDO</th>
+                    <th class="col-center">STATUS</th>
+                    <th class="col-left">OBSERVAÇÕES</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${orderedDiscs.map(discGroup => `
+                    <tr class="checkin-pdf-disc-row">
+                      <td colspan="10">
+                        <div class="checkin-pdf-disc-row-inner">
+                          <strong>${esc(discGroup.discipline)}</strong>
+                          <span>${discGroup.items.length} ${discGroup.items.length === 1 ? 'atividade' : 'atividades'} · ${discGroup.completed} concl. · ${discGroup.partial} parc.${discGroup.inProgress ? ` · ${discGroup.inProgress} inic.` : ''} · ${discGroup.notExecuted} não exec. · Prev: ${checkinNumber(discGroup.plannedM)} / Exec: ${checkinNumber(discGroup.executedM)}</span>
+                        </div>
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody>
                     ${discGroup.items.map(({ report, activity, shift, company, isExtra, plannedM, executedM }) => {
           const prob = activity.problemCode ? checkinProblemLabel(activity.problemCode, activity.problemOther) : '';
           const obs = [prob ? `[${prob}]` : '', activity.notes || ''].filter(Boolean).join(' ') || '—';
@@ -6217,23 +6221,23 @@ function checkinOpenReportPDF(initialScope = '') {
                 ? 'is-in-progress'
                 : 'is-pending';
           return `
-                        <tr class="${bucket === 'notStarted' ? 'is-not-executed' : ''}">
-                          <td class="col-center" style="font-weight:700;">${esc(report.dh)}<br><small style="color:${shift === 'Noturno' ? '#1e3a8a' : '#b45309'}; font-weight:700;">${shift === 'Noturno' ? 'Noturno' : 'Diurno'}</small></td>
-                          <td class="col-left"><strong>${esc(report.engineer)}</strong><br><small style="color:#475569;">${esc(company || '—')}</small></td>
-                          <td class="col-left">${isExtra ? `<span class="checkin-pdf-badge-extra">EXTRA</span> ` : ''}<strong>${esc(activity.location || '—')}</strong><br><span style="color:#334155;">${esc([activity.pstItem, activity.scheduleId, activity.activity].filter(Boolean).join(' · '))}</span></td>
-                          <td class="col-center">${esc(startTimeStr)}<br><small style="color:#475569;">→ ${esc(endTimeStr)}</small></td>
-                          <td class="col-center">${Number(activity.actualCrew || 0) || '—'}</td>
-                          <td class="col-center">${checkinNumber(plannedM)} ${esc(unit)}</td>
-                          <td class="col-center" style="font-weight:800;">${checkinNumber(executedM)} ${esc(unit)}</td>
-                          <td class="col-center" style="font-weight:800; color:${rowDiff < 0 ? '#b91c1c' : '#15803d'};">${rowDiff > 0 ? '+' : ''}${checkinNumber(rowDiff)}</td>
-                          <td class="col-center"><span class="checkin-pdf-status ${statusClass}">${esc(currentStatus)}</span>${periodNoteHtml}</td>
-                          <td class="col-left" style="color:${prob && bucket !== 'completed' ? '#b91c1c' : '#334155'}; font-weight:${prob && bucket !== 'completed' ? '700' : '400'};">${esc(obs)}</td>
-                        </tr>
-                      `;
+                      <tr class="${bucket === 'notStarted' ? 'is-not-executed' : ''}">
+                        <td class="col-center" style="font-weight:700;">${esc(report.dh)}<br><small style="color:${shift === 'Noturno' ? '#1e3a8a' : '#b45309'}; font-weight:700;">${shift === 'Noturno' ? 'Noturno' : 'Diurno'}</small></td>
+                        <td class="col-left"><strong>${esc(report.engineer)}</strong><br><small style="color:#475569;">${esc(company || '—')}</small></td>
+                        <td class="col-left">${isExtra ? `<span class="checkin-pdf-badge-extra">EXTRA</span> ` : ''}<strong>${esc(activity.location || '—')}</strong><br><span style="color:#334155;">${esc([activity.pstItem, activity.scheduleId, activity.activity].filter(Boolean).join(' · '))}</span></td>
+                        <td class="col-center">${esc(startTimeStr)}<br><small style="color:#475569;">→ ${esc(endTimeStr)}</small></td>
+                        <td class="col-center">${Number(activity.actualCrew || 0) || '—'}</td>
+                        <td class="col-center">${checkinNumber(plannedM)} ${esc(unit)}</td>
+                        <td class="col-center" style="font-weight:800;">${checkinNumber(executedM)} ${esc(unit)}</td>
+                        <td class="col-center" style="font-weight:800; color:${rowDiff < 0 ? '#b91c1c' : '#15803d'};">${rowDiff > 0 ? '+' : ''}${checkinNumber(rowDiff)}</td>
+                        <td class="col-center"><span class="checkin-pdf-status ${statusClass}">${esc(currentStatus)}</span>${periodNoteHtml}</td>
+                        <td class="col-left" style="color:${prob && bucket !== 'completed' ? '#b91c1c' : '#334155'}; font-weight:${prob && bucket !== 'completed' ? '700' : '400'};">${esc(obs)}</td>
+                      </tr>
+                    `;
         }).join('')}
-                  </tbody>
-                </table>
-              `).join('')}
+                  `).join('')}
+                </tbody>
+              </table>
             </div>
           `;
       }).join('') : `<div style="padding:20px; text-align:center; color:#64748b; border:1px dashed #cbd5e1; border-radius:6px;">Nenhuma tarefa encontrada para este filtro.</div>`}
@@ -6305,9 +6309,22 @@ function checkinOpenReportPDF(initialScope = '') {
 
 function checkinPrintReportPDF(filename = 'Relatorio-Checkin-Checkout') {
   const prevTitle = document.title;
+  const prevScrollX = window.scrollX || 0;
+  const prevScrollY = window.scrollY || 0;
+  const previewEl = document.querySelector('.checkin-print-area .report-preview');
+  const prevPreviewScrollTop = previewEl ? previewEl.scrollTop : 0;
+
   document.title = filename;
+  if (previewEl) previewEl.scrollTop = 0;
+  window.scrollTo(0, 0);
+
+  let restored = false;
   const restore = () => {
+    if (restored) return;
+    restored = true;
     document.title = prevTitle;
+    if (previewEl) previewEl.scrollTop = prevPreviewScrollTop;
+    window.scrollTo(prevScrollX, prevScrollY);
   };
   window.addEventListener('afterprint', restore, { once: true });
   setTimeout(restore, 15000);

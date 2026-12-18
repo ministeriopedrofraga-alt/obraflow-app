@@ -15518,7 +15518,7 @@ button.checkin-day-chip:hover {
 
 .checkin-pdf-head {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 18px;
   padding-bottom: 12px;
@@ -15714,6 +15714,8 @@ button.checkin-day-chip:hover {
   width: 100%;
   height: auto;
   max-height: 220px;
+  stroke: none;
+  stroke-width: 0;
 }
 
 .checkin-pdf-h2 {
@@ -15841,6 +15843,36 @@ button.checkin-day-chip:hover {
   font-weight: 600;
 }
 
+.checkin-pdf-table tbody tr.checkin-pdf-disc-row td {
+  padding: 5px 8px;
+  background: #e2e8f0;
+  color: #0f172a;
+  border-left: 4px solid #2563eb;
+  border-top: 1px solid #94a3b8;
+  border-bottom: 1px solid #94a3b8;
+}
+
+.checkin-pdf-disc-row-inner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 9.5px;
+}
+
+.checkin-pdf-disc-row-inner strong {
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #0f172a;
+}
+
+.checkin-pdf-disc-row-inner span {
+  font-size: 8.6px;
+  color: #334155;
+  font-weight: 600;
+}
+
 .checkin-pdf-status {
   display: inline-block;
   padding: 2px 6px;
@@ -15946,6 +15978,22 @@ button.checkin-day-chip:hover {
 }
 
 @media print {
+  html,
+  body {
+    height: auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+
+  #modalRoot {
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
   .checkin-print-area,
   .checkin-print-area * {
     -webkit-print-color-adjust: exact !important;
@@ -15998,74 +16046,116 @@ button.checkin-day-chip:hover {
   }
 
   .checkin-print-area .checkin-pdf-head {
-    gap: 12px !important;
-    padding-bottom: 8px !important;
-    margin-bottom: 10px !important;
+    gap: 10px !important;
+    padding-bottom: 6px !important;
+    margin-bottom: 7px !important;
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }
 
   .checkin-print-area .checkin-pdf-logos img {
-    height: 34px !important;
-    max-width: 110px !important;
+    height: 30px !important;
+    max-width: 100px !important;
+  }
+
+  .checkin-print-area .checkin-pdf-title-wrap small {
+    font-size: 7pt !important;
   }
 
   .checkin-print-area .checkin-pdf-title-wrap h1 {
-    font-size: 13pt !important;
+    margin-top: 2px !important;
+    font-size: 12pt !important;
   }
 
   .checkin-print-area .checkin-pdf-title-wrap p {
-    font-size: 7.8pt !important;
+    margin-top: 2px !important;
+    font-size: 7.4pt !important;
   }
 
   .checkin-print-area .checkin-pdf-meta {
-    font-size: 7.5pt !important;
+    padding-left: 10px !important;
+    font-size: 7.2pt !important;
+    white-space: normal !important;
+  }
+
+  .checkin-print-area .checkin-pdf-meta strong {
+    font-size: 8pt !important;
   }
 
   .checkin-print-area .checkin-pdf-summary {
-    margin-bottom: 10px !important;
+    margin-bottom: 8px !important;
+    overflow: visible !important;
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }
 
   .checkin-print-area .checkin-pdf-kpi {
-    padding: 6px 8px !important;
+    padding: 5px 7px !important;
   }
 
   .checkin-print-area .checkin-pdf-kpi b {
-    font-size: 11.5pt !important;
+    font-size: 11pt !important;
   }
 
   .checkin-print-area .checkin-pdf-kpi small {
-    font-size: 6.5pt !important;
+    font-size: 6.3pt !important;
+  }
+
+  .checkin-print-area .checkin-pdf-section {
+    margin-bottom: 8px !important;
   }
 
   .checkin-print-area .checkin-pdf-chart-section,
-  .checkin-print-area .checkin-pdf-disc-section,
   .checkin-print-area .checkin-pdf-signatures {
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }
 
-  .checkin-print-area .checkin-pdf-tasks-section {
+  .checkin-print-area .checkin-pdf-disc-section,
+  .checkin-print-area .checkin-pdf-not-exec-section,
+  .checkin-print-area .checkin-pdf-tasks-section,
+  .checkin-print-area .checkin-pdf-day-block {
     break-inside: auto !important;
     page-break-inside: auto !important;
   }
 
+  .checkin-print-area .checkin-pdf-day-block {
+    margin-bottom: 8px !important;
+  }
+
   .checkin-print-area .checkin-pdf-chart-section {
-    padding: 8px 10px !important;
-    margin-bottom: 10px !important;
+    padding: 6px 8px !important;
+    margin-bottom: 8px !important;
   }
 
   .checkin-print-area .checkin-pdf-svg {
     width: 100% !important;
-    height: 46mm !important;
-    max-height: 46mm !important;
+    height: 36mm !important;
+    max-height: 36mm !important;
   }
 
   .checkin-print-area .checkin-pdf-h2 {
-    font-size: 9.5pt !important;
-    margin-bottom: 5px !important;
+    font-size: 9pt !important;
+    margin-bottom: 4px !important;
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  .checkin-print-area .checkin-pdf-day-head {
+    padding: 4px 8px !important;
+    font-size: 8pt !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  .checkin-print-area .checkin-pdf-day-head strong {
+    font-size: 8.5pt !important;
+  }
+
+  .checkin-print-area .checkin-pdf-day-head span {
+    font-size: 7.2pt !important;
   }
 
   .checkin-print-area .checkin-pdf-table {
@@ -16083,26 +16173,76 @@ button.checkin-day-chip:hover {
     page-break-inside: avoid !important;
   }
 
+  .checkin-print-area .checkin-pdf-table tr.checkin-pdf-disc-row {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  .checkin-print-area .checkin-pdf-table tbody tr.checkin-pdf-disc-row td {
+    padding: 3.5px 6px !important;
+  }
+
+  .checkin-print-area .checkin-pdf-disc-row-inner {
+    font-size: 7.5pt !important;
+  }
+
+  .checkin-print-area .checkin-pdf-disc-row-inner span {
+    font-size: 6.8pt !important;
+  }
+
   .checkin-print-area .checkin-pdf-table th {
-    padding: 1.4mm 1.3mm !important;
-    font-size: 6.5pt !important;
-    line-height: 1.18 !important;
+    padding: 1.2mm 1.2mm !important;
+    font-size: 6.3pt !important;
+    line-height: 1.16 !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
   }
 
   .checkin-print-area .checkin-pdf-table td {
-    padding: 1.3mm 1.3mm !important;
-    font-size: 7pt !important;
-    line-height: 1.22 !important;
+    padding: 1.1mm 1.2mm !important;
+    font-size: 6.8pt !important;
+    line-height: 1.2 !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+  }
+
+  .checkin-print-area .checkin-pdf-status {
+    padding: 1.5px 4px !important;
+    font-size: 6.3pt !important;
+    line-height: 1.15 !important;
+    white-space: normal !important;
+  }
+
+  .checkin-print-area .checkin-pdf-status-note,
+  .checkin-print-area .checkin-pdf-badge-extra {
+    padding: 1px 3px !important;
+    font-size: 5.8pt !important;
+    line-height: 1.15 !important;
   }
 
   .checkin-print-area .checkin-pdf-signatures {
-    margin-top: 16px !important;
-    padding-top: 10px !important;
+    margin-top: 10px !important;
+    padding-top: 8px !important;
+    gap: 36px !important;
+  }
+
+  .checkin-print-area .checkin-pdf-sig-line {
+    height: 18px !important;
+    margin-bottom: 4px !important;
+  }
+
+  .checkin-print-area .checkin-pdf-signatures strong {
+    font-size: 8.5pt !important;
+  }
+
+  .checkin-print-area .checkin-pdf-signatures span {
+    font-size: 7.2pt !important;
   }
 
   .checkin-print-area .checkin-pdf-footer {
-    margin-top: 10px !important;
-    font-size: 7pt !important;
+    margin-top: 8px !important;
+    padding-top: 5px !important;
+    font-size: 6.8pt !important;
   }
 }
 
@@ -17298,6 +17438,7 @@ body.sidebar-collapsed .pv-edge-left {
 }
 .pv-hotspot.is-clean.st-installed { background: rgba(34, 197, 94, 0.30); }
 .pv-hotspot.is-clean.st-received { background: rgba(245, 158, 11, 0.34); }
+.pv-hotspot.is-clean.st-received-today { background: rgba(249, 115, 22, 0.36); }
 .pv-hotspot.is-clean.st-received-partial {
   background: rgba(245, 158, 11, 0.28);
   border: none;
@@ -17599,6 +17740,137 @@ body.sidebar-collapsed .pv-edge-left {
   background: #ffffff;
   border-radius: 6px;
   box-shadow: 0 8px 28px rgba(15, 23, 42, 0.22);
+}
+.pv-sup-modal-card {
+  width: min(1280px, 96vw);
+  height: min(92vh, 900px);
+}
+.pv-sup-modal-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pv-sup-modal-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.pv-sup-modal-side {
+  width: 320px;
+  flex-shrink: 0;
+  border-right: 1px solid #e2e8f0;
+  background: #f8fafc;
+  padding: 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pv-sup-modal-section {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.pv-sup-modal-muted {
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 500;
+}
+.pv-sup-modal-status-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #e2e8f0;
+}
+.pv-sup-modal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #e2e8f0;
+}
+.pv-sup-modal-pill.st-installed {
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #a7f3d0;
+}
+.pv-sup-modal-pill.st-received {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+.pv-sup-modal-pill.st-rejected {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+.pv-sup-modal-pill.st-returned {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
+.pv-sup-modal-stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+.pv-sup-modal-loading {
+  margin: auto;
+  min-width: 240px;
+  max-width: 420px;
+  text-align: center;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  padding: 18px 20px;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+}
+.pv-sup-modal-empty {
+  margin: auto;
+  max-width: 440px;
+  text-align: center;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  padding: 22px 24px;
+  color: #334155;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.1);
+}
+.pv-sup-modal-empty p {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+@media (max-width: 860px) {
+  .pv-sup-modal-body {
+    flex-direction: column;
+  }
+  .pv-sup-modal-side {
+    width: 100%;
+    max-height: 36vh;
+    border-right: 0;
+    border-bottom: 1px solid #e2e8f0;
+  }
+}
+.pv-back-supports-btn {
+  background: #0f766e !important;
+  color: #ffffff !important;
+  border-color: #14b8a6 !important;
+  font-weight: 800 !important;
+  white-space: nowrap;
+}
+.pv-back-supports-btn:hover {
+  background: #0d9488 !important;
 }
 .pv-card-head {
   display: flex;

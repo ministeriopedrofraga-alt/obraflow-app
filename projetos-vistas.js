@@ -25,6 +25,7 @@
   const STATUS_META = {
     'not-started': { label: 'Pendente', icon: '⚪', css: '#64748b', bg: '#f1f5f9', border: '#94a3b8', stroke: '#94a3b8' },
     received: { label: 'Recebido', icon: '🟡', css: '#b45309', bg: '#fef3c7', border: '#f59e0b', stroke: '#f59e0b' },
+    'received-today': { label: 'Recebido Hoje', icon: '🟠', css: '#c2410c', bg: '#ffedd5', border: '#f97316', stroke: '#f97316' },
     'received-partial': { label: 'Recebido Parcial', icon: '🟡', css: '#b45309', bg: '#fef3c7', border: '#d97706', stroke: '#f59e0b' },
     installed: { label: 'Instalado', icon: '🟢', css: '#15803d', bg: '#dcfce7', border: '#16a34a', stroke: '#22c55e' },
     'installed-today': { label: 'Instalado Hoje', icon: '🔵', css: '#1d4ed8', bg: '#dbeafe', border: '#2563eb', stroke: '#2563eb' },
@@ -273,9 +274,17 @@
     return dt === today;
   }
 
+  function isSpoolReceivedToday(sp) {
+    if (!sp || sp.status !== 'received') return false;
+    const today = todayLocalStr();
+    const dt = extractDateYmd(sp.receivedDate || sp.statusDate || sp.updatedAt);
+    return dt === today;
+  }
+
   function getVisualStatusKey(sp) {
     if (!sp) return 'unregistered';
     if (sp.status === 'installed') return isSpoolInstalledToday(sp) ? 'installed-today' : 'installed';
+    if (sp.status === 'received') return isSpoolReceivedToday(sp) ? 'received-today' : 'received';
     return sp.status || 'not-started';
   }
 
@@ -1531,7 +1540,7 @@
   function matchesStatusFilter(stKey) {
     if (pranchaStatusFilter === 'all') return true;
     if (pranchaStatusFilter === 'installed') return stKey === 'installed' || stKey === 'installed-today';
-    if (pranchaStatusFilter === 'received') return stKey === 'received' || stKey === 'received-partial';
+    if (pranchaStatusFilter === 'received') return stKey === 'received' || stKey === 'received-today' || stKey === 'received-partial';
     if (pranchaStatusFilter === 'not-started') return stKey === 'not-started' || stKey === 'unregistered';
     return stKey === pranchaStatusFilter;
   }
@@ -1755,6 +1764,10 @@
     if (m.status === 'installed') {
       const dt = extractDateYmd(m.statusDate || m.updatedAt);
       return dt === todayLocalStr() ? 'installed-today' : 'installed';
+    }
+    if (m.status === 'received') {
+      const dt = extractDateYmd(m.statusDate || m.updatedAt);
+      return dt === todayLocalStr() ? 'received-today' : 'received';
     }
     return m.status || 'not-started';
   }
@@ -2108,19 +2121,55 @@
       })[0];
     };
 
+    const pickDeterministicSlot = (candidates, seqNum) => {
+      if (!candidates || !candidates.length || !seqNum || seqNum < 1) return null;
+      const sameDhList = candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
+      let pool = sameDhList.length ? sameDhList : candidates;
+      if (sectorHint && pool.length > 1) {
+        const sameSector = pool.filter(it => it.area === sectorHint);
+        if (sameSector.length) {
+          pool = sameSector;
+        } else if (sectorHint === 'fw-a' || sectorHint === 'fw-b') {
+          const fwOnly = pool.filter(it => it.area === 'fw-a' || it.area === 'fw-b');
+          if (fwOnly.length) pool = fwOnly;
+        }
+      } else if (!sectorHint && pool.length > 1 && pranchaIsFanWallSheet) {
+        const fwOnly = pool.filter(it => it.area === 'fw-a' || it.area === 'fw-b');
+        if (fwOnly.length) pool = fwOnly;
+      }
+      if (pool.length < seqNum) return null;
+      const byPart = pool.find(it => {
+        const p = String(it.part || it.seq || '').trim();
+        const pm = p.match(/(\d+)/);
+        return pm && parseInt(pm[1], 10) === seqNum;
+      });
+      if (byPart) return byPart;
+      const ordered = pool.slice().sort((a, b) => {
+        const pa = String(a.part || a.seq || '').trim().match(/(\d+)/);
+        const pb = String(b.part || b.seq || '').trim().match(/(\d+)/);
+        if (pa && pb) {
+          const dp = parseInt(pa[1], 10) - parseInt(pb[1], 10);
+          if (dp !== 0) return dp;
+        }
+        return String(a.id || '').localeCompare(String(b.id || ''));
+      });
+      return ordered[seqNum - 1] || null;
+    };
+
     // 1) Busca exata O(1) (ex.: "1705 #1", "8004 #1-CH-4-4.6-1", "SP-1205", "0305", "ST-0138 #12")
     const exact = lookupByIndexKey(isChillerScoped ? idx.byNormAll : idx.byNormNonChiller, norm);
     const exactBest = exact.length ? pickBest(exact) : null;
-    // Em modo Suportes, cada ocorrência numerada (ex.: "ST-0138 #1", "ST-0138 #12") é um suporte físico
-    // independente — nunca pode herdar nem alterar o status de outra unidade do mesmo tipo!
+    // Em modo Suportes ou busca estrita, cada ocorrência numerada é independente.
     if (isAnySupportMode() || opts?.exactOnly) {
       return exactBest;
     }
-    if (exactBest && isChillerScoped && exactBest.status && exactBest.status !== 'not-started') {
+    // Se já existe registro exato para esta TAG (incluindo ocorrências "#1", "#2" ou Chiller),
+    // ele é autoritativo — mesmo quando está "not-started" (Pendente)! Nunca pode herdar status de outro "#N".
+    if (exactBest && isChillerScoped) {
       return exactBest;
     }
 
-    // 2) Fallbacks O(1) para TAGs com sufixo de Chiller (ex.: "8006 #2-CH-4-4.1-1" <-> "8006 #1-CH-4-4.1-1" <-> "8006")
+    // 2) Fallbacks O(1) para TAGs com sufixo de Chiller (somente quando não há registro exato ainda)
     if (!opts?.exactOnly && isChillerScoped) {
       const chillerUnit = parseChillerUnitFromTag(effectiveTag);
       const unitObj = chillerUnit ? getChillerUnitById(chillerUnit, activeDhId) : null;
@@ -2135,33 +2184,26 @@
       const seqNum = instMatch ? parseInt(instMatch[2], 10) : null;
 
       if (baseNormOnly && chillerUnit) {
-        const exactWasExplicitlyReset = Boolean(exactBest && exactBest.statusResetAt);
+        const unitBasePool = idx.byUnitAndBase.get(`${chillerUnit}::${baseNormOnly}`)
+          || (/^0+\d{1,4}$/.test(baseNormOnly) ? idx.byUnitAndBase.get(`${chillerUnit}::${baseNormOnly.replace(/^0+/, '')}`) : null)
+          || [];
 
-        // 2a) Mesmo Chiller sem "#N" (ex.: lista tem "8006-CH-4-4.6-1" e prancha tem "8006 #1")
-        if (instMatch && !exactWasExplicitlyReset) {
+        // 2a) Mesmo Chiller sem "#N" (ex.: lista tem "8006-CH-4-4.6-1" e prancha tem "8006 #1"):
+        // usa slot determinístico para que "#2" nunca compartilhe o registro único de "#1".
+        if (instMatch) {
           const scopedBaseNorm = normalizeTag(formatScopedChillerTag(baseTagOnly, chillerUnit));
           const sameUnitBase = lookupByIndexKey(idx.byNormAll, scopedBaseNorm);
-          const sameUnitBest = pickBest(sameUnitBase, seqNum);
-          if (sameUnitBest && (!exactBest || (sameUnitBest.status && sameUnitBest.status !== 'not-started'))) {
-            return sameUnitBest;
-          }
+          const sameUnitBest = pickDeterministicSlot(sameUnitBase, seqNum);
+          if (sameUnitBest) return sameUnitBest;
         }
 
-        // 2b) Mesmo Chiller com "#N" (ex.: lista tem "8006 #1-CH-4-4.1-1" como Recebido e prancha mostra "8006" ou "8006 #2")
-        if (!exactWasExplicitlyReset) {
-          const unitBasePool = idx.byUnitAndBase.get(`${chillerUnit}::${baseNormOnly}`)
-            || (/^0+\d{1,4}$/.test(baseNormOnly) ? idx.byUnitAndBase.get(`${chillerUnit}::${baseNormOnly.replace(/^0+/, '')}`) : null)
-            || [];
-          const sameUnitInst = exactBest
-            ? unitBasePool.filter(it => it.status && it.status !== 'not-started')
-            : unitBasePool;
-          const sameUnitInstBest = pickBest(sameUnitInst);
-          if (sameUnitInstBest && (!exactBest || (sameUnitInstBest.status && sameUnitInstBest.status !== 'not-started'))) {
-            return sameUnitInstBest;
-          }
+        // 2b) Mesmo Chiller com "#N" apenas quando a TAG na prancha NÃO tem "#N" (ocorrência única na prancha)
+        if (!instMatch && unitBasePool.length) {
+          const sameUnitInstBest = pickBest(unitBasePool);
+          if (sameUnitInstBest) return sameUnitInstBest;
         }
 
-        const nonChillerPool = !exactWasExplicitlyReset ? lookupByIndexKey(idx.byNonChillerBase, baseNormOnly) : [];
+        const nonChillerPool = lookupByIndexKey(idx.byNonChillerBase, baseNormOnly);
 
         // 2c) Spool sem sufixo "-CH-..." na TAG, mas cuja subárea identifica este Chiller
         if (nonChillerPool.length) {
@@ -2169,89 +2211,95 @@
             const subN = normalizeTag(it.subArea);
             return Boolean(subN && ((unitLabelNorm && subN === unitLabelNorm) || (unitIdNorm && subN.includes(unitIdNorm))));
           });
-          const bySubAreaBest = pickBest(bySubArea, seqNum);
-          if (bySubAreaBest && (!exactBest || (bySubAreaBest.status && bySubAreaBest.status !== 'not-started'))) {
-            return bySubAreaBest;
-          }
+          const bySubAreaBest = seqNum ? pickDeterministicSlot(bySubArea, seqNum) : pickBest(bySubArea);
+          if (bySubAreaBest) return bySubAreaBest;
 
-          // 2d) Spool genérico sem sufixo "-CH-..." (ex.: importado da planilha/caderno e marcado como Recebido na Lista)
-          const cfg = getChillerConfig(activeDhId);
-          const otherUnitNorms = (cfg?.units || [])
-            .filter(u => u && u.id && u.id.toUpperCase() !== chillerUnit)
-            .flatMap(u => [normalizeTag(u.label), normalizeTag(u.id)])
-            .filter(Boolean);
-          const genericBare = nonChillerPool.filter(it => {
-            if (!it.status || it.status === 'not-started') return false;
-            const subN = normalizeTag(it.subArea);
-            if (subN && otherUnitNorms.some(other => subN === other || subN.includes(other))) return false;
-            return true;
-          });
-          const genericBest = pickBest(genericBare, seqNum);
-          if (genericBest) {
-            return genericBest;
+          // 2d) Spool genérico sem sufixo "-CH-..." apenas se este Chiller ainda não controla a TAG separadamente
+          if (!unitBasePool.length) {
+            const cfg = getChillerConfig(activeDhId);
+            const otherUnitNorms = (cfg?.units || [])
+              .filter(u => u && u.id && u.id.toUpperCase() !== chillerUnit)
+              .flatMap(u => [normalizeTag(u.label), normalizeTag(u.id)])
+              .filter(Boolean);
+            const genericBare = nonChillerPool.filter(it => {
+              if (!it.status || it.status === 'not-started') return false;
+              const subN = normalizeTag(it.subArea);
+              if (subN && otherUnitNorms.some(other => subN === other || subN.includes(other))) return false;
+              return true;
+            });
+            const genericBest = seqNum ? pickDeterministicSlot(genericBare, seqNum) : pickBest(genericBare);
+            if (genericBest) return genericBest;
           }
         }
       }
-      return exactBest;
+      return null;
     }
 
-    // 3) Fallback O(1) para pranchas com TAGs repetidas (#1, #2... como Fan Walls / Planta + Corte)
-    //    e para casos onde a Lista tem "1705" (sem #N) ou "1705 #1..#8" e a prancha tem mais ocorrências (#9..#16)
+    // 3) Fallback O(1) para pranchas sem Chiller (Fan Walls / Cobertura / Super Core / Planta + Corte)
     if (!opts?.exactOnly && !isChillerScoped) {
-      const exactWasExplicitlyReset = Boolean(exactBest && exactBest.statusResetAt);
+      const filterPoolForSheet = (candidates) => {
+        if (!candidates || !candidates.length) return [];
+        const sameDh = candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
+        let pool = sameDh.length ? sameDh : candidates;
+        if (sectorHint && pool.length > 1) {
+          const sameSector = pool.filter(it => it.area === sectorHint);
+          if (sameSector.length) {
+            pool = sameSector;
+          } else if (sectorHint === 'fw-a' || sectorHint === 'fw-b') {
+            const fwOnly = pool.filter(it => it.area === 'fw-a' || it.area === 'fw-b');
+            if (fwOnly.length) pool = fwOnly;
+          }
+        } else if (!sectorHint && pool.length > 1 && pranchaIsFanWallSheet) {
+          const fwOnly = pool.filter(it => it.area === 'fw-a' || it.area === 'fw-b');
+          if (fwOnly.length) pool = fwOnly;
+        }
+        return pool;
+      };
+
+      const isUnanimousActiveStatus = (pool) => {
+        if (!pool || !pool.length) return false;
+        const firstStatus = pool[0]?.status || 'not-started';
+        if (firstStatus !== 'installed' && firstStatus !== 'received') return false;
+        return pool.every(it => (it?.status || 'not-started') === firstStatus);
+      };
+
       const instMatch = effectiveTag.match(/^(.+?)\s*#(\d+)$/);
       const baseNorm = instMatch ? normalizeTag(instMatch[1]) : norm;
       const seqNum = instMatch ? parseInt(instMatch[2], 10) : null;
-      if (baseNorm && !exactWasExplicitlyReset) {
-        const directBase = instMatch ? lookupByIndexKey(idx.byNormNonChiller, baseNorm) : [];
-        const allBase = lookupByIndexKey(idx.byNonChillerBase, baseNorm);
-        let baseCandidates = directBase;
-        if (allBase.length) {
-          if (!directBase.length) {
-            baseCandidates = allBase;
-          } else {
-            const seen = new Set(directBase);
-            baseCandidates = directBase.slice();
-            for (let i = 0; i < allBase.length; i++) {
-              if (!seen.has(allBase[i])) baseCandidates.push(allBase[i]);
-            }
+
+      // 3a) TAG numerada individualmente ("0301 #1", "0301 #2", ...):
+      // cada ocorrência física é independente quando parcial — mas se 100% dos registros da Lista
+      // para essa TAG/setor estiverem Instalados (ex.: Fan Wall Planta + Corte com mais ocorrências no PDF),
+      // todas as vistas da prancha refletem o status unânime da Lista!
+      if (instMatch) {
+        if (exactBest) return exactBest;
+        const directBase = baseNorm ? lookupByIndexKey(idx.byNormNonChiller, baseNorm) : [];
+        const slotItem = pickDeterministicSlot(directBase, seqNum);
+        if (slotItem) return slotItem;
+
+        // Se o PDF tem mais ocorrências que linhas na Lista (ex.: Planta + Corte no Fan Wall),
+        // propaga somente quando TODOS os registros base desse DH/setor estão no mesmo status ativo (100%)
+        if (!opts?.forWrite) {
+          const directPool = filterPoolForSheet(directBase);
+          if (directPool.length && isUnanimousActiveStatus(directPool)) {
+            return pickBest(directPool);
+          }
+          const allBase = baseNorm ? lookupByIndexKey(idx.byNonChillerBase, baseNorm) : [];
+          const allPool = filterPoolForSheet(allBase);
+          if (allPool.length >= 2 && isUnanimousActiveStatus(allPool)) {
+            return pickBest(allPool);
           }
         }
-        if (baseCandidates.length) {
-          let baseBest = pickBest(baseCandidates, seqNum);
-          // Se o slot determinístico caiu em um registro pendente mas existem registros movimentados
-          // para esta mesma TAG/setor (ex.: duplicados ou Planta + Corte), prioriza o movimentado
-          if (baseBest && (!baseBest.status || baseBest.status === 'not-started') && !baseBest.statusResetAt) {
-            const touchedCandidates = baseCandidates.filter(it => it.status && it.status !== 'not-started');
-            if (touchedCandidates.length) {
-              const touchedBest = pickBest(touchedCandidates, seqNum);
-              if (touchedBest) baseBest = touchedBest;
-            }
-          }
-          if (baseBest) {
-            if (!exactBest || !exactBest.status || exactBest.status === 'not-started') {
-              if (!exactBest || (baseBest.status && baseBest.status !== 'not-started')) {
-                return baseBest;
-              }
-            } else if (baseBest !== exactBest && baseBest.status && baseBest.status !== 'not-started') {
-              const isFwSheet = pranchaIsFanWallSheet;
-              const isFwHint = sectorHint === 'fw-a' || sectorHint === 'fw-b';
-              const exactMatchesSector = isFwHint
-                ? (exactBest.area === 'fw-a' || exactBest.area === 'fw-b')
-                : (sectorHint ? exactBest.area === sectorHint : (!isFwSheet || exactBest.area === 'fw-a' || exactBest.area === 'fw-b'));
-              const baseMatchesSector = isFwHint
-                ? (baseBest.area === 'fw-a' || baseBest.area === 'fw-b')
-                : (sectorHint ? baseBest.area === sectorHint : (isFwSheet && (baseBest.area === 'fw-a' || baseBest.area === 'fw-b')));
-              // Se exactBest pertence a outro setor (ex.: legado/CAG/Projeto Hidráulico) e baseBest pertence ao setor desta prancha, prevalece o setor correto!
-              if (!exactMatchesSector && baseMatchesSector) {
-                return baseBest;
-              }
-              // Se o spool base foi atualizado na Lista de Spools MAIS RECENTEMENTE que uma instância #N antiga, prevalece o base!
-              if (String(baseBest.updatedAt || '') > String(exactBest.updatedAt || '')) {
-                return baseBest;
-              }
-            }
-          }
+        return null;
+      }
+
+      // 3b) TAG única na prancha (sem "#N"): retorna exato se existir; só recorre a instâncias "#N" se não houver exato
+      if (exactBest) return exactBest;
+      if (baseNorm) {
+        const allBase = lookupByIndexKey(idx.byNonChillerBase, baseNorm);
+        if (allBase.length) {
+          const baseBest = pickBest(allBase);
+          if (baseBest) return baseBest;
         }
       }
     }
@@ -2302,9 +2350,25 @@
   function ensureSpoolForTag(tag, areaName = '', dhCode = getActiveDhCode(), opts = null) {
     const effectiveTag = opts?.raw ? String(tag || '').trim() : resolveScopedTag(tag, opts?.unitId);
     const isChillerScoped = Boolean(parseChillerUnitFromTag(effectiveTag));
+    const hasInstanceSuffix = /#\d+\s*$/.test(effectiveTag);
     // Para Chillers e Suportes mantém cada unidade/ocorrência (#1, #2...) isolada (exactOnly);
-    // para pranchas normais de tubos (FW, Super Core, etc.) reutiliza o registro já cadastrado pela planilha/caderno!
-    let existing = findSpoolByTag(effectiveTag, dhCode, { raw: true, exactOnly: isChillerScoped || isAnySupportMode() });
+    // para ocorrências numeradas (#1, #2...) em pranchas normais, só reutiliza registro base quando há slot dedicado 1-para-1 (forWrite: true),
+    // evitando alterar um registro compartilhado por várias ocorrências da prancha!
+    let existing = findSpoolByTag(effectiveTag, dhCode, { raw: true, exactOnly: isChillerScoped || isAnySupportMode(), forWrite: true });
+    if (existing && hasInstanceSuffix && !isChillerScoped && !isAnySupportMode()) {
+      const exactMatch = findSpoolByTag(effectiveTag, dhCode, { raw: true, exactOnly: true });
+      if (!exactMatch) {
+        // Se só existe 1 registro base sem "#N" para várias ocorrências na prancha, cria instância individual "#N"
+        // para que mudar 1 tubo no projeto nunca altere todos os outros!
+        const list = getSpoolsList();
+        const idx = getSpoolLookupIndex(list);
+        const baseNorm = normalizeTag(stripTagInstanceSuffix(effectiveTag));
+        const bareMatches = baseNorm ? lookupByIndexKey(idx.byNormNonChiller, baseNorm) : [];
+        if (bareMatches.length <= 1) {
+          existing = null;
+        }
+      }
+    }
     if (existing) return existing;
     const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
     const curDoc = (typeof getActiveSheetList === 'function' ? getActiveSheetList().find(p => p.id === activePranchaId) : null)
@@ -2375,8 +2439,14 @@
     if (!isAnySupportMode() && isValveTagCode(tag)) {
       const isPrevInstalled = newStatus === 'installed-prev';
       const isTodayInstalled = newStatus === 'installed-today';
-      const dbStatus = (isPrevInstalled || isTodayInstalled) ? 'installed' : newStatus;
-      const targetDate = isPrevInstalled ? yesterdayLocalStr() : todayLocalStr();
+      const isTodayReceived = newStatus === 'received-today';
+      const isPrevReceived = newStatus === 'received';
+      const dbStatus = (isPrevInstalled || isTodayInstalled)
+        ? 'installed'
+        : (isTodayReceived || isPrevReceived)
+          ? 'received'
+          : newStatus;
+      const targetDate = (isPrevInstalled || isPrevReceived) ? yesterdayLocalStr() : todayLocalStr();
       const now = new Date().toISOString();
       const vKey = getValveMarkupKey(tag);
       const prev = markupsMap[vKey];
@@ -2386,9 +2456,9 @@
         pranchaKey: getActivePranchaKey(),
         tag: String(tag).trim(),
         status: dbStatus,
-        statusDate: dbStatus === 'installed' ? targetDate : (dbStatus === 'received' ? todayLocalStr() : ''),
+        statusDate: (dbStatus === 'installed' || dbStatus === 'received') ? targetDate : '',
         installedDate: dbStatus === 'installed' ? targetDate : '',
-        receivedDate: dbStatus === 'received' ? todayLocalStr() : (dbStatus === 'installed' ? (prev?.receivedDate || targetDate) : ''),
+        receivedDate: dbStatus === 'received' ? targetDate : (dbStatus === 'installed' ? (prev?.receivedDate || targetDate) : ''),
         updatedAt: now,
         updatedBy: window.currentUser?.name || 'Operador'
       };
@@ -2404,8 +2474,14 @@
     }
     const isPrevInstalled = newStatus === 'installed-prev';
     const isTodayInstalled = newStatus === 'installed-today';
-    const dbStatus = (isPrevInstalled || isTodayInstalled) ? 'installed' : newStatus;
-    const targetDate = isPrevInstalled ? yesterdayLocalStr() : todayLocalStr();
+    const isTodayReceived = newStatus === 'received-today';
+    const isPrevReceived = newStatus === 'received';
+    const dbStatus = (isPrevInstalled || isTodayInstalled)
+      ? 'installed'
+      : (isTodayReceived || isPrevReceived)
+        ? 'received'
+        : newStatus;
+    const targetDate = (isPrevInstalled || isPrevReceived) ? yesterdayLocalStr() : todayLocalStr();
 
     if (isAnySupportMode()) {
       const now = new Date().toISOString();
@@ -2417,10 +2493,10 @@
         item.statusDate = targetDate;
         delete item.statusResetAt;
       } else if (dbStatus === 'received') {
-        item.receivedDate = todayLocalStr();
+        item.receivedDate = targetDate;
         item.receivedAt = now;
         item.installedDate = '';
-        item.statusDate = todayLocalStr();
+        item.statusDate = targetDate;
         delete item.statusResetAt;
       } else if (dbStatus === 'not-started') {
         item.installedDate = '';
@@ -2478,17 +2554,26 @@
       if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb, { syncDelayMs: 150 });
       if (typeof spoolFlushPendingItemEvents === 'function') spoolFlushPendingItemEvents().catch(() => false);
       if (typeof renderSpools === 'function') renderSpools();
+    } else if (dbStatus === 'received') {
+      liveItem.receivedDate = targetDate;
+      liveItem.statusDate = targetDate;
+      liveItem.updatedAt = new Date().toISOString();
+      if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb, { syncDelayMs: 150 });
+      if (typeof spoolFlushPendingItemEvents === 'function') spoolFlushPendingItemEvents().catch(() => false);
+      if (typeof renderSpools === 'function') renderSpools();
     } else {
-      liveItem.statusDate = dbStatus === 'received' ? todayLocalStr() : '';
+      liveItem.statusDate = '';
       if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') spoolSaveAll(spoolDb, { syncDelayMs: 150 });
       if (typeof spoolFlushPendingItemEvents === 'function') spoolFlushPendingItemEvents().catch(() => false);
     }
     // Se já houver marcação manual de tubo vinculada a esta TAG, sincroniza o status dela (sem traçar tubos automaticamente)
     if (activeMode === 'pranchas') {
       const tk = normalizeTag(tag);
+      const tkScoped = normalizeTag(resolveScopedTag(tag));
       let changed = false;
       Object.values(markupsMap).forEach(m => {
-        if (isMarkupOnActivePrancha(m) && m.kind === 'pipe' && normalizeTag(m.linkedTag) === tk) {
+        const mkTag = normalizeTag(m.linkedTag);
+        if (isMarkupOnActivePrancha(m) && m.kind === 'pipe' && mkTag && (mkTag === tk || mkTag === tkScoped)) {
           if (dbStatus === 'not-started') {
             m.deleted = true;
           } else {
@@ -2501,6 +2586,7 @@
       });
       if (changed) scheduleMarkupsSync();
     }
+    invalidateSpoolLookupIndex();
     refreshSpoolVisuals();
   }
 
@@ -4538,6 +4624,393 @@
     return result;
   }
 
+  let supportTypeModalToken = 0;
+
+  function closeSupportTypeModal() {
+    const el = document.getElementById('pvSupportTypeModal');
+    if (el) {
+      if (typeof el._pvCleanup === 'function') {
+        try { el._pvCleanup(); } catch (_) { }
+      }
+      el.remove();
+    }
+  }
+
+  async function openSupportTypeModal(code, context = {}) {
+    const baseCode = normalizeSupportCode(String(code || '').replace(/\s*#\d+$/, ''));
+    if (!baseCode) return;
+
+    closeTagDrawingLightbox();
+    closeSupportTypeModal();
+    const token = ++supportTypeModalToken;
+
+    const sampleItem = context.sampleItem || null;
+    const sectorName = context.sectorName || '';
+    const dhLabel = context.dhLabel || context.dhCode || '';
+    const dhCode = context.dhCode && context.dhCode !== 'ALL' ? context.dhCode : (sampleItem?.dh || '');
+    const fixedQty = Number(context.fixed) || 0;
+    const movableQty = Number(context.movable) || 0;
+    const totalQty = Number(context.total) || (fixedQty + movableQty);
+    const dhTotal = Number(context.dhTotal) || 0;
+    const classBadgeHtml = fixedQty && movableQty
+      ? '<span class="spool-sup-class-pill mixed">🔒↔️ Fixo / Móvel</span>'
+      : (movableQty
+        ? '<span class="spool-sup-class-pill movable">↔️ Móvel</span>'
+        : '<span class="spool-sup-class-pill fixed">🔒 Fixo</span>');
+
+    const statusPills = [
+      { key: 'pending', label: 'Pendente', icon: '⚪', val: Number(context.pending) || 0, cls: 'st-pending' },
+      { key: 'received', label: 'Recebido', icon: '🟡', val: Number(context.received) || 0, cls: 'st-received' },
+      { key: 'installed', label: 'Instalado', icon: '🟢', val: Number(context.installed) || 0, cls: 'st-installed' },
+      { key: 'rejected', label: 'Reprovado', icon: '🔴', val: Number(context.rejected) || 0, cls: 'st-rejected' },
+      { key: 'returned', label: 'Devolvido', icon: '↩️', val: Number(context.returned) || 0, cls: 'st-returned' }
+    ].filter(s => s.val > 0);
+
+    const environments = Array.isArray(context.environments) ? context.environments.filter(Boolean) : [];
+    const cadernosList = Array.isArray(context.cadernos) ? context.cadernos.filter(Boolean) : [];
+    const initialSubParts = [sectorName, dhLabel].filter(Boolean);
+    const cachedInfo = getCachedSupportInfo(baseCode);
+    const initialTechHtml = renderSupportTechHtml(cachedInfo, sampleItem);
+
+    let zoomPct = 100;
+    let activeCad = null;
+    let activePageNum = 1;
+    let baseFitW = 0;
+    let ultraHdRequested = false;
+
+    const overlay = document.createElement('div');
+    overlay.id = 'pvSupportTypeModal';
+    overlay.className = 'pv-drawing-lightbox pv-sup-type-modal';
+    overlay.innerHTML = `
+      <div class="pv-drawing-lb-card pv-sup-modal-card" role="dialog" aria-modal="true" aria-label="Ficha e desenho do suporte ${escHtml(baseCode)}">
+        <div class="pv-drawing-lb-head">
+          <div class="pv-sup-modal-title-group">
+            <strong>🔩 Suporte ${escHtml(baseCode)}</strong>
+            ${classBadgeHtml}
+            <span id="pvSupModalSub" class="pv-drawing-lb-sub">${escHtml(initialSubParts.join(' · ') || 'Caderno de Suportes')}</span>
+          </div>
+          <div class="pv-drawing-lb-tools">
+            <button type="button" class="pv-btn" id="pvSupZoomOut" title="Reduzir zoom">−</button>
+            <span id="pvSupZoomLbl" class="pv-drawing-lb-zoom-lbl">100%</span>
+            <button type="button" class="pv-btn" id="pvSupZoomIn" title="Ampliar zoom">+</button>
+            <button type="button" class="pv-btn" id="pvSupZoomReset" title="Ajustar à tela">Ajustar</button>
+            <button type="button" class="pv-btn" id="pvSupPrintPage" title="Imprimir esta página em alta resolução" hidden>🖨️ Imprimir</button>
+            <button type="button" class="pv-btn" id="pvSupDownloadPage" title="Baixar esta página em PDF" hidden>⬇️ Baixar</button>
+            <button type="button" class="pv-btn primary" id="pvSupOpenCad" hidden>📑 Abrir no Caderno</button>
+            <button type="button" class="pv-card-x" id="pvSupClose" aria-label="Fechar">×</button>
+          </div>
+        </div>
+        <div class="pv-sup-modal-body">
+          <aside class="pv-sup-modal-side">
+            <div class="pv-sup-modal-section">
+              <div class="pv-sup-tech-title">📊 Resumo no Controle</div>
+              <dl class="pv-card-dl pv-sup-tech-dl">
+                ${sectorName ? `<dt>Setor</dt><dd><b>${escHtml(sectorName)}</b></dd>` : ''}
+                ${dhLabel ? `<dt>Data Hall</dt><dd>${escHtml(dhLabel)}</dd>` : ''}
+                ${totalQty > 0 ? `<dt>Quantidade</dt><dd><b>${totalQty} un.</b>${dhTotal > totalQty ? ` <span class="pv-sup-modal-muted">(${dhTotal} no DH)</span>` : ''}</dd>` : ''}
+                ${environments.length ? `<dt>Ambientes</dt><dd>${escHtml(environments.slice(0, 6).join(' · '))}${environments.length > 6 ? ` (+${environments.length - 6})` : ''}</dd>` : ''}
+                ${cadernosList.length ? `<dt>Prancha / Ref.</dt><dd>${escHtml(cadernosList.slice(0, 3).join(', '))}${cadernosList.length > 3 ? '…' : ''}</dd>` : ''}
+              </dl>
+              ${statusPills.length ? `
+                <div class="pv-sup-modal-status-pills">
+                  ${statusPills.map(s => `<span class="pv-sup-modal-pill ${s.cls}">${s.icon} ${s.label}: <b>${s.val}</b></span>`).join('')}
+                </div>
+              ` : ''}
+            </div>
+            <div id="pvSupModalTech" class="pv-sup-modal-section">
+              ${initialTechHtml || `<div class="pv-sup-tech-title">📋 Informações do Caderno</div><div class="pv-sup-tech-loading">⏳ Localizando ficha técnica de ${escHtml(baseCode)} no caderno…</div>`}
+            </div>
+          </aside>
+          <div class="pv-drawing-lb-stage pv-sup-modal-stage" id="pvSupModalStage">
+            <div id="pvSupModalLoading" class="pv-drawing-loading pv-sup-modal-loading">⏳ Localizando página de <b>${escHtml(baseCode)}</b> no caderno de suportes…</div>
+            <img id="pvSupModalImg" class="pv-drawing-lb-img" alt="Página do caderno — Suporte ${escHtml(baseCode)}" hidden />
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const stageEl = overlay.querySelector('#pvSupModalStage');
+    const imgEl = overlay.querySelector('#pvSupModalImg');
+    const lblEl = overlay.querySelector('#pvSupZoomLbl');
+    const subEl = overlay.querySelector('#pvSupModalSub');
+    const printPageBtn = overlay.querySelector('#pvSupPrintPage');
+    const downloadPageBtn = overlay.querySelector('#pvSupDownloadPage');
+    const openCadBtn = overlay.querySelector('#pvSupOpenCad');
+    const techEl = overlay.querySelector('#pvSupModalTech');
+    if (imgEl) imgEl.draggable = false;
+
+    const ensureBaseFitWidth = () => {
+      if (baseFitW > 80) return baseFitW;
+      if (imgEl && !imgEl.hidden && imgEl.clientWidth > 80) {
+        baseFitW = imgEl.clientWidth;
+      } else if (stageEl) {
+        baseFitW = Math.max(320, Math.round(stageEl.clientWidth * 0.72));
+      }
+      return baseFitW || 560;
+    };
+
+    const maybeLoadUltraHd = () => {
+      if (ultraHdRequested || zoomPct < 180 || !activeCad) return;
+      ultraHdRequested = true;
+      renderCadernoPagePreviewDataUrl(activeCad, activePageNum, 2600).then(uhd => {
+        if (uhd?.dataUrl && token === supportTypeModalToken && document.body.contains(overlay) && imgEl) {
+          imgEl.src = uhd.dataUrl;
+        }
+      }).catch(() => { });
+    };
+
+    const applyZoom = (nextZoom, focusClientX = null, focusClientY = null) => {
+      if (!imgEl || imgEl.hidden || !stageEl) return;
+      const clamped = Math.max(50, Math.min(500, Math.round(nextZoom)));
+      const fitW = ensureBaseFitWidth();
+      const prevRect = imgEl.getBoundingClientRect();
+      const stageRect = stageEl.getBoundingClientRect();
+      const relX = (focusClientX !== null && prevRect.width > 0)
+        ? (focusClientX - prevRect.left) / prevRect.width
+        : 0.5;
+      const relY = (focusClientY !== null && prevRect.height > 0)
+        ? (focusClientY - prevRect.top) / prevRect.height
+        : 0.5;
+      const anchorViewX = focusClientX !== null ? (focusClientX - stageRect.left) : (stageRect.width * 0.5);
+      const anchorViewY = focusClientY !== null ? (focusClientY - stageRect.top) : (stageRect.height * 0.5);
+
+      zoomPct = clamped;
+      if (zoomPct === 100) {
+        imgEl.style.width = '';
+        imgEl.style.maxWidth = '100%';
+        imgEl.style.maxHeight = '100%';
+        stageEl.classList.remove('is-zoomed');
+        stageEl.scrollLeft = 0;
+        stageEl.scrollTop = 0;
+      } else {
+        imgEl.style.maxWidth = 'none';
+        imgEl.style.maxHeight = 'none';
+        imgEl.style.width = `${Math.max(180, Math.round(fitW * (zoomPct / 100)))}px`;
+        stageEl.classList.toggle('is-zoomed', zoomPct > 100);
+        requestAnimationFrame(() => {
+          const newW = imgEl.offsetWidth || 1;
+          const newH = imgEl.offsetHeight || 1;
+          stageEl.scrollLeft = Math.max(0, imgEl.offsetLeft + relX * newW - anchorViewX);
+          stageEl.scrollTop = Math.max(0, imgEl.offsetTop + relY * newH - anchorViewY);
+        });
+      }
+      if (lblEl) lblEl.textContent = `${zoomPct}%`;
+      maybeLoadUltraHd();
+    };
+
+    let dragging = false;
+    let dragStartX = 0, dragStartY = 0, startScrollL = 0, startScrollT = 0;
+    const onMouseMove = (ev) => {
+      if (!dragging || !stageEl) return;
+      stageEl.scrollLeft = startScrollL - (ev.clientX - dragStartX);
+      stageEl.scrollTop = startScrollT - (ev.clientY - dragStartY);
+    };
+    const onMouseUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      if (stageEl) stageEl.classList.remove('is-dragging');
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        closeSupportTypeModal();
+      } else if (ev.key === '+' || ev.key === '=') {
+        ev.preventDefault();
+        applyZoom(zoomPct * 1.25);
+      } else if (ev.key === '-' || ev.key === '_') {
+        ev.preventDefault();
+        applyZoom(zoomPct / 1.25);
+      } else if (ev.key === '0') {
+        ev.preventDefault();
+        applyZoom(100);
+      }
+    };
+
+    overlay._pvCleanup = () => {
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+
+    if (stageEl) {
+      stageEl.addEventListener('wheel', (ev) => {
+        if (!imgEl || imgEl.hidden) return;
+        ev.preventDefault();
+        const factor = ev.deltaY < 0 ? 1.18 : (1 / 1.18);
+        applyZoom(zoomPct * factor, ev.clientX, ev.clientY);
+      }, { passive: false });
+
+      stageEl.addEventListener('dblclick', (ev) => {
+        if (!imgEl || imgEl.hidden) return;
+        ev.preventDefault();
+        if (zoomPct <= 110) applyZoom(240, ev.clientX, ev.clientY);
+        else applyZoom(100);
+      });
+
+      stageEl.addEventListener('mousedown', (ev) => {
+        if (ev.button !== 0 || zoomPct <= 100 || !imgEl || imgEl.hidden) return;
+        dragging = true;
+        dragStartX = ev.clientX;
+        dragStartY = ev.clientY;
+        startScrollL = stageEl.scrollLeft;
+        startScrollT = stageEl.scrollTop;
+        stageEl.classList.add('is-dragging');
+        ev.preventDefault();
+      });
+
+      let pinchStartDist = 0;
+      let pinchStartZoom = 100;
+      stageEl.addEventListener('touchstart', (ev) => {
+        if (ev.touches.length === 2) {
+          pinchStartDist = Math.hypot(
+            ev.touches[0].clientX - ev.touches[1].clientX,
+            ev.touches[0].clientY - ev.touches[1].clientY
+          );
+          pinchStartZoom = zoomPct;
+        }
+      }, { passive: true });
+      stageEl.addEventListener('touchmove', (ev) => {
+        if (ev.touches.length === 2 && pinchStartDist > 10 && imgEl && !imgEl.hidden) {
+          ev.preventDefault();
+          const dist = Math.hypot(
+            ev.touches[0].clientX - ev.touches[1].clientX,
+            ev.touches[0].clientY - ev.touches[1].clientY
+          );
+          const midX = (ev.touches[0].clientX + ev.touches[1].clientX) * 0.5;
+          const midY = (ev.touches[0].clientY + ev.touches[1].clientY) * 0.5;
+          applyZoom(pinchStartZoom * (dist / pinchStartDist), midX, midY);
+        }
+      }, { passive: false });
+    }
+
+    overlay.querySelector('#pvSupClose').onclick = closeSupportTypeModal;
+    overlay.addEventListener('click', (ev) => { if (ev.target === overlay) closeSupportTypeModal(); });
+    overlay.querySelector('#pvSupZoomIn').onclick = () => applyZoom(zoomPct * 1.28);
+    overlay.querySelector('#pvSupZoomOut').onclick = () => applyZoom(zoomPct / 1.28);
+    overlay.querySelector('#pvSupZoomReset').onclick = () => applyZoom(100);
+
+    try {
+      await ensureCatalog();
+      const dhs = catalog?.dhs || [];
+      if (dhCode) {
+        const match = dhs.find(d => d.dhCode === dhCode);
+        if (match) activeDhId = match.id;
+      }
+      if (!activeDhId && dhs.length) activeDhId = dhs[0].id;
+      await Promise.all(dhs.filter(d => d.manifestUrl).map(d => ensureManifest(d.id).catch(() => null)));
+      if (!customDocs.length) {
+        try { await loadCustomDocsFromIdb(); } catch (_) { }
+        try { await pullCustomDocsRemote({ silent: true }); } catch (_) { }
+      }
+      if (token !== supportTypeModalToken || !document.body.contains(overlay)) return;
+
+      let info = getCachedSupportInfo(baseCode);
+      if (!info) {
+        info = await lookupSupportInfoInCadernos(baseCode, { silent: true });
+      }
+      if (token !== supportTypeModalToken || !document.body.contains(overlay)) return;
+
+      const effectiveInfo = info || (sampleItem?.cadernoCode && sampleItem?.cadernoPage
+        ? { cadernoCode: sampleItem.cadernoCode, page: sampleItem.cadernoPage }
+        : null);
+      const cad = effectiveInfo
+        ? findCadernoDocForPreview(effectiveInfo.cadernoId, effectiveInfo.cadernoCode, true)
+        : null;
+
+      if (techEl) {
+        const resolvedTech = renderSupportTechHtml(info, sampleItem);
+        if (resolvedTech) {
+          techEl.innerHTML = resolvedTech;
+        } else if (info?.cadernoCode) {
+          techEl.innerHTML = `<div class="pv-sup-tech-title">📋 Informações do Caderno</div><div class="pv-sup-tech-loading">Localizado em <b>${escHtml(info.cadernoCode)}</b> · Pág. ${info.page}.</div>`;
+        } else {
+          techEl.innerHTML = `<div class="pv-sup-tech-title">📋 Informações do Caderno</div><div class="pv-sup-tech-loading">Ficha técnica de <b>${escHtml(baseCode)}</b> não encontrada nos cadernos carregados.</div>`;
+        }
+      }
+
+      if (cad && effectiveInfo?.page) {
+        activeCad = cad;
+        activePageNum = parseInt(effectiveInfo.page, 10) || 1;
+        const totalP = effectiveInfo.numPages || cad.pages || '';
+        const subParts = [
+          sectorName,
+          dhLabel,
+          `${cad.code} · Pág. ${activePageNum}${totalP ? `/${totalP}` : ''}`
+        ].filter(Boolean);
+        if (subEl) subEl.textContent = subParts.join(' · ');
+        if (printPageBtn) {
+          printPageBtn.hidden = false;
+          printPageBtn.onclick = () => printCadernoPageByDoc(cad, activePageNum, `Suporte ${baseCode} - ${cad.code} - Pág. ${activePageNum}`);
+        }
+        if (downloadPageBtn) {
+          downloadPageBtn.hidden = false;
+          downloadPageBtn.onclick = () => downloadCadernoPagePdf(cad, activePageNum, `Suporte_${baseCode}_${cad.code}_Pag_${activePageNum}`);
+        }
+        if (openCadBtn) {
+          openCadBtn.hidden = false;
+          openCadBtn.onclick = () => {
+            closeSupportTypeModal();
+            window.ProjetosVistas?.openSupportInCaderno?.(baseCode, dhCode);
+          };
+        }
+
+        const loadingEl = overlay.querySelector('#pvSupModalLoading');
+        if (loadingEl) {
+          loadingEl.innerHTML = `⏳ Renderizando página <b>${activePageNum}</b> de <b>${escHtml(cad.code)}</b>…`;
+        }
+
+        const rendered = await renderCadernoPagePreviewDataUrl(cad, activePageNum, 1550);
+        if (token !== supportTypeModalToken || !document.body.contains(overlay)) return;
+
+        if (rendered?.dataUrl && imgEl) {
+          if (loadingEl) loadingEl.remove();
+          if (rendered.numPages && subEl && !totalP) {
+            subEl.textContent = [sectorName, dhLabel, `${cad.code} · Pág. ${activePageNum}/${rendered.numPages}`].filter(Boolean).join(' · ');
+          }
+          imgEl.hidden = false;
+          imgEl.src = rendered.dataUrl;
+          imgEl.onload = () => {
+            if (zoomPct === 100 && imgEl.clientWidth > 80) baseFitW = imgEl.clientWidth;
+          };
+          return;
+        }
+      }
+
+      // Não encontrou o PDF/página nos cadernos carregados
+      const supCads = getAllSupportCadernosPrioritized();
+      const cadNames = supCads.map(c => c.code).slice(0, 5).join(', ');
+      const loadingEl = overlay.querySelector('#pvSupModalLoading');
+      if (loadingEl) {
+        loadingEl.className = 'pv-sup-modal-empty';
+        loadingEl.innerHTML = `
+          <div style="font-size:32px;margin-bottom:8px;">📄</div>
+          <strong>Página do caderno não encontrada para ${escHtml(baseCode)}</strong>
+          <p>${supCads.length
+            ? `Verificados ${supCads.length} caderno(s) de suportes carregado(s)${cadNames ? ` (${escHtml(cadNames)}${supCads.length > 5 ? '…' : ''})` : ''}.`
+            : 'Nenhum caderno de suportes (DF-SUP) está carregado no momento.'}</p>
+          <p class="pv-sup-modal-muted">Suba o caderno <b>DF-SUP</b> correspondente em <b>📐 Projetos 2D / 3D → Cadernos de Suportes</b> para visualizar o desenho aqui automaticamente.</p>
+          <button type="button" class="pv-btn primary" id="pvSupOpenProjectsBtn" style="margin-top:8px;">📐 Abrir Cadernos de Suportes</button>
+        `;
+        const btn = loadingEl.querySelector('#pvSupOpenProjectsBtn');
+        if (btn) {
+          btn.onclick = () => {
+            closeSupportTypeModal();
+            window.ProjetosVistas?.openSupportInCaderno?.(baseCode, dhCode);
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('ProjetosVistas: erro ao abrir ficha/desenho do tipo de suporte', baseCode, err);
+      const loadingEl = overlay.querySelector('#pvSupModalLoading');
+      if (loadingEl && document.body.contains(overlay)) {
+        loadingEl.innerHTML = `⚠️ Não foi possível carregar a página do caderno para <b>${escHtml(baseCode)}</b>.`;
+      }
+    }
+  }
+
   function closeTagDrawingLightbox() {
     const lb = document.getElementById('pvDrawingLightbox');
     if (lb) lb.remove();
@@ -4564,6 +5037,8 @@
             <span id="pvLbZoomLbl" class="pv-drawing-lb-zoom-lbl">100%</span>
             <button type="button" class="pv-btn" id="pvLbZoomIn" title="Ampliar">+</button>
             <button type="button" class="pv-btn" id="pvLbZoomReset" title="Ajustar">Ajustar</button>
+            <button type="button" class="pv-btn" id="pvLbPrint" title="Imprimir esta página em alta resolução">🖨️ Imprimir</button>
+            <button type="button" class="pv-btn" id="pvLbDownload" title="Baixar esta página em PDF">⬇️ Baixar</button>
             <button type="button" class="pv-btn primary" id="pvLbOpenCad">📑 Abrir no Caderno</button>
             <button type="button" class="pv-card-x" id="pvLbClose" aria-label="Fechar">×</button>
           </div>
@@ -4748,6 +5223,12 @@
     overlay.querySelector('#pvLbZoomIn').onclick = () => applyLbZoom(zoomPct * 1.28);
     overlay.querySelector('#pvLbZoomOut').onclick = () => applyLbZoom(zoomPct / 1.28);
     overlay.querySelector('#pvLbZoomReset').onclick = () => applyLbZoom(100);
+    if (overlay.querySelector('#pvLbPrint')) {
+      overlay.querySelector('#pvLbPrint').onclick = () => printCadernoPageByDoc(cad, pageNum, `${tag} - ${cad.code} - Pág. ${pageNum}`);
+    }
+    if (overlay.querySelector('#pvLbDownload')) {
+      overlay.querySelector('#pvLbDownload').onclick = () => downloadCadernoPagePdf(cad, pageNum, `${tag}_${cad.code}_Pag_${pageNum}`);
+    }
     overlay.querySelector('#pvLbOpenCad').onclick = () => {
       doClose();
       openCadernoAtTag(cad.id, tag);
@@ -5031,11 +5512,12 @@
       ` : ''}
       <div class="pv-st-grid">
         <button type="button" class="pv-st-btn ${stKey === 'installed-today' ? 'active-green' : ''}" data-pv-st="installed-today">🔵 Inst. Hoje</button>
-        <button type="button" class="pv-st-btn ${stKey === 'installed' ? 'active-green' : ''}" data-pv-st="installed-prev">🟢 Inst. Anterior</button>
-        <button type="button" class="pv-st-btn ${sp?.status === 'received' ? 'active-amber' : ''}" data-pv-st="received">🟡 Recebido</button>
+        <button type="button" class="pv-st-btn ${stKey === 'installed' ? 'active-green' : ''}" data-pv-st="installed-prev">🟢 Instalado</button>
+        <button type="button" class="pv-st-btn ${stKey === 'received-today' ? 'active-amber' : ''}" data-pv-st="received-today">🟠 Rec. Hoje</button>
+        <button type="button" class="pv-st-btn ${stKey === 'received' ? 'active-amber' : ''}" data-pv-st="received">🟡 Recebido</button>
         <button type="button" class="pv-st-btn ${sp?.status === 'rejected' ? 'active-red' : ''}" data-pv-st="rejected">🔴 Reprovar</button>
         <button type="button" class="pv-st-btn ${sp?.status === 'returned' ? 'active-orange' : ''}" data-pv-st="returned">↩️ Devolver</button>
-        <button type="button" class="pv-st-btn ${sp?.status === 'not-started' ? 'active-gray' : ''}" data-pv-st="not-started">⚪ Pendente</button>
+        <button type="button" class="pv-st-btn ${sp?.status === 'not-started' ? 'active-gray' : ''}" data-pv-st="not-started" style="grid-column:1/-1;">⚪ Pendente</button>
       </div>
       <div class="pv-card-actions">
         ${!isSup && !isValveTagCode(tag) ? `<button type="button" class="pv-btn" id="pvQuickReceiveTagBtn" style="background:#fef3c7;color:#92400e;border-color:#f59e0b;font-weight:800;">📥 Receber ${escHtml(baseTagStr)}</button>` : ''}
@@ -6079,8 +6561,10 @@
     if (!m) return;
     const isPrev = newStatus === 'installed-prev';
     const isToday = newStatus === 'installed-today';
-    const dbStatus = (isPrev || isToday) ? 'installed' : newStatus;
-    const targetDate = isPrev ? yesterdayLocalStr() : todayLocalStr();
+    const isTodayRec = newStatus === 'received-today';
+    const isPrevRec = newStatus === 'received';
+    const dbStatus = (isPrev || isToday) ? 'installed' : ((isTodayRec || isPrevRec) ? 'received' : newStatus);
+    const targetDate = (isPrev || isPrevRec) ? yesterdayLocalStr() : todayLocalStr();
     if (m.linkedTag) {
       const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
       applyStatusToTag(m.linkedTag, newStatus, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
@@ -6118,10 +6602,11 @@
       </dl>
       <div class="pv-st-grid">
         <button type="button" class="pv-st-btn ${stKey === 'installed-today' ? 'active-green' : ''}" data-mk-st="installed-today">🔵 Inst. Hoje</button>
-        <button type="button" class="pv-st-btn ${stKey === 'installed' ? 'active-green' : ''}" data-mk-st="installed-prev">🟢 Inst. Anterior</button>
-        <button type="button" class="pv-st-btn ${stKey === 'received' ? 'active-amber' : ''}" data-mk-st="received">🟡 Em andamento</button>
-        <button type="button" class="pv-st-btn ${stKey === 'rejected' ? 'active-red' : ''}" data-mk-st="rejected">🔴 Pendência</button>
-        <button type="button" class="pv-st-btn ${stKey === 'not-started' ? 'active-gray' : ''}" data-mk-st="not-started" style="grid-column:1/-1;">⚪ Pendente</button>
+        <button type="button" class="pv-st-btn ${stKey === 'installed' ? 'active-green' : ''}" data-mk-st="installed-prev">🟢 Instalado</button>
+        <button type="button" class="pv-st-btn ${stKey === 'received-today' ? 'active-amber' : ''}" data-mk-st="received-today">🟠 Rec. Hoje</button>
+        <button type="button" class="pv-st-btn ${stKey === 'received' ? 'active-amber' : ''}" data-mk-st="received">🟡 Recebido</button>
+        <button type="button" class="pv-st-btn ${stKey === 'rejected' ? 'active-red' : ''}" data-mk-st="rejected">🔴 Reprovar</button>
+        <button type="button" class="pv-st-btn ${stKey === 'not-started' ? 'active-gray' : ''}" data-mk-st="not-started">⚪ Pendente</button>
       </div>
       <div class="pv-card-actions">
         <button type="button" class="pv-btn" id="pvMkRename">✏️ Nome / TAG</button>
@@ -6229,9 +6714,11 @@
 
     const isPrevInst = pranchaMarkStatus === 'installed-prev';
     const isTodayInst = pranchaMarkStatus === 'installed-today' || pranchaMarkStatus === 'installed';
-    const realDbStatus = (isPrevInst || isTodayInst) ? 'installed' : pranchaMarkStatus;
-    const realDate = isPrevInst ? yesterdayLocalStr() : todayLocalStr();
-    const stLabel = isPrevInst ? '🟢 Instalado (Anterior)' : (isTodayInst ? '🔵 Instalado Hoje' : (STATUS_META[pranchaMarkStatus]?.label || pranchaMarkStatus));
+    const isTodayRec = pranchaMarkStatus === 'received-today';
+    const isPrevRec = pranchaMarkStatus === 'received';
+    const realDbStatus = (isPrevInst || isTodayInst) ? 'installed' : ((isTodayRec || isPrevRec) ? 'received' : pranchaMarkStatus);
+    const realDate = (isPrevInst || isPrevRec) ? yesterdayLocalStr() : todayLocalStr();
+    const stLabel = isPrevInst ? '🟢 Instalado' : (isTodayInst ? '🔵 Instalado Hoje' : (isTodayRec ? '🟠 Recebido Hoje' : (STATUS_META[pranchaMarkStatus]?.label || pranchaMarkStatus)));
 
     const midPt = cleanPts[Math.floor(cleanPts.length / 2)];
     const nearTagRaw = pranchaSelectedTag || detectNearbySpoolTag(midPt[0], midPt[1]);
@@ -6545,9 +7032,11 @@
           const now = new Date().toISOString();
           const isPrevInst = pranchaMarkStatus === 'installed-prev';
           const isTodayInst = pranchaMarkStatus === 'installed-today' || pranchaMarkStatus === 'installed';
-          const realDbStatus = (isPrevInst || isTodayInst) ? 'installed' : pranchaMarkStatus;
-          const realDate = isPrevInst ? yesterdayLocalStr() : todayLocalStr();
-          const stLabel = isPrevInst ? '🟢 Instalado (Anterior)' : (isTodayInst ? '🔵 Instalado Hoje' : (STATUS_META[pranchaMarkStatus]?.label || pranchaMarkStatus));
+          const isTodayRec = pranchaMarkStatus === 'received-today';
+          const isPrevRec = pranchaMarkStatus === 'received';
+          const realDbStatus = (isPrevInst || isTodayInst) ? 'installed' : ((isTodayRec || isPrevRec) ? 'received' : pranchaMarkStatus);
+          const realDate = (isPrevInst || isPrevRec) ? yesterdayLocalStr() : todayLocalStr();
+          const stLabel = isPrevInst ? '🟢 Instalado' : (isTodayInst ? '🔵 Instalado Hoje' : (isTodayRec ? '🟠 Recebido Hoje' : (STATUS_META[pranchaMarkStatus]?.label || pranchaMarkStatus)));
 
           const rx = Math.min(s.x1, s.x2), ry = Math.min(s.y1, s.y2);
           const eqLabel = detectNearbyEquipmentLabel(rx, ry, dx, dy) || 'Cavalete / Equipamento';
@@ -6652,6 +7141,8 @@
     const hasDoc = Boolean(activePranchaId && list.some(p => p.id === activePranchaId));
     const renBtn = $('pvBtnRenamePrancha');
     if (renBtn) renBtn.hidden = !hasDoc;
+    const prtBtn = $('pvBtnPrintPrancha');
+    if (prtBtn) prtBtn.hidden = !hasDoc;
     const dlBtn = $('pvBtnDownloadPrancha');
     if (dlBtn) dlBtn.hidden = !hasDoc;
     const repBtn = $('pvBtnReplaceRev');
@@ -8814,6 +9305,10 @@
     const hasDoc = Boolean(activeCadernoId && list.some(c => c.id === activeCadernoId));
     const renBtn = $('pvBtnRenameCad');
     if (renBtn) renBtn.hidden = !hasDoc;
+    const prtPageBtn = $('pvBtnPrintCadPage');
+    if (prtPageBtn) prtPageBtn.hidden = !hasDoc;
+    const prtAllBtn = $('pvBtnPrintCadAll');
+    if (prtAllBtn) prtAllBtn.hidden = !hasDoc;
     const dlBtn = $('pvBtnDownloadCad');
     if (dlBtn) dlBtn.hidden = !hasDoc;
     const delBtn = $('pvBtnDelCad');
@@ -9155,6 +9650,274 @@
       return false;
     } finally {
       if (!silent) setBusy('');
+    }
+  }
+
+  let activePrintFrame = null;
+  let activePrintBlobUrls = [];
+
+  function cleanupPrintResources() {
+    if (activePrintFrame) {
+      try { activePrintFrame.remove(); } catch {}
+      activePrintFrame = null;
+    }
+    while (activePrintBlobUrls.length) {
+      const u = activePrintBlobUrls.pop();
+      try { URL.revokeObjectURL(u); } catch {}
+    }
+  }
+
+  async function renderPdfDocPageToHighResCanvas(pdfDoc, pageNum, targetLongSide = 2600, maxSide = 3200) {
+    const safePage = Math.max(1, Math.min(parseInt(pageNum, 10) || 1, pdfDoc.numPages || 1));
+    const page = await pdfDoc.getPage(safePage);
+    const vp1 = page.getViewport({ scale: 1 });
+    const isLandscape = vp1.width > vp1.height;
+    const longest = Math.max(vp1.width, vp1.height, 1);
+    const scale = Math.min(3.5, Math.max(2, Math.min(targetLongSide / longest, maxSide / longest)));
+    const vp = page.getViewport({ scale });
+
+    const offCanvas = document.createElement('canvas');
+    offCanvas.width = Math.round(vp.width);
+    offCanvas.height = Math.round(vp.height);
+    const ctx = offCanvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, offCanvas.width, offCanvas.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    return { canvas: offCanvas, isLandscape, pageNum: safePage, numPages: pdfDoc.numPages || 1 };
+  }
+
+  async function printPdfDocPage(pdfDoc, pageNum, docTitle = 'Página') {
+    if (!pdfDoc) {
+      if (typeof toast === 'function') toast('Nenhuma página aberta para imprimir.', true);
+      return false;
+    }
+    const safePage = Math.max(1, Math.min(parseInt(pageNum, 10) || 1, pdfDoc.numPages || 1));
+    setBusy(`Preparando página ${safePage} para impressão…`);
+    try {
+      const { canvas: offCanvas, isLandscape, numPages } = await renderPdfDocPageToHighResCanvas(pdfDoc, safePage);
+      const blob = await new Promise(resolve => offCanvas.toBlob(resolve, 'image/png'));
+      cleanupPrintResources();
+      let imgSrc = '';
+      if (blob) {
+        imgSrc = URL.createObjectURL(blob);
+        activePrintBlobUrls.push(imgSrc);
+      } else {
+        imgSrc = offCanvas.toDataURL('image/png');
+      }
+      offCanvas.width = 1;
+      offCanvas.height = 1;
+
+      const frame = document.createElement('iframe');
+      frame.setAttribute('aria-hidden', 'true');
+      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+      document.body.appendChild(frame);
+      activePrintFrame = frame;
+
+      const fdoc = frame.contentDocument || frame.contentWindow?.document;
+      if (!fdoc) throw new Error('Não foi possível preparar o quadro de impressão.');
+      fdoc.open();
+      fdoc.write(`<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>${escHtml(docTitle)}</title>
+  <style>
+    @page { size: ${isLandscape ? 'landscape' : 'portrait'}; margin: 6mm; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    img {
+      max-width: 100%;
+      max-height: 100vh;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      display: block;
+    }
+    @media print {
+      html, body { width: 100%; height: 100%; overflow: hidden; }
+      img { max-width: 100%; max-height: 100%; page-break-inside: avoid; break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <img id="pvPrintPageImg" src="${imgSrc}" alt="">
+</body>
+</html>`);
+      fdoc.close();
+
+      await new Promise((resolve) => {
+        const img = fdoc.getElementById('pvPrintPageImg');
+        if (!img || img.complete) return resolve();
+        img.onload = () => resolve();
+        img.onerror = () => resolve();
+        setTimeout(resolve, 2500);
+      });
+
+      setBusy('');
+      if (typeof toast === 'function') {
+        toast(`🖨️ Abrindo impressão da página ${safePage} de ${numPages || '?'}…`);
+      }
+      frame.contentWindow?.focus();
+      frame.contentWindow?.print();
+      return true;
+    } catch (err) {
+      console.error('ProjetosVistas: erro ao imprimir página:', err);
+      setBusy('');
+      if (typeof toast === 'function') {
+        toast(`Erro ao imprimir página: ${err?.message || 'falha desconhecida'}`, true);
+      }
+      return false;
+    }
+  }
+
+  async function printCadernoCurrentPage() {
+    if (!cadernoPdfDoc) {
+      if (typeof toast === 'function') toast('Nenhuma página aberta para imprimir.', true);
+      return false;
+    }
+    const cad = getCadernosList().find(c => c.id === activeCadernoId)
+      || getAllManagedDocs().find(d => String(d.id) === String(activeCadernoId));
+    const pageNum = Math.max(1, Math.min(cadernoPageNum || 1, cadernoNumPages || 1));
+    return printPdfDocPage(cadernoPdfDoc, pageNum, `${cad?.code || 'Caderno'} - Página ${pageNum}`);
+  }
+
+  async function printCadernoPageByDoc(cad, pageNum, docTitle = '') {
+    if (!cad) {
+      if (typeof toast === 'function') toast('Caderno não encontrado para impressão.', true);
+      return false;
+    }
+    setBusy(`Carregando página ${pageNum} de ${cad.code || 'caderno'}…`);
+    try {
+      const pdfDoc = await getPreviewPdfDoc(cad);
+      if (!pdfDoc) throw new Error('Arquivo PDF indisponível.');
+      return await printPdfDocPage(pdfDoc, pageNum, docTitle || `${cad.code || 'Caderno'} - Página ${pageNum}`);
+    } catch (err) {
+      console.error('ProjetosVistas: erro ao imprimir página do caderno:', err);
+      setBusy('');
+      if (typeof toast === 'function') {
+        toast(`Erro ao imprimir página: ${err?.message || 'falha desconhecida'}`, true);
+      }
+      return false;
+    }
+  }
+
+  async function downloadCadernoPagePdf(cad, pageNum, rawName = '') {
+    if (!cad) {
+      if (typeof toast === 'function') toast('Caderno não encontrado para download.', true);
+      return false;
+    }
+    const safePage = Math.max(1, parseInt(pageNum, 10) || 1);
+    setBusy(`Gerando PDF da página ${safePage}…`);
+    try {
+      const pdfDoc = await getPreviewPdfDoc(cad);
+      if (!pdfDoc) throw new Error('Arquivo PDF indisponível.');
+      const { canvas: offCanvas } = await renderPdfDocPageToHighResCanvas(pdfDoc, safePage);
+      const jpegBytes = await canvasToJpegBytes(offCanvas, 0.93);
+      const pdfBlob = buildSingleImagePdfBlob(jpegBytes, offCanvas.width, offCanvas.height);
+      offCanvas.width = 1;
+      offCanvas.height = 1;
+
+      const filename = sanitizePdfFilename(rawName || `${cad.code || 'Caderno'}_Pag_${safePage}`);
+      const url = URL.createObjectURL(pdfBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 2000);
+      if (typeof toast === 'function') toast(`⬇️ Baixando "${filename}"…`);
+      return true;
+    } catch (err) {
+      console.error('ProjetosVistas: erro ao baixar página em PDF:', err);
+      if (typeof toast === 'function') {
+        toast(`Erro ao baixar página: ${err?.message || 'falha desconhecida'}`, true);
+      }
+      return false;
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function printProjectDocPdf(docId) {
+    const doc = getAllManagedDocs().find(d => String(d.id) === String(docId));
+    if (!doc) {
+      if (typeof toast === 'function') toast('Arquivo PDF não encontrado.', true);
+      return false;
+    }
+    setBusy(`Preparando PDF completo de ${doc.code || 'arquivo'} para impressão…`);
+    try {
+      const bytes = await getDocPdfBytes(doc);
+      const blob = new Blob([bytes], { type: 'application/pdf' });
+      cleanupPrintResources();
+      const url = URL.createObjectURL(blob);
+      activePrintBlobUrls.push(url);
+
+      const frame = document.createElement('iframe');
+      frame.setAttribute('aria-hidden', 'true');
+      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+      activePrintFrame = frame;
+
+      let triggered = false;
+      const triggerPrint = () => {
+        if (triggered) return;
+        triggered = true;
+        setBusy('');
+        if (typeof toast === 'function') {
+          toast(`🖨️ Abrindo impressão do arquivo completo (${doc.code || 'PDF'})…`);
+        }
+        setTimeout(() => {
+          try {
+            frame.contentWindow?.focus();
+            frame.contentWindow?.print();
+          } catch (e) {
+            console.warn('ProjetosVistas: fallback abrindo PDF em nova aba para impressão:', e);
+            window.open(url, '_blank', 'noopener');
+          }
+        }, 350);
+      };
+
+      frame.onload = triggerPrint;
+      frame.onerror = () => {
+        if (triggered) return;
+        triggered = true;
+        setBusy('');
+        window.open(url, '_blank', 'noopener');
+      };
+      frame.src = url;
+      document.body.appendChild(frame);
+
+      setTimeout(() => {
+        if (!triggered) {
+          triggered = true;
+          setBusy('');
+          try {
+            frame.contentWindow?.focus();
+            frame.contentWindow?.print();
+          } catch {
+            window.open(url, '_blank', 'noopener');
+          }
+        }
+      }, 4500);
+      return true;
+    } catch (err) {
+      console.error('ProjetosVistas: erro ao imprimir PDF:', err);
+      setBusy('');
+      if (typeof toast === 'function') {
+        toast(`Erro ao imprimir PDF: ${err?.message || 'falha desconhecida'}`, true);
+      }
+      return false;
     }
   }
 
@@ -10115,6 +10878,8 @@
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
               <select id="pvCadSelect" class="pv-select" aria-label="Selecionar caderno"></select>
               <button type="button" class="pv-btn" id="pvBtnRenameCad" title="Editar nome deste projeto/caderno" hidden>✏️ Renomear</button>
+              <button type="button" class="pv-btn" id="pvBtnPrintCadPage" title="Imprimir somente a página atual em alta resolução" hidden>🖨️ Imprimir Página</button>
+              <button type="button" class="pv-btn" id="pvBtnPrintCadAll" title="Imprimir o arquivo PDF completo (todas as páginas)" hidden>🖨️ Imprimir Tudo</button>
               <button type="button" class="pv-btn" id="pvBtnDownloadCad" title="Baixar arquivo PDF deste caderno" hidden>⬇️ Baixar PDF</button>
               <button type="button" class="pv-btn" id="pvBtnDelCad" title="Excluir este caderno enviado" style="color:#b91c1c;border-color:#fca5a5;" hidden>🗑️ Excluir PDF</button>
             </div>
@@ -10160,6 +10925,7 @@
             <div style="display:flex;gap:6px;align-items:center;min-width:0;flex:1;flex-wrap:wrap;">
               <select id="pvPranchaSelect" class="pv-select" aria-label="Selecionar prancha"></select>
               <button type="button" class="pv-btn" id="pvBtnRenamePrancha" title="Editar nome deste projeto/prancha" style="flex-shrink:0;" hidden>✏️ Renomear</button>
+              <button type="button" class="pv-btn" id="pvBtnPrintPrancha" title="Imprimir o arquivo PDF original desta prancha" style="flex-shrink:0;" hidden>🖨️ Imprimir PDF</button>
               <button type="button" class="pv-btn" id="pvBtnDownloadPrancha" title="Baixar o arquivo PDF original desta prancha" style="flex-shrink:0;" hidden>⬇️ Baixar PDF</button>
               <button type="button" class="pv-btn" id="pvBtnReplaceRev" title="Substituir o PDF desta prancha por uma revisão mais nova mantendo todas as marcações e status" style="flex-shrink:0;" hidden>🔄 Trocar Revisão</button>
               <input type="file" id="pvReplaceRevInput" accept=".pdf" hidden>
@@ -10191,7 +10957,8 @@
           <div id="pvMarkBar" class="pv-mark-bar" ${pranchaTool !== 'pan' ? '' : 'hidden'}>
             <span id="pvMarkBarHint">Cor do pincel:</span>
             <button type="button" data-pv-mst="installed-today" class="${pranchaMarkStatus === 'installed-today' ? 'on' : ''}">🔵 Inst. Hoje</button>
-            <button type="button" data-pv-mst="installed-prev" class="${pranchaMarkStatus === 'installed-prev' ? 'on' : ''}">🟢 Inst. Anterior</button>
+            <button type="button" data-pv-mst="installed-prev" class="${pranchaMarkStatus === 'installed-prev' ? 'on' : ''}">🟢 Instalado</button>
+            <button type="button" data-pv-mst="received-today" class="${pranchaMarkStatus === 'received-today' ? 'on' : ''}">🟠 Rec. Hoje</button>
             <button type="button" data-pv-mst="received" class="${pranchaMarkStatus === 'received' ? 'on' : ''}">🟡 Recebido</button>
             <button type="button" data-pv-mst="rejected" class="${pranchaMarkStatus === 'rejected' ? 'on' : ''}">🔴 Reprovar</button>
             <button type="button" data-pv-mst="returned" class="${pranchaMarkStatus === 'returned' ? 'on' : ''}">↩️ Devolver</button>
@@ -10274,6 +11041,9 @@
     }
     if ($('pvBtnRenamePrancha')) {
       $('pvBtnRenamePrancha').onclick = () => renameProjectDoc(activePranchaId);
+    }
+    if ($('pvBtnPrintPrancha')) {
+      $('pvBtnPrintPrancha').onclick = () => printProjectDocPdf(activePranchaId);
     }
     if ($('pvBtnDownloadPrancha')) {
       $('pvBtnDownloadPrancha').onclick = () => downloadProjectDocPdf(activePranchaId);
@@ -10491,6 +11261,12 @@
     }
     if ($('pvBtnRenameCad')) {
       $('pvBtnRenameCad').onclick = () => renameProjectDoc(activeCadernoId);
+    }
+    if ($('pvBtnPrintCadPage')) {
+      $('pvBtnPrintCadPage').onclick = () => printCadernoCurrentPage();
+    }
+    if ($('pvBtnPrintCadAll')) {
+      $('pvBtnPrintCadAll').onclick = () => printProjectDocPdf(activeCadernoId);
     }
     if ($('pvBtnDownloadCad')) {
       $('pvBtnDownloadCad').onclick = () => downloadProjectDocPdf(activeCadernoId);
@@ -10828,6 +11604,12 @@
     downloadPaintedPranchaPdf,
     openPaintedPranchaReport,
     exportPranchaTableExcel,
+    openSupportTypeModal,
+    closeSupportTypeModal,
+    printCadernoCurrentPage,
+    printCadernoPageByDoc,
+    downloadCadernoPagePdf,
+    printProjectDocPdf,
     async openSupportInCaderno(tag, dhCode = '') {
       if (typeof spoolSelectControlView === 'function' && (!rootContainer || !document.getElementById('pvShell'))) {
         spoolSelectControlView('planta3d');

@@ -2717,14 +2717,27 @@ let spoolStatusFilter = [];
 const SPOOL_STATUS_OPTIONS = [
   { value: 'not-started', label: '\u26aa Pendente' },
   { value: 'received', label: '\ud83d\udfe1 Recebido' },
+  { value: 'received-today', label: '\ud83d\udfe0 Recebido Hoje' },
   { value: 'installed', label: '\ud83d\udfe2 Instalado' },
+  { value: 'installed-today', label: '\ud83d\udd35 Instalado Hoje' },
   { value: 'rejected', label: '\ud83d\udd34 Reprovado (Quarentena)' },
   { value: 'returned', label: '\u21a9\ufe0f Devolvido' }
 ];
 function spoolHasStatusFilter() { return spoolStatusFilter.length > 0; }
-function spoolMatchesStatus(status) {
-  return !spoolHasStatusFilter() || spoolStatusFilter.includes(status)
-    || (status === 'not-started' && spoolStatusFilter.includes('pending'));
+function spoolMatchesStatus(status, item = null) {
+  if (!spoolHasStatusFilter()) return true;
+  if (spoolStatusFilter.includes(status)) return true;
+  if (status === 'not-started' && spoolStatusFilter.includes('pending')) return true;
+  const todayStr = getLocalDateStr();
+  if (status === 'installed' && spoolStatusFilter.includes('installed-today') && item) {
+    const instDate = item.installedDate || (item.installedAt ? formatSpoolLocalDate(item.installedAt) : '');
+    if (instDate === todayStr) return true;
+  }
+  if (status === 'received' && spoolStatusFilter.includes('received-today') && item) {
+    const recDate = item.receivedDate || (item.receivedAt ? formatSpoolLocalDate(item.receivedAt) : '');
+    if (recDate === todayStr) return true;
+  }
+  return false;
 }
 let spoolMultiFilters = {
   dh: spoolActiveDh === 'ALL' ? [] : [spoolActiveDh],
@@ -3122,7 +3135,7 @@ function spoolFilterList(sourceList) {
 
     // 4. Filtro pela situacao atual. O recorte por dia fica exclusivamente no
     // bloco "Movimentacao por dia", evitando duas maneiras de fazer a mesma coisa.
-    if (!spoolMatchesStatus(s.status)) return false;
+    if (!spoolMatchesStatus(s.status, s)) return false;
 
     // 5. Filtro por Tipo / Classificação
     if (spoolTypeFilter !== 'all' && s.type !== spoolTypeFilter) {
