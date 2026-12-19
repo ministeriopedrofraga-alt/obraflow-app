@@ -8790,6 +8790,40 @@
       return true;
     });
 
+    const filterCountEl = $('pvFilterCount');
+    const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all' || !!term;
+    if (filterCountEl) {
+      const filtPct = uniqueTags.length ? Math.round((filtered.length / uniqueTags.length) * 100) : 0;
+      const pendTotal = pending + unreg;
+      filterCountEl.classList.toggle('is-filtered', hasFilter);
+      if (hasFilter) {
+        filterCountEl.innerHTML = `<span>Mostrando <strong>${filtered.length}</strong> de ${uniqueTags.length} (${filtPct}%)</span><button type="button" class="pv-filter-clear" id="pvBtnClearFilter" title="Limpar filtros ativos">✕ Limpar</button>`;
+        const clrBtn = $('pvBtnClearFilter');
+        if (clrBtn) {
+          clrBtn.onclick = () => {
+            pranchaStatusFilter = 'all';
+            pranchaKindFilter = 'all';
+            pranchaTagSearch = '';
+            if ($('pvStatusFilter')) $('pvStatusFilter').value = 'all';
+            if ($('pvKindFilter')) $('pvKindFilter').value = 'all';
+            if ($('pvTagSearch')) $('pvTagSearch').value = '';
+            renderPranchaHotspots();
+            renderPranchaMarkups();
+            renderPranchaTagsPanel();
+          };
+        }
+      } else {
+        filterCountEl.innerHTML = `<span>Exibindo <strong>${filtered.length}</strong> ${isSupportMode() ? 'suportes' : 'TAGs'} · <strong>${pendTotal}</strong> pendentes</span>`;
+      }
+    }
+    const expBtn = $('pvBtnExportStatus');
+    if (expBtn) {
+      expBtn.textContent = hasFilter ? `📊 Baixar Excel (${filtered.length})` : '📊 Baixar Excel';
+      expBtn.title = hasFilter
+        ? `Baixar planilha Excel (.xlsx) com os ${filtered.length} itens filtrados desta prancha`
+        : 'Baixar planilha Excel (.xlsx) com os status desta prancha (respeitando filtros ativos)';
+    }
+
     const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
     const areaName = curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '';
 
@@ -8894,6 +8928,379 @@
       const activeUnit = !isSup ? getActiveChillerUnit() : null;
       const scopeTxt = activeUnit ? ` (${activeUnit.label})` : '';
       toast(added > 0 ? `${added} ${isSup ? 'suportes' : 'TAGs'} do ${dhCode}${scopeTxt} cadastrados na ${dest}!` : `Todos os ${uniqueTags.length} itens desta prancha${scopeTxt} já estavam cadastrados.`);
+    }
+  }
+
+  async function exportPranchaStatusExcel() {
+    const uniqueMap = new Map();
+    pranchaTags.forEach(t => { if (!uniqueMap.has(t.tag)) uniqueMap.set(t.tag, t); });
+    const uniqueTags = Array.from(uniqueMap.keys()).sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }));
+
+    if (!uniqueTags.length) {
+      if (typeof toast === 'function') toast('Nenhuma TAG detectada nesta prancha para exportar.', true);
+      return;
+    }
+
+    const isSup = isSupportMode();
+    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId) || getPranchasList().find(p => p.id === activePranchaId);
+    const dhCode = getActiveDhCode();
+    const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode;
+    const pranchaCode = curPrancha ? (curPrancha.code || curPrancha.area || curPrancha.id || 'Prancha') : 'Prancha';
+    const areaName = curPrancha ? [curPrancha.pavimento, curPrancha.area].filter(Boolean).join(' · ') : '';
+    const copy = typeof getActiveCopy === 'function' ? getActiveCopy() : null;
+
+    const term = pranchaTagSearch.trim().toLowerCase();
+    const allEnriched = uniqueTags.map(tag => {
+      const tagObj = uniqueMap.get(tag);
+      const sp = findSpoolByTag(tag);
+      const stKey = getVisualStatusKey(sp);
+      const stMeta = STATUS_META[stKey] || STATUS_META['not-started'];
+      const baseType = isSup
+        ? (tagObj?.baseTag || String(tag).replace(/\s*#\d+$/, ''))
+        : (sp?.type === 'valve' ? 'Válvula de Ponta' : (sp?.type === 'branch' ? 'Derivação (Ramal)' : (sp?.type === 'straight' ? 'Trecho Reto' : 'Spool / TAG')));
+      return { tag, tagObj, sp, stKey, stMeta, baseType };
+    });
+
+    const filtered = allEnriched.filter(row => {
+      if (!matchesStatusFilter(row.stKey)) return false;
+      if (!tagMatchesKindFilter(row.tag)) return false;
+      if (term && !row.tag.toLowerCase().includes(term)) return false;
+      return true;
+    });
+
+    if (!filtered.length) {
+      if (typeof toast === 'function') toast('Nenhum item corresponde aos filtros ativos para baixar.', true);
+      return;
+    }
+
+    const fmtDateBr = (val) => {
+      if (!val) return '';
+      const ymd = typeof extractDateYmd === 'function' ? extractDateYmd(val) : '';
+      if (ymd && /^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+        const [y, m, d] = ymd.split('-');
+        return `${d}/${m}/${y}`;
+      }
+      return String(val);
+    };
+
+    const hasActiveFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all' || !!term;
+    const filterParts = [];
+    if (pranchaStatusFilter !== 'all') {
+      const sel = $('pvStatusFilter');
+      const lbl = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text.trim() : pranchaStatusFilter;
+      filterParts.push(`Status: ${lbl}`);
+    }
+    if (pranchaKindFilter !== 'all') {
+      const sel = $('pvKindFilter');
+      const lbl = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text.trim() : pranchaKindFilter;
+      filterParts.push(`Tipo: ${lbl}`);
+    }
+    if (term) filterParts.push(`Busca: "${pranchaTagSearch.trim()}"`);
+    const filterDesc = filterParts.length ? filterParts.join(' | ') : 'Nenhum (todos os itens da prancha)';
+
+    const counts = {
+      'installed-today': 0,
+      installed: 0,
+      received: 0,
+      'not-started': 0,
+      rejected: 0,
+      returned: 0,
+      unregistered: 0
+    };
+    const bySupType = new Map();
+
+    filtered.forEach(row => {
+      if (row.stKey === 'installed-today') counts['installed-today']++;
+      else if (row.stKey === 'installed') counts.installed++;
+      else if (row.stKey === 'received' || row.stKey === 'received-today' || row.stKey === 'received-partial') counts.received++;
+      else if (row.stKey === 'rejected') counts.rejected++;
+      else if (row.stKey === 'returned') counts.returned++;
+      else if (row.stKey === 'unregistered') counts.unregistered++;
+      else counts['not-started']++;
+
+      if (isSup) {
+        const cur = bySupType.get(row.baseType) || { total: 0, installed: 0, received: 0, pending: 0, other: 0 };
+        cur.total++;
+        if (row.stKey === 'installed' || row.stKey === 'installed-today') cur.installed++;
+        else if (row.stKey === 'received' || row.stKey === 'received-today' || row.stKey === 'received-partial') cur.received++;
+        else if (row.stKey === 'not-started' || row.stKey === 'unregistered') cur.pending++;
+        else cur.other++;
+        bySupType.set(row.baseType, cur);
+      }
+    });
+
+    const totalExported = filtered.length;
+    const totalInstalled = counts['installed-today'] + counts.installed;
+    const pctOf = (n) => totalExported ? `${Math.round((n / totalExported) * 100)}%` : '0%';
+
+    const now = new Date();
+    const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const generatedAt = now.toLocaleString('pt-BR');
+    const cleanSlug = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'Prancha';
+    const kindSlug = isSup ? 'Suportes' : 'Spools';
+    const filterSlug = hasActiveFilter ? '_Filtrado' : '';
+    const filename = `Status_${kindSlug}_${cleanSlug(dhNorm)}_${cleanSlug(pranchaCode)}${filterSlug}_${todayIso}.xlsx`;
+
+    const buildObs = (sp) => {
+      if (!sp) return '';
+      const parts = [];
+      if (sp.status === 'rejected' && sp.rejectedReason) parts.push(`[REPROVADO: ${sp.rejectedReason}]`);
+      if (sp.status === 'returned' && sp.returnedReason) parts.push(`[DEVOLVIDO: ${sp.returnedReason}]`);
+      if (sp.notes) parts.push(sp.notes);
+      return parts.join(' ').trim();
+    };
+
+    const detailHeader = isSup
+      ? ['TAG Suporte', 'Tipo', 'Status', 'Data Hall', 'Prancha', 'Pavimento / Área', 'Setor', 'Data Recebimento', 'Data Instalação', 'Responsável', 'Observações']
+      : ['TAG / Spool', 'Status', 'Data Hall', 'Prancha', 'Pavimento / Área', 'Setor', 'Classificação', 'Diâmetro', 'Comprimento (m)', 'Data Recebimento', 'Data Instalação', 'Responsável', 'Observações'];
+
+    const detailRows = filtered.map(row => {
+      const sp = row.sp;
+      const sectorTxt = sp
+        ? (typeof spoolSectorDisplayName === 'function' ? spoolSectorDisplayName(sp) : (sp.sectorName || sp.area || ''))
+        : (curPrancha?.area || '');
+      const recDate = fmtDateBr(sp?.receivedDate || (sp?.status === 'received' ? (sp?.receivedAt || sp?.updatedAt) : ''));
+      const instDate = fmtDateBr(sp?.installedDate || (sp?.status === 'installed' ? (sp?.installedAt || sp?.updatedAt) : ''));
+      const resp = sp ? (sp.installedBy || sp.receivedBy || sp.rejectedBy || sp.returnedBy || '') : '';
+      const obs = buildObs(sp);
+
+      if (isSup) {
+        return {
+          stKey: row.stKey,
+          cells: [row.tag, row.baseType, row.stMeta.label, sp?.dh || dhNorm, pranchaCode, areaName, sectorTxt, recDate, instDate, resp, obs]
+        };
+      }
+      const lenVal = sp && typeof spoolLengthMeters === 'function' ? (spoolLengthMeters(sp) ?? '') : (sp?.lengthMeters ?? '');
+      return {
+        stKey: row.stKey,
+        cells: [row.tag, row.stMeta.label, sp?.dh || dhNorm, pranchaCode, areaName, sectorTxt, row.baseType, sp?.diameter || '', lenVal, recDate, instDate, resp, obs]
+      };
+    });
+
+    const summaryRows = [
+      ['Instalado Hoje', counts['installed-today'], pctOf(counts['installed-today'])],
+      ['Instalado (Anterior)', counts.installed, pctOf(counts.installed)],
+      ['Total Instalado', totalInstalled, pctOf(totalInstalled)],
+      ['Recebido', counts.received, pctOf(counts.received)],
+      ['Pendente', counts['not-started'], pctOf(counts['not-started'])],
+      ['Reprovado', counts.rejected, pctOf(counts.rejected)],
+      ['Devolvido', counts.returned, pctOf(counts.returned)],
+      ['Sem Cadastro', counts.unregistered, pctOf(counts.unregistered)],
+      ['TOTAL EXPORTADO', totalExported, '100%']
+    ];
+
+    try {
+      if (!window.ExcelJS && typeof ensureSpoolExcelLibrary === 'function') {
+        await ensureSpoolExcelLibrary();
+      }
+    } catch (_) {}
+
+    if (window.ExcelJS) {
+      const wb = new ExcelJS.Workbook();
+      wb.creator = 'Heating Cooling';
+      wb.created = now;
+
+      const thinBorder = {
+        top: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+        left: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+        bottom: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+        right: { style: 'thin', color: { argb: 'FFD1D5DB' } }
+      };
+
+      const STATUS_EXCEL_STYLE = {
+        'installed-today': { fill: 'FFDBEAFE', font: 'FF1D4ED8' },
+        installed: { fill: 'FFDCFCE7', font: 'FF15803D' },
+        received: { fill: 'FFFEF3C7', font: 'FFB45309' },
+        'received-today': { fill: 'FFFFEDD5', font: 'FFC2410C' },
+        'received-partial': { fill: 'FFFEF3C7', font: 'FFB45309' },
+        rejected: { fill: 'FFFEE2E2', font: 'FFB91C1C' },
+        returned: { fill: 'FFFFEDD5', font: 'FFC2410C' },
+        'not-started': { fill: 'FFF1F5F9', font: 'FF475569' },
+        unregistered: { fill: 'FFF8FAFC', font: 'FF64748B' }
+      };
+
+      // Aba 1: Resumo
+      const wsSum = wb.addWorksheet('Resumo');
+      wsSum.mergeCells('A1:F1');
+      const titleCell = wsSum.getCell('A1');
+      titleCell.value = `RELATÓRIO DE STATUS — ${isSup ? 'SUPORTES DA PRANCHA' : 'SPOOLS / TAGs DA PRANCHA'}`;
+      titleCell.font = { bold: true, size: 13, color: { argb: 'FFFFFFFF' } };
+      titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+      titleCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+      wsSum.getRow(1).height = 28;
+
+      const metaPairs = [
+        ['Data Hall (DH)', dhNorm],
+        ['Prancha', pranchaCode],
+        ['Pavimento / Área', areaName || '-'],
+        ['Origem', copy ? `Cópia Isolada (${copy.name || 'Sem nome'})` : 'Projeto Oficial'],
+        ['Filtros Aplicados', filterDesc],
+        ['Itens na Prancha (Total / Exportado)', `${uniqueTags.length} total / ${totalExported} exportado(s)`],
+        ['Gerado em', generatedAt]
+      ];
+      metaPairs.forEach(([k, v], idx) => {
+        const r = wsSum.getRow(idx + 3);
+        r.getCell(1).value = k;
+        r.getCell(1).font = { bold: true, size: 10, color: { argb: 'FF334155' } };
+        r.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+        wsSum.mergeCells(idx + 3, 2, idx + 3, 6);
+        r.getCell(2).value = v;
+        r.getCell(2).font = { size: 10, color: { argb: 'FF0F172A' } };
+        for (let c = 1; c <= 6; c++) r.getCell(c).border = thinBorder;
+        r.height = 20;
+      });
+
+      const kpiStart = metaPairs.length + 5;
+      const kpiHead = wsSum.getRow(kpiStart);
+      ['Status', 'Quantidade', '% do Exportado'].forEach((h, i) => {
+        const cell = kpiHead.getCell(i + 1);
+        cell.value = h;
+        cell.font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
+        cell.alignment = { vertical: 'middle', horizontal: i === 0 ? 'left' : 'center' };
+        cell.border = thinBorder;
+      });
+      kpiHead.height = 22;
+
+      summaryRows.forEach((sr, i) => {
+        const r = wsSum.getRow(kpiStart + 1 + i);
+        const isTotal = sr[0] === 'TOTAL EXPORTADO' || sr[0] === 'Total Instalado';
+        sr.forEach((val, ci) => {
+          const cell = r.getCell(ci + 1);
+          cell.value = val;
+          cell.font = { bold: isTotal, size: 10, color: { argb: 'FF0F172A' } };
+          if (sr[0] === 'TOTAL EXPORTADO') {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+          } else if (sr[0] === 'Total Instalado') {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
+          }
+          cell.alignment = { vertical: 'middle', horizontal: ci === 0 ? 'left' : 'center' };
+          cell.border = thinBorder;
+        });
+        r.height = 20;
+      });
+
+      if (isSup && bySupType.size) {
+        const supStart = kpiStart + summaryRows.length + 3;
+        const supHead = wsSum.getRow(supStart);
+        ['Tipo de Suporte', 'Total', 'Instalado', 'Recebido', 'Pendente', '% Instalado'].forEach((h, i) => {
+          const cell = supHead.getCell(i + 1);
+          cell.value = h;
+          cell.font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+          cell.alignment = { vertical: 'middle', horizontal: i === 0 ? 'left' : 'center' };
+          cell.border = thinBorder;
+        });
+        supHead.height = 22;
+
+        Array.from(bySupType.entries())
+          .sort((a, b) => a[0].localeCompare(b[0], 'pt-BR', { numeric: true }))
+          .forEach(([typeCode, st], idx) => {
+            const r = wsSum.getRow(supStart + 1 + idx);
+            const pctInst = st.total ? `${Math.round((st.installed / st.total) * 100)}%` : '0%';
+            [typeCode, st.total, st.installed, st.received, st.pending, pctInst].forEach((val, ci) => {
+              const cell = r.getCell(ci + 1);
+              cell.value = val;
+              cell.font = { bold: ci === 0, size: 10, color: { argb: 'FF0F172A' } };
+              cell.alignment = { vertical: 'middle', horizontal: ci === 0 ? 'left' : 'center' };
+              cell.border = thinBorder;
+            });
+            r.height = 19;
+          });
+      }
+
+      wsSum.columns = [
+        { width: 32 }, { width: 15 }, { width: 16 }, { width: 14 }, { width: 14 }, { width: 15 }
+      ];
+
+      // Aba 2: Status Detalhado
+      const wsDet = wb.addWorksheet('Status_Detalhado');
+      const hRow = wsDet.addRow(detailHeader);
+      hRow.height = 24;
+      hRow.eachCell(cell => {
+        cell.font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.border = thinBorder;
+      });
+
+      const statusColIdx = isSup ? 3 : 2;
+      detailRows.forEach(item => {
+        const r = wsDet.addRow(item.cells);
+        r.height = 20;
+        const stStyle = STATUS_EXCEL_STYLE[item.stKey] || STATUS_EXCEL_STYLE['not-started'];
+        r.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+          cell.font = { size: 10, color: { argb: 'FF0F172A' } };
+          cell.border = thinBorder;
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal: colNumber === statusColIdx ? 'center' : 'left'
+          };
+          if (colNumber === 1) cell.font = { bold: true, size: 10, color: { argb: 'FF0F172A' } };
+          if (colNumber === statusColIdx) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: stStyle.fill } };
+            cell.font = { bold: true, size: 10, color: { argb: stStyle.font } };
+          }
+        });
+      });
+
+      wsDet.views = [{ state: 'frozen', ySplit: 1 }];
+      wsDet.autoFilter = {
+        from: { row: 1, column: 1 },
+        to: { row: detailRows.length + 1, column: detailHeader.length }
+      };
+      wsDet.columns = isSup
+        ? [
+            { width: 18 }, { width: 14 }, { width: 17 }, { width: 12 }, { width: 22 },
+            { width: 26 }, { width: 22 }, { width: 17 }, { width: 17 }, { width: 20 }, { width: 34 }
+          ]
+        : [
+            { width: 18 }, { width: 17 }, { width: 12 }, { width: 22 }, { width: 26 },
+            { width: 22 }, { width: 20 }, { width: 13 }, { width: 16 }, { width: 17 },
+            { width: 17 }, { width: 20 }, { width: 34 }
+          ];
+
+      if (typeof downloadExcelJsWorkbook === 'function') {
+        await downloadExcelJsWorkbook(wb, filename);
+      } else {
+        const buffer = await wb.xlsx.writeBuffer();
+        const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      if (typeof toast === 'function') {
+        toast(`📊 Planilha baixada (${totalExported} ${isSup ? 'suporte(s)' : 'spool(s)'})!`);
+      }
+      return;
+    }
+
+    if (!window.XLSX) {
+      if (typeof toast === 'function') toast('Biblioteca Excel não carregada. Tente recarregar a página.', true);
+      return;
+    }
+    const wb = XLSX.utils.book_new();
+    const sumAoa = [
+      [`RELATÓRIO DE STATUS — ${isSup ? 'SUPORTES DA PRANCHA' : 'SPOOLS / TAGs DA PRANCHA'}`],
+      ['Data Hall', dhNorm],
+      ['Prancha', pranchaCode],
+      ['Pavimento / Área', areaName || '-'],
+      ['Filtros', filterDesc],
+      ['Gerado em', generatedAt],
+      [],
+      ['Status', 'Quantidade', '% do Exportado'],
+      ...summaryRows
+    ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sumAoa), 'Resumo');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([detailHeader, ...detailRows.map(r => r.cells)]), 'Status_Detalhado');
+    XLSX.writeFile(wb, filename);
+    if (typeof toast === 'function') {
+      toast(`📊 Planilha baixada (${totalExported} ${isSup ? 'suporte(s)' : 'spool(s)'})!`);
     }
   }
 
@@ -12300,7 +12707,10 @@
         <aside class="pv-side">
           <div class="pv-side-head">
             <h4>${isSupportMode() ? '🔩 Suportes desta Prancha' : '🏷️ TAGs desta Prancha'}</h4>
-            <button type="button" class="pv-btn small primary" id="pvBtnImportAll" title="${isSupportMode() ? 'Cadastrar todos os suportes desta prancha na Lista de Suportes' : 'Cadastrar todas as TAGs desta prancha no Controle de Spools'}">${isSupportMode() ? '📥 Enviar p/ Lista Suportes' : '📥 Cadastrar TAGs'}</button>
+            <div class="pv-side-head-actions">
+              <button type="button" class="pv-btn small pv-btn-excel" id="pvBtnExportStatus" title="Baixar planilha Excel (.xlsx) com os status desta prancha (respeitando filtros ativos)">📊 Baixar Excel</button>
+              <button type="button" class="pv-btn small primary" id="pvBtnImportAll" title="${isSupportMode() ? 'Cadastrar todos os suportes desta prancha na Lista de Suportes' : 'Cadastrar todas as TAGs desta prancha no Controle de Spools'}">${isSupportMode() ? '📥 Enviar p/ Lista Suportes' : '📥 Cadastrar TAGs'}</button>
+            </div>
           </div>
           <div id="pvTagsKpi" class="pv-tags-kpi"></div>
           <div class="pv-side-filters">
@@ -12323,6 +12733,7 @@
               <option value="cavalete" ${pranchaKindFilter === 'cavalete' ? 'selected' : ''}>⬜ Só Cavaletes</option>
             </select>
           </div>
+          <div id="pvFilterCount" class="pv-filter-count"></div>
           <div id="pvTagsList" class="pv-tags-list"></div>
         </aside>
       </div>
@@ -12568,6 +12979,9 @@
     }
     if ($('pvBtnImportAll')) {
       $('pvBtnImportAll').onclick = importAllPranchaTagsToSpools;
+    }
+    if ($('pvBtnExportStatus')) {
+      $('pvBtnExportStatus').onclick = exportPranchaStatusExcel;
     }
   }
 
