@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'datacenter-omnia-';
-const APP_VERSION = '20261218_pv_print_caderno_v240';
+const APP_VERSION = '20261218_checkin_weekly_pdf_v264';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${APP_VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${APP_VERSION}`;
 const PROJECTS_CACHE = `${CACHE_PREFIX}projetos-v2`;
@@ -17,6 +17,7 @@ const APP_SHELL = [
   `/planta3d.js?v=${APP_VERSION}`,
   `/projetos-vistas.js?v=${APP_VERSION}`,
   `/support-type-modal.js?v=${APP_VERSION}`,
+  `/support-reports.js?v=${APP_VERSION}`,
   `/checkin.js?v=${APP_VERSION}`,
   `/qr-scanner.js?v=${APP_VERSION}`,
   `/app.js?v=${APP_VERSION}`,

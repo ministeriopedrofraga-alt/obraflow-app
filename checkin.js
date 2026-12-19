@@ -2153,7 +2153,8 @@ function checkinRenderDaily(reports, engineers, dataHalls, areas, disciplines, c
       <button class="button button-outline" onclick="checkinLoadReports({force:true}).then(renderCheckIn)">${icon('refresh')} Atualizar</button>
       <button class="button button-outline" onclick="checkinCopyDayWhatsApp('checkin')">Copiar check-ins do dia</button>
       <button class="button button-outline" onclick="checkinCopyDayWhatsApp('checkout')">Copiar checkouts do dia</button>
-      <button class="button button-dark" onclick="checkinOpenReportPDF('daily')">${icon('print')} Extrair PDF do dia</button>
+      <button class="button button-dark" onclick="checkinOpenReportPDF('daily')">${icon('print')} Extrair Relatório PDF</button>
+      <button class="button button-outline" onclick="checkinOpenWeeklyCheckoutPDF()" title="Abre o PDF gerencial limpo com Planejado x Executado por dia da semana e motivos de desvio abaixo da tabela">${icon('print')} Acompanhamento semanal</button>
     </section>
     <div id="checkinDailyResults">
       ${checkinRenderDailyResults(reports, companies, planned, executed, openReports, totalRemaining, recurrenceIndex, weekSummary)}
@@ -2356,8 +2357,8 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
     <td><input class="checkin-number-input" type="number" min="0" step="0.1" data-activity-field="executedMeters" value="${esc(executed)}" oninput="checkinUpdatePercent(this)" onchange="checkinOnExecutedChange(this, '${esc(report.id)}', '${esc(activity.id)}')"></td>
     <td class="checkin-percent-cell">${percent}</td>
     <td><select data-activity-field="status" onchange="checkinOnTaskStatusChange(this, '${esc(report.id)}', '${esc(activity.id)}')">${CHECKIN_STATUS.map(status => `<option ${currentStatus === status ? 'selected' : ''}>${status}</option>`).join('')}</select></td>
-    <td><select data-activity-field="problemCode" onchange="checkinToggleOther(this); checkinAutoSaveReport('${esc(report.id)}')"><option value="">—</option>${CHECKIN_PROBLEMS.map(([code, label]) => `<option value="${code}" ${activity.problemCode === code ? 'selected' : ''}>${code} - ${label}</option>`).join('')}</select><input class="checkin-problem-other" data-activity-field="problemOther" placeholder="Descreva outro motivo" value="${esc(activity.problemOther || '')}" style="${activity.problemCode === 'OUTRO' ? '' : 'display:none'}" onchange="checkinAutoSaveReport('${esc(report.id)}')"></td>
-    <td><textarea class="checkin-note-input" data-activity-field="notes" rows="2" oninput="checkinResizeNote(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')" placeholder="${isExtra ? 'Observação / motivo da atividade extra (opcional)' : 'Observação'}" maxlength="500">${esc(activity.notes || '')}</textarea></td>
+    <td><select class="${((planned > 0 && executed < planned && (isClosed || isPartial || isSuspended)) || isSuspended) && !activity.problemCode ? 'checkin-problem-needed' : ''}" data-activity-field="problemCode" onchange="checkinToggleOther(this); checkinAutoSaveReport('${esc(report.id)}')"><option value="">—</option>${CHECKIN_PROBLEMS.map(([code, label]) => `<option value="${code}" ${activity.problemCode === code ? 'selected' : ''}>${code} - ${label}</option>`).join('')}</select><input class="checkin-problem-other" data-activity-field="problemOther" placeholder="Descreva outro motivo" value="${esc(activity.problemOther || '')}" style="${activity.problemCode === 'OUTRO' ? '' : 'display:none'}" onchange="checkinAutoSaveReport('${esc(report.id)}')"></td>
+    <td><textarea class="checkin-note-input ${((planned > 0 && executed < planned && (isClosed || isPartial || isSuspended)) || isSuspended) && !String(activity.notes || '').trim() ? 'checkin-problem-needed' : ''}" data-activity-field="notes" rows="2" oninput="checkinResizeNote(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')" placeholder="${isExtra ? 'Observação / motivo da atividade extra (opcional)' : (planned > 0 && executed < planned ? 'Obrigatório: escreva o motivo de não atingir o planejado' : 'Observação')}" maxlength="500">${esc(activity.notes || '')}</textarea></td>
     <td class="checkin-task-actions">
       <label class="checkin-task-field-label"><span>Empresa</span><select data-activity-field="contractor" onchange="checkinUpdateCardTotals(this); checkinAutoSaveReport('${esc(report.id)}')">${checkinSelectOptions(companies, taskContractor, 'Selecione a empresa')}</select></label>
       <label class="checkin-task-field-label"><span data-crew-label>${esc(checkinActualCrewLabel(actDiscipline || report.discipline))}</span><input type="number" min="0" step="1" data-activity-field="actualCrew" value="${activity.actualCrew ?? ''}" placeholder="Pessoas" style="${isRunning ? 'border-color:#16a34a;' : ''}" oninput="checkinUpdateCardTotals(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')"></label>
@@ -2945,8 +2946,35 @@ async function checkinRegister(reportId, action, activityId) {
   if (action === 'checkout' && !activity.checkinAt && !typedCheckinTime) {
     return toast('Registre a entrada desta tarefa antes da saida.', true);
   }
-  if (action === 'checkout' && activity.problemCode === 'OUTRO' && !String(activity.problemOther || '').trim()) {
-    return toast('Descreva o outro motivo do imprevisto ou limpe o campo de código do problema.', true);
+  if (action === 'checkout') {
+    const plannedCheck = checkinParseNumber(activity.plannedMeters);
+    const executedCheck = checkinParseNumber(activity.executedMeters);
+    const isBelowPlanned = (plannedCheck > 0 && executedCheck < plannedCheck) || activity.status === 'Suspenso';
+    if (isBelowPlanned) {
+      if (!activity.problemCode) {
+        const probSelect = row?.querySelector('select[data-activity-field="problemCode"]');
+        if (probSelect) {
+          probSelect.classList.add('checkin-problem-needed');
+          probSelect.focus();
+        }
+        return toast('Executado abaixo do planejado: selecione o código do problema antes de registrar a saída.', true);
+      }
+      if (activity.problemCode === 'OUTRO' && !String(activity.problemOther || '').trim()) {
+        const otherInput = row?.querySelector('input[data-activity-field="problemOther"]');
+        if (otherInput) otherInput.focus();
+        return toast('Descreva o outro motivo do problema antes de registrar a saída.', true);
+      }
+      if (!String(activity.notes || '').trim()) {
+        const notesInput = row?.querySelector('textarea[data-activity-field="notes"]');
+        if (notesInput) {
+          notesInput.classList.add('checkin-problem-needed');
+          notesInput.focus();
+        }
+        return toast('Executado abaixo do planejado: escreva o motivo/justificativa na observação antes de registrar a saída.', true);
+      }
+    } else if (activity.problemCode === 'OUTRO' && !String(activity.problemOther || '').trim()) {
+      return toast('Descreva o outro motivo do imprevisto ou limpe o campo de código do problema.', true);
+    }
   }
 
   const now = new Date().toISOString();
@@ -5942,7 +5970,10 @@ function checkinOpenReportPDF(initialScope = '') {
           🟢 Check-in do Dia (${checkinFormatDate(checkinSelectedDate)})
         </button>
         <button type="button" class="button compact ${isCheckoutReport ? 'button-dark' : 'button-outline'}" onclick="checkinOpenReportPDF('checkout')" style="font-size:11px; font-weight:800;">
-          🏁 Check-out / Fechamento (${checkinFormatDate(checkinSelectedDate)})
+          🏁 Relatório de Check-out (${checkinFormatDate(checkinSelectedDate)})
+        </button>
+        <button type="button" class="button compact button-outline" onclick="checkinOpenWeeklyCheckoutPDF()" style="font-size:11px; font-weight:800;">
+          📊 Acompanhamento Check-out Semanal
         </button>
         <button type="button" class="button compact ${!isDaily ? 'button-dark' : 'button-outline'}" onclick="checkinOpenReportPDF('curve')" style="font-size:11px; font-weight:800;">
           📈 Período da Curva S (${checkinFormatDate(checkinCurveStart)} a ${checkinFormatDate(checkinCurveEnd)})
@@ -6279,7 +6310,7 @@ function checkinOpenReportPDF(initialScope = '') {
           <button type="button" class="button button-green" onclick="checkinPrintReportPDF('${esc(pdfFileName)}')" style="font-weight:800; font-size:12px; padding:8px 16px;">
             🖨️ Imprimir / Salvar em PDF
           </button>
-          <button type="button" class="button button-outline" onclick="closeModal()" style="color:#ffffff; border-color:#475569; font-size:12px; padding:8px 14px;">
+          <button type="button" class="button button-outline" onclick="closeModal()" style="background:transparent; color:#ffffff; border-color:#475569; font-size:12px; padding:8px 14px;">
             ✕ Fechar
           </button>
         </div>
@@ -6290,6 +6321,816 @@ function checkinOpenReportPDF(initialScope = '') {
       <div class="modal-foot no-print" style="padding:12px 20px; background:#ffffff; border-top:1px solid #cbd5e1; display:flex; justify-content:space-between; align-items:center;">
         <span style="font-size:11px; color:#64748b; font-weight:600;">
           Dica: Na janela de impressão, selecione <strong>"Salvar como PDF"</strong> em orientação <strong>Paisagem (Landscape)</strong>.
+        </span>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="button button-outline" onclick="closeModal()">Fechar</button>
+          <button type="button" class="button button-green" onclick="checkinPrintReportPDF('${esc(pdfFileName)}')" style="font-weight:800;">
+            🖨️ Imprimir / Salvar em PDF
+          </button>
+        </div>
+      </div>
+    </div>
+  `, 'modal-paper');
+
+  const backdrop = document.querySelector('.modal-backdrop');
+  if (backdrop) {
+    backdrop.classList.add('print-area', 'checkin-print-area');
+  }
+}
+
+function checkinIsoWeekNumber(dateStr) {
+  const base = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '').slice(0, 10))
+    ? String(dateStr).slice(0, 10)
+    : checkinToday();
+  const d = new Date(`${base}T12:00:00Z`);
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  return Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+}
+
+function checkinOpenWeeklyCheckoutPDF() {
+  checkinSyncFiltersFromDom();
+
+  // Captura rascunhos visíveis na tela se estiver no diário
+  document.querySelectorAll('[data-report-card]').forEach(card => {
+    const repId = card.dataset.reportCard;
+    const captured = checkinCaptureReport(repId);
+    if (captured) {
+      const idx = checkinReports.findIndex(r => r.id === repId);
+      if (idx >= 0) checkinReports[idx] = captured;
+    }
+  });
+
+  const anchorDate = checkinSelectedDate || checkinToday();
+  const { start: weekStart, end: weekEnd } = checkinWeekBounds(anchorDate);
+  const weekNum = checkinIsoWeekNumber(anchorDate);
+
+  const filterDh = checkinDhFilter;
+  const filterArea = checkinAreaFilter;
+  const filterDisc = checkinDisciplineFilter;
+  const filterShift = checkinShiftFilter;
+  const filterCompany = checkinCompanyFilter;
+  const filterEng = checkinEngineerFilter;
+
+  const weekReports = checkinReports.filter(report =>
+    report.workDate >= weekStart && report.workDate <= weekEnd
+    && (!filterEng || report.engineer === filterEng)
+    && (!filterDh || report.dh === filterDh)
+  );
+
+  // Verifica se há apontamentos no domingo para decidir entre Seg–Sáb (padrão) ou Seg–Dom
+  let hasSundayData = false;
+  const dhGroups = new Map();
+
+  weekReports.forEach(report => {
+    const dhName = String(report.dh || 'Sem DH').trim();
+    (report.activities || []).forEach(activity => {
+      const actDiscipline = checkinCurveActivityDiscipline(report, activity) || 'Sem disciplina';
+      const actShift = checkinGetActivityShift(report, activity);
+      const actCompany = checkinGetActivityCompany(report, activity, { onlyWhenStarted: true });
+      const actArea = checkinExtractAreaLabel(report, activity);
+
+      if (filterDisc && actDiscipline !== filterDisc) return;
+      if (filterShift && actShift !== filterShift) return;
+      if (filterCompany && actCompany !== filterCompany) return;
+      if (filterArea && actArea !== filterArea) return;
+
+      const origPlanned = checkinIsExtraActivity(activity) ? 0 : checkinActivityOriginalPlannedMeters(activity);
+      const executed = checkinParseNumber(activity.executedMeters);
+      if (origPlanned === 0 && executed === 0 && !activity.checkinAt && !activity.checkoutAt && !activity.problemCode) return;
+
+      if (report.workDate === weekEnd) hasSundayData = true;
+
+      const dhEntry = dhGroups.get(dhName) || {
+        dh: dhName,
+        rows: new Map(),
+        disciplines: new Map()
+      };
+
+      const recKey = checkinActivityRecurrenceKey(dhName, activity) || `${dhName}|${activity.id}`;
+      const rowKey = `${actDiscipline}|${recKey}`;
+      const unit = activity.unit || 'm';
+
+      const row = dhEntry.rows.get(rowKey) || {
+        key: rowKey,
+        discipline: actDiscipline,
+        location: String(activity.location || '').trim() || actArea || dhName,
+        activity: String(activity.activity || '').trim() || 'Atividade sem descrição',
+        unit,
+        days: new Map(),
+        totalPlanned: 0,
+        totalExecuted: 0
+      };
+      if (!row.location && activity.location) row.location = String(activity.location).trim();
+      if ((!row.activity || row.activity === 'Atividade sem descrição') && activity.activity) {
+        row.activity = String(activity.activity).trim();
+      }
+
+      const dayCell = row.days.get(report.workDate) || {
+        date: report.workDate,
+        planned: 0,
+        executed: 0,
+        reasons: [],
+        suspended: false
+      };
+      dayCell.planned = Math.round((dayCell.planned + origPlanned) * 100) / 100;
+      dayCell.executed = Math.round((dayCell.executed + executed) * 100) / 100;
+      const resolvedStatus = checkinResolveMigratedStatus(activity, activity.checkinAt, activity.checkoutAt);
+      if (resolvedStatus === 'Suspenso') dayCell.suspended = true;
+
+      const probText = activity.problemCode ? checkinProblemLabel(activity.problemCode, activity.problemOther) : '';
+      const noteText = String(activity.notes || '').trim();
+      const combinedReason = [probText, noteText].filter(Boolean).join(' — ');
+      if (combinedReason && !dayCell.reasons.includes(combinedReason)) {
+        dayCell.reasons.push(combinedReason);
+      }
+
+      row.days.set(report.workDate, dayCell);
+      row.totalPlanned = Math.round((row.totalPlanned + origPlanned) * 100) / 100;
+      row.totalExecuted = Math.round((row.totalExecuted + executed) * 100) / 100;
+      dhEntry.rows.set(rowKey, row);
+
+      const discTotals = dhEntry.disciplines.get(actDiscipline) || {
+        discipline: actDiscipline,
+        planned: 0,
+        executed: 0,
+        unit
+      };
+      discTotals.planned = Math.round((discTotals.planned + origPlanned) * 100) / 100;
+      discTotals.executed = Math.round((discTotals.executed + executed) * 100) / 100;
+      dhEntry.disciplines.set(actDiscipline, discTotals);
+
+      dhGroups.set(dhName, dhEntry);
+    });
+  });
+
+  const dayCount = hasSundayData ? 7 : 6;
+  const shortDayNames = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+  const weekDays = Array.from({ length: dayCount }, (_, idx) => {
+    const date = checkinDateOffset(weekStart, idx);
+    const dt = new Date(`${date}T12:00:00`);
+    const label = `${shortDayNames[dt.getDay()]} ${String(dt.getDate()).padStart(2, '0')}`;
+    return { date, label, isAnchor: date === anchorDate, isFuture: date > anchorDate };
+  });
+
+  const discOrder = disc => {
+    const i = CHECKIN_DISCIPLINES.indexOf(disc);
+    return i >= 0 ? i : 99;
+  };
+
+  const sortedDhs = [...dhGroups.values()].sort((a, b) =>
+    a.dh.localeCompare(b.dh, 'pt-BR', { numeric: true })
+  );
+
+  const dhRefLabel = filterDh
+    ? filterDh
+    : sortedDhs.length
+      ? (sortedDhs.length <= 3 ? sortedDhs.map(d => d.dh).join(' / ') : `${sortedDhs.length} DHs`)
+      : 'Todos os DHs';
+  const dhFileToken = filterDh
+    ? filterDh.replace(/\s+/g, '')
+    : sortedDhs.length
+      ? (sortedDhs.length <= 3 ? sortedDhs.map(d => d.dh.replace(/\s+/g, '')).join('-') : 'TodosDHs')
+      : 'TodosDHs';
+
+  const shiftSuffix = filterShift ? `-${filterShift}` : '';
+  const pdfFileName = `Acompanhamento-Checkout-Semanal-${dhFileToken}-S${String(weekNum).padStart(2, '0')}-${anchorDate}${shiftSuffix}`;
+
+  const activeFilters = [
+    filterShift ? `Turno ${filterShift}` : '',
+    filterDisc || '',
+    filterCompany || '',
+    filterEng || '',
+    filterArea || ''
+  ].filter(Boolean).join(' · ');
+
+  const nowFormatted = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' }).format(new Date());
+  const ROWS_PER_PAGE = 12;
+
+  const dhPagesHtml = sortedDhs.length ? sortedDhs.map((dhEntry, dhIdx) => {
+    const rows = [...dhEntry.rows.values()].sort((a, b) => {
+      const dDiff = discOrder(a.discipline) - discOrder(b.discipline);
+      if (dDiff !== 0) return dDiff;
+      const dName = a.discipline.localeCompare(b.discipline, 'pt-BR');
+      if (dName !== 0) return dName;
+      const locDiff = a.location.localeCompare(b.location, 'pt-BR', { numeric: true });
+      if (locDiff !== 0) return locDiff;
+      return a.activity.localeCompare(b.activity, 'pt-BR', { numeric: true });
+    });
+
+    const discCards = [...dhEntry.disciplines.values()]
+      .filter(dc => dc.planned > 0 || dc.executed > 0)
+      .sort((a, b) => discOrder(a.discipline) - discOrder(b.discipline) || a.discipline.localeCompare(b.discipline, 'pt-BR'));
+
+    // Numera cada tarefa do DH (1..N) para vincular com as justificativas fora da tabela
+    rows.forEach((row, i) => { row.taskNum = i + 1; });
+
+    // Mapeia desvios até a data selecionada agrupados pelo MESMO número da tarefa na tabela
+    const taskDeviations = [];
+    const taskHasDeviationSet = new Set();
+    rows.forEach(row => {
+      const missedDays = [];
+      weekDays.forEach(day => {
+        if (day.date > anchorDate) return;
+        const cell = row.days.get(day.date);
+        if (!cell) return;
+        const isShortfall = (cell.planned > 0 && cell.executed < cell.planned) || cell.suspended;
+        if (!isShortfall) return;
+        missedDays.push({
+          dayLabel: day.label,
+          date: day.date,
+          planned: cell.planned,
+          executed: cell.executed,
+          reason: cell.reasons.length ? cell.reasons.join(' | ') : ''
+        });
+      });
+      if (missedDays.length) {
+        taskHasDeviationSet.add(row.taskNum);
+        taskDeviations.push({
+          taskNum: row.taskNum,
+          discipline: row.discipline,
+          location: row.location,
+          activity: row.activity,
+          unit: row.unit,
+          missedDays
+        });
+      }
+    });
+
+    const totalPages = Math.max(1, Math.ceil(rows.length / ROWS_PER_PAGE));
+    const dhCodeTitle = dhEntry.dh.replace(/^DH\s+0?/i, m => m.replace(/\s+/g, ''));
+    const multiDhLabel = sortedDhs.length > 1 ? `DH ${dhIdx + 1} de ${sortedDhs.length} · ` : '';
+
+    return Array.from({ length: totalPages }, (_, pageIdx) => {
+      const slice = rows.slice(pageIdx * ROWS_PER_PAGE, (pageIdx + 1) * ROWS_PER_PAGE);
+      const isLastPageOfDh = pageIdx === totalPages - 1;
+      const pageCounter = totalPages > 1 ? ` (${pageIdx + 1}/${totalPages})` : '';
+      let lastRenderedDisc = '';
+
+      const tbodyHtml = slice.map(row => {
+        const isNewDisc = row.discipline !== lastRenderedDisc;
+        lastRenderedDisc = row.discipline;
+        const pct = row.totalPlanned > 0 ? Math.round((row.totalExecuted / row.totalPlanned) * 100) : (row.totalExecuted > 0 ? 100 : 0);
+        const hasDev = taskHasDeviationSet.has(row.taskNum);
+
+        const dayCellsHtml = weekDays.map(day => {
+          const cell = row.days.get(day.date);
+          if (!cell || (cell.planned === 0 && cell.executed === 0)) {
+            return `<td class="cw-num ${day.isAnchor ? 'is-anchor-col' : ''}"><span class="cw-dash">—</span></td>`;
+          }
+          let execHtml = '';
+          if (day.isFuture && cell.executed === 0) {
+            execHtml = `<span class="cw-exec is-future">—</span>`;
+          } else {
+            let cls = 'is-neutral';
+            if (cell.planned > 0 && cell.executed >= cell.planned) cls = 'is-ok';
+            else if (cell.planned > 0 && cell.executed > 0 && cell.executed < cell.planned) cls = 'is-partial';
+            else if (cell.planned > 0 && cell.executed === 0 && !day.isFuture) cls = 'is-miss';
+            else if (cell.planned === 0 && cell.executed > 0) cls = 'is-extra';
+            execHtml = `<span class="cw-exec ${cls}">${checkinNumber(cell.executed)}</span>`;
+          }
+          const planHtml = cell.planned > 0
+            ? `<span class="cw-plan">P: ${checkinNumber(cell.planned)}</span>`
+            : `<span class="cw-plan is-extra-label">Extra</span>`;
+
+          return `<td class="cw-num ${day.isAnchor ? 'is-anchor-col' : ''}">${execHtml}${planHtml}</td>`;
+        }).join('');
+
+        return `
+          <tr class="${isNewDisc ? 'cw-disc-start' : ''}">
+            <td class="cw-idx-col"><span class="cw-task-num ${hasDev ? 'has-dev' : ''}">${row.taskNum}</span></td>
+            <td class="cw-disc-col"><strong>${esc(row.discipline)}</strong></td>
+            <td class="cw-act-col"><strong>${esc(row.location)}</strong><span class="cw-sep"> · </span><span class="cw-act-desc">${esc(row.activity)}</span></td>
+            ${dayCellsHtml}
+            <td class="cw-total-col">
+              <strong class="cw-total-exec">${checkinNumber(row.totalExecuted)} ${esc(row.unit)}</strong>
+              <span class="cw-plan">P: ${checkinNumber(row.totalPlanned)} ${esc(row.unit)}${row.totalPlanned > 0 ? ` · ${pct}%` : ''}</span>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      const deviationsHtml = isLastPageOfDh ? `
+        <section class="cw-deviations-box ${taskDeviations.length ? '' : 'is-all-ok'}">
+          <div class="cw-deviations-head">
+            <strong>${taskDeviations.length ? `Justificativas de não atendimento ao planejado (${taskDeviations.length} ${taskDeviations.length === 1 ? 'tarefa' : 'tarefas'})` : '✓ Aderência ao planejado'}</strong>
+            <span>Mesmo nº da tarefa na tabela · Referência até ${checkinFormatDate(anchorDate)}</span>
+          </div>
+          ${taskDeviations.length ? `
+            <div class="cw-deviations-grid">
+              ${taskDeviations.map(dev => `
+                <div class="cw-dev-item">
+                  <span class="cw-dev-badge">${dev.taskNum}</span>
+                  <div class="cw-dev-body">
+                    <div class="cw-dev-title">
+                      <strong>${esc(dev.location)}</strong> <span class="cw-dev-act">· ${esc(dev.activity)}</span>
+                    </div>
+                    <div class="cw-dev-days">
+                      ${dev.missedDays.map(md => `
+                        <div class="cw-dev-day-line">
+                          <span class="cw-dev-day-tag">${esc(md.dayLabel)}</span>
+                          <span class="cw-dev-qty">${checkinNumber(md.executed)} / ${checkinNumber(md.planned)} ${esc(dev.unit)}</span>
+                          <span class="cw-dev-reason ${md.reason ? '' : 'is-empty'}">${md.reason ? esc(md.reason) : 'Motivo não informado no check-out'}</span>
+                        </div>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : `
+            <p class="cw-dev-ok-msg">Todas as atividades programadas até ${checkinFormatDate(anchorDate)} atingiram 100% do volume planejado.</p>
+          `}
+        </section>
+      ` : '';
+
+      return `
+        <article class="checkin-weekly-page ${dhIdx > 0 || pageIdx > 0 ? 'has-page-break' : ''}">
+          <svg class="cw-wave-decor" viewBox="0 0 420 140" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0,140 L0,18 C48,68 94,116 168,140 Z" fill="#1b355c"/>
+            <path d="M0,140 L0,46 C42,88 86,122 146,140 Z" fill="#7c2130" opacity="0.92"/>
+            <path d="M22,140 C98,92 182,78 278,108 C332,125 376,134 420,136" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
+            <path d="M40,140 C114,98 194,86 286,114 C338,130 380,136 420,138" fill="none" stroke="#cbd5e1" stroke-width="1"/>
+            <path d="M62,140 C130,104 208,94 296,120 C344,134 384,138 420,140" fill="none" stroke="#e2e8f0" stroke-width="1"/>
+          </svg>
+
+          <header class="cw-head">
+            <div class="cw-head-left">
+              <div class="cw-logo-box">
+                <img src="assets/heating-cooling-logo.jpg" alt="Heating Cooling">
+              </div>
+              <div class="cw-title-block">
+                <span class="cw-kicker">SEMANA ${String(weekNum).padStart(2, '0')} · ACOMPANHAMENTO CHECK-OUT SEMANAL</span>
+                <h1>${esc(dhCodeTitle)} <span class="cw-dot">·</span> semana${esc(pageCounter)}</h1>
+                <span class="cw-subtitle">${multiDhLabel}${checkinFormatDate(weekStart)} a ${checkinFormatDate(weekDays[weekDays.length - 1].date)} · Posição em ${checkinFormatDate(anchorDate)}${activeFilters ? ` · ${esc(activeFilters)}` : ''}</span>
+              </div>
+            </div>
+            <div class="cw-kpi-cards">
+              ${discCards.map(dc => {
+        const dcPct = dc.planned > 0 ? Math.round((dc.executed / dc.planned) * 100) : (dc.executed > 0 ? 100 : 0);
+        return `
+                  <div class="cw-kpi-card">
+                    <span class="cw-kpi-label">${esc(dc.discipline)}</span>
+                    <strong class="cw-kpi-value">${checkinNumber(dc.executed)} ${esc(dc.unit)}</strong>
+                    <small class="cw-kpi-sub">Plan. ${checkinNumber(dc.planned)} ${esc(dc.unit)} · ${dcPct}%</small>
+                  </div>
+                `;
+      }).join('')}
+            </div>
+          </header>
+
+          <div class="cw-table-wrap">
+            <table class="cw-table">
+              <thead>
+                <tr>
+                  <th class="cw-th-idx">#</th>
+                  <th class="cw-th-disc">Disciplina</th>
+                  <th class="cw-th-act">Local · atividade</th>
+                  ${weekDays.map(day => `<th class="cw-th-day ${day.isAnchor ? 'is-anchor-col' : ''}">${esc(day.label)}</th>`).join('')}
+                  <th class="cw-th-total">Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${tbodyHtml}
+              </tbody>
+            </table>
+          </div>
+
+          ${deviationsHtml}
+
+          <footer class="cw-footer">
+            <span>Células: <strong>Executado</strong> / <span style="color:#64748b;">P: Planejado</span> · Nº da tarefa (#) corresponde à justificativa abaixo da tabela</span>
+            <span>Heating Cooling Tecnologia · Emitido em ${esc(nowFormatted)}</span>
+          </footer>
+        </article>
+      `;
+    }).join('');
+  }).join('') : `
+    <article class="checkin-weekly-page">
+      <div style="padding:48px 24px; text-align:center; color:#64748b;">
+        <h2 style="margin:0 0 8px; color:#0f172a;">Nenhuma atividade encontrada na semana ${String(weekNum).padStart(2, '0')}</h2>
+        <p style="margin:0;">Não há atividades planejadas ou executadas entre ${checkinFormatDate(weekStart)} e ${checkinFormatDate(weekEnd)} para os filtros atuais.</p>
+      </div>
+    </article>
+  `;
+
+  const weeklyEmbeddedCss = `
+    <style id="checkinWeeklyPdfStyle">
+      .checkin-weekly-deck {
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+      .checkin-weekly-page {
+        position: relative;
+        overflow: hidden;
+        background: #ffffff;
+        color: #0f172a;
+        border-radius: 10px;
+        box-shadow: 0 8px 28px rgba(15, 23, 42, 0.12);
+        padding: 24px 28px 20px 28px;
+        font-family: 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+        box-sizing: border-box;
+      }
+      .cw-wave-decor {
+        position: absolute;
+        left: 0;
+        bottom: 0;
+        width: 220px;
+        height: 78px;
+        pointer-events: none;
+        z-index: 0;
+      }
+      .cw-head, .cw-table-wrap, .cw-deviations-box, .cw-footer {
+        position: relative;
+        z-index: 1;
+      }
+      .cw-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 18px;
+        margin-bottom: 16px;
+      }
+      .cw-head-left {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        min-width: 0;
+      }
+      .cw-logo-box {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .cw-logo-box img {
+        height: 46px !important;
+        width: auto !important;
+        max-width: 135px !important;
+        object-fit: contain;
+        display: block;
+      }
+      .cw-title-block {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+      .cw-kicker {
+        font-size: 9.5px;
+        font-weight: 800;
+        letter-spacing: 0.08em;
+        color: #7c2130;
+        text-transform: uppercase;
+      }
+      .cw-title-block h1 {
+        margin: 0;
+        font-size: 24px;
+        line-height: 1.1;
+        font-weight: 900;
+        color: #0a2558;
+        letter-spacing: -0.02em;
+      }
+      .cw-subtitle {
+        font-size: 10.5px;
+        color: #64748b;
+        font-weight: 600;
+      }
+      .cw-kpi-cards {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 10px;
+        flex: 0 0 auto;
+      }
+      .cw-kpi-card {
+        min-width: 120px;
+        padding: 8px 14px;
+        border-radius: 10px;
+        background: #f1f5f9;
+        border: 1px solid #e2e8f0;
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+      .cw-kpi-label {
+        font-size: 10.5px;
+        font-weight: 700;
+        color: #334155;
+      }
+      .cw-kpi-value {
+        font-size: 18px;
+        line-height: 1.15;
+        font-weight: 900;
+        color: #0a2558;
+      }
+      .cw-kpi-sub {
+        font-size: 9.5px;
+        font-weight: 600;
+        color: #64748b;
+      }
+      .cw-table-wrap {
+        width: 100%;
+      }
+      .cw-table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+        background: #ffffff;
+        border: 1px solid #cbd5e1;
+      }
+      .cw-table thead th {
+        background: #0a2558;
+        color: #ffffff;
+        font-size: 10.5px;
+        font-weight: 800;
+        padding: 8px 6px;
+        border-right: 1px solid rgba(255, 255, 255, 0.16);
+        text-align: center;
+        white-space: nowrap;
+      }
+      .cw-table thead th:last-child { border-right: none; }
+      .cw-table thead th.cw-th-idx { width: 3.4%; text-align: center; padding: 8px 3px; }
+      .cw-table thead th.cw-th-disc { width: 10%; text-align: left; padding-left: 8px; }
+      .cw-table thead th.cw-th-act { width: 32.1%; text-align: left; padding-left: 8px; }
+      .cw-table thead th.cw-th-day { width: 7.2%; }
+      .cw-table thead th.cw-th-day.is-anchor-col { background: #163b7a; box-shadow: inset 0 -2px 0 #38bdf8; }
+      .cw-table thead th.cw-th-total { width: 11.3%; text-align: right; padding-right: 10px; }
+      .cw-idx-col { text-align: center; padding: 5px 3px !important; }
+      .cw-task-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 19px;
+        height: 19px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: #e2e8f0;
+        color: #0a2558;
+        font-size: 9.5px;
+        font-weight: 800;
+      }
+      .cw-task-num.has-dev {
+        background: #fee2e2;
+        color: #b91c1c;
+        border: 1px solid #fca5a5;
+      }
+      .cw-dev-days {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        margin-top: 3px;
+      }
+      .cw-dev-day-line {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 4px;
+        font-size: 9.5px;
+        line-height: 1.25;
+      }
+      .cw-dev-day-tag {
+        font-weight: 800;
+        color: #0a2558;
+      }
+      .cw-table tbody td {
+        padding: 5.5px 6px;
+        border-bottom: 1px solid #e2e8f0;
+        border-right: 1px solid #eef2f6;
+        font-size: 10.5px;
+        vertical-align: middle;
+        color: #1e293b;
+      }
+      .cw-table tbody td:last-child { border-right: none; }
+      .cw-table tbody tr:nth-child(even) { background: #f8fafc; }
+      .cw-table tbody tr.cw-disc-start td { border-top: 1.5px solid #cbd5e1; }
+      .cw-disc-col { padding-left: 9px !important; color: #0a2558 !important; font-size: 11px !important; white-space: nowrap; }
+      .cw-act-col { padding-left: 9px !important; line-height: 1.25; overflow-wrap: anywhere; }
+      .cw-act-col strong { color: #0f172a; font-weight: 800; }
+      .cw-act-col .cw-sep { color: #94a3b8; }
+      .cw-act-col .cw-act-desc { color: #475569; font-weight: 500; }
+      .cw-num { text-align: center; line-height: 1.15; }
+      .cw-num.is-anchor-col { background: rgba(14, 165, 233, 0.05); }
+      .cw-dash { color: #cbd5e1; font-weight: 600; }
+      .cw-exec { display: block; font-size: 11px; font-weight: 800; color: #0f172a; }
+      .cw-exec.is-ok { color: #15803d; }
+      .cw-exec.is-partial { color: #b45309; }
+      .cw-exec.is-miss { color: #b91c1c; }
+      .cw-exec.is-extra { color: #1d4ed8; }
+      .cw-exec.is-future { color: #94a3b8; font-weight: 600; }
+      .cw-ref { font-size: 7.5px; font-weight: 900; color: #b91c1c; margin-left: 1px; }
+      .cw-plan { display: block; font-size: 8.5px; font-weight: 600; color: #64748b; margin-top: 1px; white-space: nowrap; }
+      .cw-plan.is-extra-label { color: #6d28d9; }
+      .cw-total-col { text-align: right; padding-right: 10px !important; line-height: 1.2; white-space: nowrap; }
+      .cw-total-exec { display: block; font-size: 11.5px; font-weight: 900; color: #0a2558; }
+      .cw-deviations-box {
+        margin-top: 12px;
+        padding: 9px 12px;
+        border-radius: 8px;
+        background: #fffbeb;
+        border: 1px solid #fde68a;
+        border-left: 4px solid #d97706;
+      }
+      .cw-deviations-box.is-all-ok {
+        background: #f0fdf4;
+        border-color: #bbf7d0;
+        border-left-color: #16a34a;
+      }
+      .cw-deviations-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 7px;
+      }
+      .cw-deviations-head strong {
+        font-size: 10.5px;
+        font-weight: 800;
+        color: #92400e;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+      }
+      .cw-deviations-box.is-all-ok .cw-deviations-head strong { color: #15803d; }
+      .cw-deviations-head span { font-size: 9px; font-weight: 600; color: #64748b; }
+      .cw-dev-ok-msg { margin: 0; font-size: 10.5px; color: #166534; font-weight: 600; }
+      .cw-deviations-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px 14px;
+      }
+      .cw-dev-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 7px;
+        font-size: 10px;
+        line-height: 1.28;
+      }
+      .cw-dev-badge {
+        flex: 0 0 auto;
+        width: 17px;
+        height: 17px;
+        border-radius: 999px;
+        background: #b91c1c;
+        color: #ffffff;
+        font-size: 9px;
+        font-weight: 800;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        margin-top: 1px;
+      }
+      .cw-dev-body { min-width: 0; flex: 1; }
+      .cw-dev-title { color: #0f172a; font-weight: 600; }
+      .cw-dev-act { color: #475569; font-weight: 500; }
+      .cw-dev-qty {
+        display: inline-block;
+        margin-left: 4px;
+        padding: 0 5px;
+        border-radius: 4px;
+        background: #fef3c7;
+        color: #92400e;
+        font-size: 9px;
+        font-weight: 800;
+      }
+      .cw-dev-reason { color: #7f1d1d; font-weight: 700; margin-top: 1px; }
+      .cw-dev-reason.is-empty { color: #94a3b8; font-weight: 500; font-style: italic; }
+      .cw-footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        margin-top: 12px;
+        padding-top: 7px;
+        border-top: 1px solid #e2e8f0;
+        font-size: 9px;
+        color: #64748b;
+        padding-left: 100px;
+      }
+      @media print {
+        @page {
+          size: A4 landscape;
+          margin: 6mm;
+        }
+        .checkin-print-area .checkin-weekly-deck { gap: 0 !important; }
+        .checkin-print-area .checkin-weekly-page {
+          border-radius: 0 !important;
+          box-shadow: none !important;
+          padding: 4mm 4mm 4mm 4mm !important;
+          margin: 0 !important;
+          width: 100% !important;
+          break-inside: auto !important;
+          page-break-inside: auto !important;
+        }
+        .checkin-print-area .checkin-weekly-page.has-page-break {
+          break-before: page !important;
+          page-break-before: always !important;
+        }
+        .checkin-print-area .cw-wave-decor { width: 165px !important; height: 58px !important; }
+        .checkin-print-area .cw-head {
+          margin-bottom: 8px !important;
+          gap: 10px !important;
+          break-inside: avoid !important;
+          page-break-inside: avoid !important;
+        }
+        .checkin-print-area .cw-logo-box img { height: 34px !important; max-width: 110px !important; }
+        .checkin-print-area .cw-kicker { font-size: 7pt !important; }
+        .checkin-print-area .cw-title-block h1 { font-size: 16pt !important; }
+        .checkin-print-area .cw-subtitle { font-size: 7pt !important; }
+        .checkin-print-area .cw-kpi-card { min-width: 92px !important; padding: 4px 9px !important; }
+        .checkin-print-area .cw-kpi-label { font-size: 7pt !important; }
+        .checkin-print-area .cw-kpi-value { font-size: 12.5pt !important; }
+        .checkin-print-area .cw-kpi-sub { font-size: 6.4pt !important; }
+        .checkin-print-area .cw-table thead { display: table-header-group !important; }
+        .checkin-print-area .cw-table tr { break-inside: avoid !important; page-break-inside: avoid !important; }
+        .checkin-print-area .cw-table thead th { padding: 4.5px 4px !important; font-size: 7.4pt !important; }
+        .checkin-print-area .cw-table tbody td { padding: 3.5px 4px !important; font-size: 7.4pt !important; }
+        .checkin-print-area .cw-disc-col { font-size: 7.6pt !important; }
+        .checkin-print-area .cw-exec { font-size: 7.8pt !important; }
+        .checkin-print-area .cw-plan { font-size: 6.2pt !important; }
+        .checkin-print-area .cw-total-exec { font-size: 8pt !important; }
+        .checkin-print-area .cw-deviations-box {
+          margin-top: 7px !important;
+          padding: 6px 9px !important;
+          break-inside: auto !important;
+          page-break-inside: auto !important;
+        }
+        .checkin-print-area .cw-deviations-head { break-after: avoid !important; page-break-after: avoid !important; }
+        .checkin-print-area .cw-deviations-head strong { font-size: 7.4pt !important; }
+        .checkin-print-area .cw-dev-item {
+          font-size: 7pt !important;
+          break-inside: avoid !important;
+          page-break-inside: avoid !important;
+        }
+        .checkin-print-area .cw-dev-badge { width: 13px !important; height: 13px !important; font-size: 6.6pt !important; }
+        .checkin-print-area .cw-footer {
+          margin-top: 7px !important;
+          padding-top: 4px !important;
+          padding-left: 78px !important;
+          font-size: 6.4pt !important;
+          break-inside: avoid !important;
+          page-break-inside: avoid !important;
+        }
+      }
+    </style>
+  `;
+
+  const content = `
+    ${weeklyEmbeddedCss}
+    <div class="no-print" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:16px; padding:10px 14px; background:#f8fafc; border:1.5px solid #cbd5e1; border-radius:8px;">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <span style="font-size:12px; font-weight:800; color:#334155;">TIPO DO RELATÓRIO:</span>
+        <button type="button" class="button compact button-outline" onclick="checkinOpenReportPDF('checkin')" style="font-size:11px; font-weight:800;">
+          🟢 Check-in do Dia (${checkinFormatDate(checkinSelectedDate)})
+        </button>
+        <button type="button" class="button compact button-outline" onclick="checkinOpenReportPDF('checkout')" style="font-size:11px; font-weight:800;">
+          🏁 Relatório de Check-out (${checkinFormatDate(checkinSelectedDate)})
+        </button>
+        <button type="button" class="button compact button-dark" onclick="checkinOpenWeeklyCheckoutPDF()" style="font-size:11px; font-weight:800;">
+          📊 Acompanhamento Check-out Semanal
+        </button>
+        <button type="button" class="button compact button-outline" onclick="checkinOpenReportPDF('curve')" style="font-size:11px; font-weight:800;">
+          📈 Período da Curva S (${checkinFormatDate(checkinCurveStart)} a ${checkinFormatDate(checkinCurveEnd)})
+        </button>
+      </div>
+      <div style="font-size:11px; color:#475569; font-weight:600;">
+        📄 Arquivo: <strong style="color:#0f172a;">${esc(pdfFileName)}.pdf</strong>
+      </div>
+    </div>
+
+    <div class="checkin-weekly-deck">
+      ${dhPagesHtml}
+    </div>
+  `;
+
+  modal(`
+    <div style="padding:0;">
+      <div class="modal-head no-print" style="padding:14px 20px; background:#0f172a; color:#ffffff; display:flex; justify-content:space-between; align-items:center;">
+        <div>
+          <h3 style="margin:0; font-size:15px; font-weight:900; color:#ffffff;">
+            📊 Acompanhamento Check-out Semanal · ${esc(dhRefLabel)} · Semana ${String(weekNum).padStart(2, '0')}
+          </h3>
+          <p style="margin:2px 0 0; font-size:11px; color:#94a3b8;">
+            Visão gerencial limpa com Planejado e Executado por dia da semana e motivos de desvio fora da tabela.
+          </p>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="button button-green" onclick="checkinPrintReportPDF('${esc(pdfFileName)}')" style="font-weight:800; font-size:12px; padding:8px 16px;">
+            🖨️ Imprimir / Salvar em PDF
+          </button>
+          <button type="button" class="button button-outline" onclick="closeModal()" style="background:transparent; color:#ffffff; border-color:#475569; font-size:12px; padding:8px 14px;">
+            ✕ Fechar
+          </button>
+        </div>
+      </div>
+      <div class="modal-body report-preview" style="padding:20px; background:#e2e8f0; max-height:calc(85vh - 70px); overflow:auto;">
+        ${content}
+      </div>
+      <div class="modal-foot no-print" style="padding:12px 20px; background:#ffffff; border-top:1px solid #cbd5e1; display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:11px; color:#64748b; font-weight:600;">
+          Dica: Na janela de impressão, selecione <strong>"Salvar como PDF"</strong> em orientação <strong>Paisagem (Landscape)</strong> e ative <strong>"Gráficos de segundo plano"</strong>.
         </span>
         <div style="display:flex; gap:8px;">
           <button type="button" class="button button-outline" onclick="closeModal()">Fechar</button>
@@ -6393,4 +7234,5 @@ window.checkinSetSummaryPeriod = checkinSetSummaryPeriod;
 window.checkinSetSummaryRange = checkinSetSummaryRange;
 window.checkinSetSummaryFilter = checkinSetSummaryFilter;
 window.checkinOpenReportPDF = checkinOpenReportPDF;
+window.checkinOpenWeeklyCheckoutPDF = checkinOpenWeeklyCheckoutPDF;
 window.checkinPrintReportPDF = checkinPrintReportPDF;

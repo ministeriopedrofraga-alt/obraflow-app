@@ -3255,65 +3255,108 @@ function spoolClassifySupportLocation(rawAmbiente = '', docCode = '', fallbackAr
     .replace(/\b(?:Enviado pelo usu[áa]rio|Projeto de Suportes|Prancha de Suportes|Caderno de Suportes)\b/gi, '')
     .replace(/^[\s·\-]+|[\s·\-]+$/g, '')
     .trim();
-  const combined = `${cleanAmb} ${docCode || ''} ${fallbackArea || ''}`.toLowerCase();
 
-  let area = '';
-  let sectorName = '';
-  if (/fan\s*wall.*(?:0?\d)?a\b|\bfw[\s_-]*a\b|11\s*-\s*fan\s*wall\s*0?4a|1151\s*-\s*fanwall/.test(combined)) {
-    area = 'fw-a';
-    sectorName = 'Corredor FW A';
-  } else if (/fan\s*wall.*(?:0?\d)?b\b|\bfw[\s_-]*b\b|12\s*-\s*fan\s*wall\s*0?4b|1152\s*-\s*fanwall|corridor\s*side\s*b/.test(combined)) {
-    area = 'fw-b';
-    sectorName = 'Corredor FW B';
-  } else if (/corredor\s*ger\.?|gerador/.test(combined)) {
-    area = 'gerador';
-    sectorName = 'Corredor Gerador';
-  } else if (/\bpdu\b/.test(combined)) {
-    area = 'corredor-pdu';
-    sectorName = 'Corredor PDU';
-  } else if (/\brmu\b|trafo/.test(combined)) {
-    area = 'rmus';
-    sectorName = 'Salas RMUs';
-  } else if (/mvsg|\bidf\b|riser|\bsub[\s._-]*[0-9z]|\bsle\b|el[eé]tric/.test(combined)) {
-    area = 'eletricas';
-    sectorName = 'Salas Elétricas';
-  } else if (/cobertura|3\.0\d|anel|shaft/.test(combined)) {
-    area = 'cobertura';
-    sectorName = 'Cobertura';
-  } else if (/supercore/.test(combined)) {
-    area = 'supercore';
-    sectorName = 'SUPERCORE';
-  } else if (/\bcag\b|chiller|gelada/.test(combined)) {
-    area = 'cag';
-    sectorName = 'CAG';
-  } else if (/gerador|0803-1\.0/.test(combined)) {
-    area = 'gerador';
-    sectorName = 'Corredor Gerador';
-  } else if (/0804-1\.0|fan\s*wall/.test(combined)) {
-    area = 'fw-a';
-    sectorName = 'Corredor FW A';
-  } else {
-    area = 'cobertura';
-    sectorName = 'Cobertura';
-  }
+  const matchSector = (txt) => {
+    const low = String(txt || '').toLowerCase();
+    if (!low) return null;
+    // Testa FW B antes de regex genérica e usa cleanAmb primeiro para não ser contaminado por títulos "FanWall A, B e PDU"
+    const hasFwA = /fan\s*wall[^b,]*?(?:0?\d)?a\b|\bfw[\s_-]*0?\d?a\b|11\s*-\s*fan\s*wall\s*0?4a|1151\s*-\s*fanwall/.test(low);
+    const hasFwB = /fan\s*wall[^a,]*?(?:0?\d)?b\b|\bfw[\s_-]*0?\d?b\b|12\s*-\s*fan\s*wall\s*0?4b|1152\s*-\s*fanwall|corridor\s*side\s*b/.test(low);
+    if (hasFwB && !hasFwA) return { area: 'fw-b', sectorName: 'Corredor FW B' };
+    if (hasFwA && !hasFwB) return { area: 'fw-a', sectorName: 'Corredor FW A' };
+    if (/corredor\s*ger\.?|gerador/.test(low)) return { area: 'gerador', sectorName: 'Corredor Gerador' };
+    if (/\bpdu\b/.test(low)) return { area: 'corredor-pdu', sectorName: 'Corredor PDU' };
+    if (/\brmu\b|trafo/.test(low)) return { area: 'rmus', sectorName: 'Salas RMUs' };
+    if (/mvsg|\bidf\b|riser|\bsub[\s._-]*[0-9z]|\bsle\b|el[eé]tric/.test(low)) return { area: 'eletricas', sectorName: 'Salas Elétricas' };
+    if (/cobertura|3\.0\d|anel|shaft/.test(low)) return { area: 'cag', sectorName: 'CAG' };
+    if (/supercore/.test(low)) return { area: 'supercore', sectorName: 'SUPERCORE' };
+    if (/\bcag\b|chiller|gelada/.test(low)) return { area: 'cag', sectorName: 'CAG' };
+    if (/0803-1\.0/.test(low)) return { area: 'gerador', sectorName: 'Corredor Gerador' };
+    if (/0804-1\.0|fan\s*wall/.test(low)) return { area: 'fw-a', sectorName: 'Corredor FW A' };
+    return null;
+  };
+
+  // 1) Prioriza o ambiente específico (ex.: "12 - FAN WALL 04B", "PDU 04") sem contaminação do título do caderno
+  const resolved = matchSector(cleanAmb)
+    || matchSector(docCode)
+    || matchSector(fallbackArea)
+    || { area: 'cag', sectorName: 'CAG' };
 
   let subArea = cleanAmb;
   if (!subArea && docCode) {
     subArea = /3\.0\d/.test(docCode) ? `Cobertura (${docCode})` : `Térreo (${docCode})`;
   }
-  return { area, sectorName, subArea };
+  return { area: resolved.area, sectorName: resolved.sectorName, subArea };
+}
+
+function spoolPurgeGhostSupports(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  // Mapeia códigos de suporte de 4 dígitos existentes por DH e por (DH + caderno + página)
+  const parentsByDh = new Map();
+  const parentsByPage = new Map();
+  const countByDhCode = new Map();
+
+  for (const item of list) {
+    if (!item || !item.number) continue;
+    const dh = normalizeDh(item.dh);
+    const code = spoolSupportBaseCode(item.number);
+    if (!code) continue;
+    const dhCodeKey = `${dh}|${code}`;
+    countByDhCode.set(dhCodeKey, (countByDhCode.get(dhCodeKey) || 0) + 1);
+    if (/^[A-Z]{2,3}-\d{4}$/.test(code)) {
+      if (!parentsByDh.has(dh)) parentsByDh.set(dh, new Set());
+      parentsByDh.get(dh).add(code);
+      const src = spoolSupportSourceCode(item);
+      if (src && item.cadernoPage) {
+        const pKey = `${dh}|${src}|${item.cadernoPage}`;
+        if (!parentsByPage.has(pKey)) parentsByPage.set(pKey, new Set());
+        parentsByPage.get(pKey).add(code);
+      }
+    }
+  }
+
+  return list.filter(item => {
+    if (!item || !item.number) return false;
+    // Nunca remove registros já movimentados pelo usuário
+    if (item.status && item.status !== 'not-started') return true;
+    // Só avalia itens unitários (assinatura de falso positivo do parser compactado)
+    if (/#\d+$/.test(String(item.number).trim())) return true;
+
+    const dh = normalizeDh(item.dh);
+    const code = spoolSupportBaseCode(item.number);
+    if ((countByDhCode.get(`${dh}|${code}`) || 0) > 1) return true;
+
+    const m = code.match(/^([A-Z]{2,3}-\d{4})([0-9][A-Z]?|[A-Z])$/);
+    if (!m) return true;
+    const parentCode = m[1];
+    const suffix = m[2];
+
+    const dhParents = parentsByDh.get(dh);
+    if (!dhParents || !dhParents.has(parentCode)) return true;
+
+    const src = spoolSupportSourceCode(item);
+    const samePageParents = (src && item.cadernoPage)
+      ? parentsByPage.get(`${dh}|${src}|${item.cadernoPage}`)
+      : null;
+    const sharesPageWithParent = Boolean(samePageParents && samePageParents.has(parentCode));
+
+    // Fantasmas gerados por texto colado nunca casam na tabela SETOR|AMBIENTE|TAG|QTDE,
+    // então suas notas não têm ambiente entre "Tipo CODE" e "· Pág."
+    const isAutoNoteWithoutEnv = !item.notes || /^Tipo\s+[A-Z0-9-]+\s*·\s*Pág\./i.test(String(item.notes).trim());
+    // Qualquer dígito extra após 4 dígitos (ex.: ST-0017 + 4 -> ST-00174, ST-0003 + 1S -> ST-00031S)
+    // ou sufixos S/V/N (SUPORTE/VISTA/NOTA colados)
+    if ((/^[0-9]/.test(suffix) || suffix === 'S' || suffix === 'V' || suffix === 'N') && isAutoNoteWithoutEnv) {
+      return false;
+    }
+    if (sharesPageWithParent && isAutoNoteWithoutEnv) {
+      return false;
+    }
+    return true;
+  });
 }
 
 function spoolDeduplicateSupports(list) {
-  const map = new Map();
-  (Array.isArray(list) ? list : []).forEach(item => {
-    if (!item || !item.number) return;
-    const key = `${normalizeDh(item.dh)}|${spoolTextKey(item.number)}`;
-    const prev = map.get(key);
-    if (!prev) {
-      map.set(key, item);
-      return;
-    }
+  const mergePair = (prev, item) => {
     const prevHasStatus = prev.status && prev.status !== 'not-started';
     const currHasStatus = item.status && item.status !== 'not-started';
     const prevTs = spoolRecordTimestamp(prev);
@@ -3323,7 +3366,7 @@ function spoolDeduplicateSupports(list) {
       || (currHasStatus === prevHasStatus && currTs === prevTs && !!item.cadernoCode && !prev.cadernoCode);
     const winner = preferCurr ? item : prev;
     const loser = preferCurr ? prev : item;
-    map.set(key, {
+    return {
       ...loser,
       ...winner,
       diameter: winner.diameter || loser.diameter || '',
@@ -3333,8 +3376,35 @@ function spoolDeduplicateSupports(list) {
       cadernoCode: winner.cadernoCode || loser.cadernoCode || '',
       cadernoPage: winner.cadernoPage || loser.cadernoPage || null,
       subArea: winner.subArea || loser.subArea || ''
-    });
+    };
+  };
+
+  const map = new Map();
+  (Array.isArray(list) ? list : []).forEach(item => {
+    if (!item || !item.number) return;
+    const key = `${normalizeDh(item.dh)}|${spoolTextKey(item.number)}`;
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, item);
+      return;
+    }
+    map.set(key, mergePair(prev, item));
   });
+
+  // Se no mesmo DH existir "ST-XXXX" (sem #1) e "ST-XXXX #1", mescla em "ST-XXXX #1"
+  // para eliminar duplicatas geradas entre prancha (ocorrência única) e caderno (múltiplas).
+  for (const [key, item] of Array.from(map.entries())) {
+    if (/#\d+$/.test(String(item.number || '').trim())) continue;
+    const dh = normalizeDh(item.dh);
+    const firstKey = `${dh}|${spoolTextKey(`${String(item.number).trim()} #1`)}`;
+    if (map.has(firstKey)) {
+      const merged = mergePair(map.get(firstKey), item);
+      merged.number = map.get(firstKey).number;
+      map.set(firstKey, merged);
+      map.delete(key);
+    }
+  }
+
   return Array.from(map.values());
 }
 
@@ -3420,7 +3490,9 @@ function spoolNormalizeSupportsInPlace() {
     const isMisplacedCobertura = item.area === 'supercore'
       && /cobertura|3\.0\d/i.test(`${srcCode} ${item.subArea || ''} ${item.notes || ''}`)
       && !/supercore/i.test(`${item.subArea || ''} ${item.notes || ''}`);
-    const needsFix = isMisplacedCobertura
+    const isMisplacedFwOrPdu = item.area === 'fw-a'
+      && /(?:fan\s*wall\s*0?\d*b\b|\bfw[\s_-]*0?\d?b\b|12\s*-\s*fan\s*wall|\bpdu\b)/i.test(String(item.subArea || ''));
+    const needsFix = isMisplacedCobertura || isMisplacedFwOrPdu
       || !officialIds.has(item.area)
       || /enviado pelo usu|projeto de suportes|prancha de suportes|caderno de suportes|\(df-sup|\(de-sup/i.test(String(item.sectorName || ''))
       || (!item.subArea && (item.sectorName || srcCode));
@@ -3434,13 +3506,25 @@ function spoolNormalizeSupportsInPlace() {
         changed = true;
       }
     }
+    // Alinha setor canônico (ex.: 'cobertura' -> 'cag') para bater com o dropdown "Setor da Obra" e com Spools
+    if (item.area === 'cobertura') {
+      if (!item.subArea) item.subArea = 'Cobertura';
+      item.area = 'cag';
+      item.sectorName = 'CAG';
+      changed = true;
+    }
   }
   const deduped = spoolDeduplicateSupports(spoolSupportDb);
-  if (deduped.length !== beforeLen) {
-    spoolSupportDb = deduped;
+  const cleaned = spoolPurgeGhostSupports(deduped);
+  const removedCount = beforeLen - cleaned.length;
+  if (cleaned.length !== beforeLen) {
+    spoolSupportDb = cleaned;
     changed = true;
   }
-  if (changed) {
+  if (removedCount > 0) {
+    // Persiste e sincroniza a exclusão de fantasmas/duplicatas com o servidor para não retornarem no próximo pull
+    spoolSaveAuxiliary();
+  } else if (changed) {
     try { localStorage.setItem(SPOOL_SUPPORT_STORE_KEY, JSON.stringify(spoolSupportDb)); } catch (_) { }
   }
   return changed;
@@ -3566,6 +3650,10 @@ function spoolRenderAuxiliaryControl(app, kind) {
     'Filtre por DH, Setor, Ambiente, Código do Suporte ou Caderno e marque individualmente ou em lote.',
     'MÓDULO DE REFRIGERAÇÃO & TUBULAÇÃO',
     `<span id="spoolSyncBadge" class="spool-sync-badge">${icon('clock')} ${isSupport && spoolAutoImportingSupports ? '⏳ Lendo cadernos de suportes…' : `Online · ${source.length} ${plural.toLowerCase()}`}</span>
+       ${isSupport ? `<button id="spoolReconcileSupportsBtn" class="button button-outline" onclick="spoolReconcileSupportsWithProjects()" title="Remove suportes pendentes excedentes/duplicados comparando com as pranchas e cadernos (preserva todos os instalados e recebidos)">🧹 Reconciliar Qtd.</button>
+       <button type="button" class="button button-dark" onclick="spoolOpenSupportReportModal()" title="Extrair relatório de suportes em PDF, Excel ou WhatsApp">🖨️ Relatório PDF</button>
+       <button type="button" class="button button-green" onclick="spoolExportSupportDetailedExcel('filtered')" title="Baixar planilha Excel (.xlsx) completa com 3 abas (Resumo, Tipos e Lista)">📥 Excel</button>
+       <button type="button" class="button button-outline" onclick="spoolCopySupportWhatsAppReport('filtered')" title="Copiar resumo de suportes para WhatsApp">📋 WhatsApp</button>` : ''}
        <button id="spoolForceSyncButton" class="button button-outline" onclick="spoolForceSyncNow()" title="Buscar agora as alterações feitas em outros aparelhos">🔄 Atualizar agora</button>
        <button class="button button-green" onclick="spoolOpenAssetModal('${kind}')">${icon('plus')} Novo ${singular}</button>`
   )}
@@ -10011,6 +10099,32 @@ async function spoolEnsureProjectSpoolsLoaded() {
   } catch (err) {
     console.warn('Auto-leitura de spools dos projetos falhou:', err);
     spoolAutoImportingSpools = false;
+  }
+}
+
+async function spoolReconcileSupportsWithProjects() {
+  if (!window.ProjetosVistas || typeof window.ProjetosVistas.reconcileProjectSupports !== 'function') {
+    toast('Módulo de Projetos não está pronto ainda.', true);
+    return;
+  }
+  const btn = document.getElementById('spoolReconcileSupportsBtn');
+  const badge = document.getElementById('spoolSyncBadge');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Reconciliando…'; }
+  try {
+    const res = await window.ProjetosVistas.reconcileProjectSupports(msg => {
+      if (badge && msg) badge.textContent = `⏳ ${msg.slice(0, 48)}`;
+    });
+    if (res && res.removed > 0) {
+      toast(`✅ Reconciliação concluída: ${res.removed} suporte(s) pendente(s) excedente(s)/duplicado(s) removido(s)! Todos os marcados foram preservados.`);
+    } else {
+      toast('✅ Quantidades já estão alinhadas com os cadernos e pranchas.');
+    }
+    renderSpools();
+  } catch (err) {
+    console.error('Erro ao reconciliar suportes:', err);
+    toast('Falha ao reconciliar suportes com os projetos.', true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🧹 Reconciliar Qtd.'; }
   }
 }
 

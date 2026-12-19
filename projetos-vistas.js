@@ -21,6 +21,9 @@
   const HIDDEN_DOCS_KEY = 'obraflow_proj_hidden_docs_v1';
   const DOC_KIND_OVERRIDES_KEY = 'obraflow_proj_doc_kind_overrides_v1';
   const DOC_NAME_OVERRIDES_KEY = 'obraflow_proj_doc_name_overrides_v1';
+  const COPIES_STORE_KEY = 'obraflow_prancha_copies_v1';
+  const COPY_PDF_DB = 'obraflow_copy_pdfs_v1';
+  const COPY_PDF_STORE = 'pdfs';
 
   const STATUS_META = {
     'not-started': { label: 'Pendente', icon: '⚪', css: '#64748b', bg: '#f1f5f9', border: '#94a3b8', stroke: '#94a3b8' },
@@ -105,6 +108,12 @@
   let markupsSyncTimer = null;
   let markupsLoadedRemote = false;
   let draftShape = null; // desenho em andamento no SVG
+
+  // Modo Cópia / Rascunho Isolado (100% local, nunca altera marcação oficial nem nuvem)
+  let copySessionsMap = {}; // copyId -> copySessionObj
+  let activeCopyId = null;
+  let activeCopyDoc = null; // doc sintético quando a cópia usa PDF avulso local
+  let copyReturnContext = null; // { dhId, mode, pranchaId, chillerUnitId } para voltar exatamente de onde veio
 
   // Modo Chiller (Prancha Típica 14x: 7 Sul + 7 Norte + Pins clicáveis na Planta Geral)
   let chillerConfigMap = {}; // dhId -> { dhId, typicalPranchaId, typicalPranchaCode, typicalTags[], generalPranchaId, generalPranchaCode, units[], pins{}, updatedAt }
@@ -197,6 +206,9 @@
 
   function isMarkupOnActivePrancha(m) {
     if (!m || m.deleted) return false;
+    if (isCopyMode()) {
+      return !m.pageNum || m.pageNum === pranchaPageNum;
+    }
     const keySet = getActivePranchaKeySet();
     if (keySet.has(m.pranchaKey)) return true;
     const curPrancha = getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
@@ -220,15 +232,18 @@
   function findValveStatusRecord(tag) {
     const norm = normalizeTag(tag);
     if (!norm) return null;
-    const direct = markupsMap[getValveMarkupKey(tag)];
+    const store = getActiveMarkupsStore();
+    const direct = store[getValveMarkupKey(tag)];
     if (direct && !direct.deleted) return direct;
-    const curPrancha = getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
-    const sheetCodeId = curPrancha ? extractSheetCodeId(curPrancha.code || curPrancha.title || curPrancha.file) : '';
-    if (sheetCodeId) {
-      const legacyDirect = markupsMap[`valve::${activeDhId || 'dh-04'}::${sheetCodeId}::${norm}`];
-      if (legacyDirect && !legacyDirect.deleted) return legacyDirect;
+    if (!isCopyMode()) {
+      const curPrancha = getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
+      const sheetCodeId = curPrancha ? extractSheetCodeId(curPrancha.code || curPrancha.title || curPrancha.file) : '';
+      if (sheetCodeId) {
+        const legacyDirect = store[`valve::${activeDhId || 'dh-04'}::${sheetCodeId}::${norm}`];
+        if (legacyDirect && !legacyDirect.deleted) return legacyDirect;
+      }
     }
-    for (const m of Object.values(markupsMap || {})) {
+    for (const m of Object.values(store || {})) {
       if (!m || m.deleted || m.kind !== 'valve-status') continue;
       if (isMarkupOnActivePrancha(m) && normalizeTag(m.tag) === norm) return m;
     }
@@ -449,6 +464,765 @@
         if (markupsSyncTimer) { clearTimeout(markupsSyncTimer); markupsSyncTimer = null; }
         syncMarkupsNow();
       }
+    });
+  }
+
+  /* ================= Modo Cópia / Rascunho Isolado (100% Local) ================= */
+  function loadCopiesLocal() {
+    try {
+      const raw = localStorage.getItem(COPIES_STORE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      copySessionsMap = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      copySessionsMap = {};
+    }
+  }
+
+  function saveCopiesLocal() {
+    try {
+      localStorage.setItem(COPIES_STORE_KEY, JSON.stringify(copySessionsMap));
+    } catch (e) {
+      console.warn('ProjetosVistas: falha ao salvar cópias de marcação localmente', e);
+      if (typeof toast === 'function') toast('Aviso: espaço local quase cheio para salvar cópias.', true);
+    }
+  }
+
+  function openCopyPdfDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') { resolve(null); return; }
+      const req = indexedDB.open(COPY_PDF_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(COPY_PDF_STORE)) {
+          db.createObjectStore(COPY_PDF_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function saveCopyPdfToIdb(rec) {
+    try {
+      const db = await openCopyPdfDb();
+      if (!db) return;
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(COPY_PDF_STORE, 'readwrite');
+        tx.objectStore(COPY_PDF_STORE).put(rec);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) {
+      console.warn('ProjetosVistas: erro ao gravar PDF de cópia no IndexedDB:', e);
+    }
+  }
+
+  async function loadCopyPdfFromIdb(blobId) {
+    try {
+      const db = await openCopyPdfDb();
+      if (!db) return null;
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(COPY_PDF_STORE, 'readonly');
+        const req = tx.objectStore(COPY_PDF_STORE).get(blobId);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    } catch (e) {
+      console.warn('ProjetosVistas: erro ao ler PDF de cópia no IndexedDB:', e);
+      return null;
+    }
+  }
+
+  async function deleteCopyPdfFromIdb(blobId) {
+    if (!blobId) return;
+    try {
+      const db = await openCopyPdfDb();
+      if (!db) return;
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(COPY_PDF_STORE, 'readwrite');
+        tx.objectStore(COPY_PDF_STORE).delete(blobId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) {
+      console.warn('ProjetosVistas: erro ao remover PDF de cópia no IndexedDB:', e);
+    }
+  }
+
+  function isCopyMode() {
+    return Boolean(activeCopyId && copySessionsMap[activeCopyId]);
+  }
+
+  function getActiveCopy() {
+    return activeCopyId ? (copySessionsMap[activeCopyId] || null) : null;
+  }
+
+  function getActiveMarkupsStore() {
+    const c = getActiveCopy();
+    if (c) {
+      if (!c.markups || typeof c.markups !== 'object') c.markups = {};
+      return c.markups;
+    }
+    return markupsMap;
+  }
+
+  function persistActiveMarkups() {
+    const c = getActiveCopy();
+    if (c) {
+      c.updatedAt = new Date().toISOString();
+      saveCopiesLocal();
+      updateCopyBtnBadge();
+    } else {
+      scheduleMarkupsSync();
+    }
+  }
+
+  function getCurrentPranchaObj() {
+    if (isCopyMode() && activeCopyDoc) return activeCopyDoc;
+    return getActiveSheetList().find(p => String(p.id) === String(activePranchaId)) || null;
+  }
+
+  function getCopyTagKey(tag) {
+    const raw = String(tag || '').trim();
+    if (!raw) return '';
+    return normalizeTag(raw);
+  }
+
+  function findCopyTagRecord(tag) {
+    const c = getActiveCopy();
+    if (!c || !c.tagStatuses) return null;
+    const k1 = getCopyTagKey(tag);
+    if (k1 && c.tagStatuses[k1]) return c.tagStatuses[k1];
+    const stripped = normalizeTag(stripTagInstanceSuffix(tag));
+    if (stripped && c.tagStatuses[stripped]) return c.tagStatuses[stripped];
+    return null;
+  }
+
+  function applyCopyTagStatus(tag, newStatus) {
+    const c = getActiveCopy();
+    if (!c) return;
+    const isPrevInstalled = newStatus === 'installed-prev';
+    const isTodayInstalled = newStatus === 'installed-today';
+    const isTodayReceived = newStatus === 'received-today';
+    const isPrevReceived = newStatus === 'received';
+    const dbStatus = (isPrevInstalled || isTodayInstalled)
+      ? 'installed'
+      : (isTodayReceived || isPrevReceived)
+        ? 'received'
+        : newStatus;
+    const targetDate = (isPrevInstalled || isPrevReceived) ? yesterdayLocalStr() : todayLocalStr();
+    const now = new Date().toISOString();
+
+    if (!isAnySupportMode() && isValveTagCode(tag)) {
+      if (!c.markups || typeof c.markups !== 'object') c.markups = {};
+      const vKey = getValveMarkupKey(tag);
+      const prev = c.markups[vKey];
+      c.markups[vKey] = {
+        id: vKey,
+        kind: 'valve-status',
+        pranchaKey: getActivePranchaKey(),
+        pageNum: pranchaPageNum,
+        tag: String(tag).trim(),
+        status: dbStatus,
+        statusDate: (dbStatus === 'installed' || dbStatus === 'received') ? targetDate : '',
+        installedDate: dbStatus === 'installed' ? targetDate : '',
+        receivedDate: dbStatus === 'received' ? targetDate : (dbStatus === 'installed' ? (prev?.receivedDate || targetDate) : ''),
+        updatedAt: now,
+        updatedBy: window.currentUser?.name || 'Cópia Local'
+      };
+      c.updatedAt = now;
+      saveCopiesLocal();
+      refreshSpoolVisuals();
+      return;
+    }
+
+    if (!c.tagStatuses || typeof c.tagStatuses !== 'object') c.tagStatuses = {};
+    const key = getCopyTagKey(tag);
+    if (!key) return;
+    const prev = c.tagStatuses[key] || {};
+    c.tagStatuses[key] = {
+      tag: String(tag).trim(),
+      status: dbStatus,
+      statusDate: (dbStatus === 'installed' || dbStatus === 'received') ? targetDate : '',
+      installedDate: dbStatus === 'installed' ? targetDate : '',
+      receivedDate: dbStatus === 'received' ? targetDate : (dbStatus === 'installed' ? (prev.receivedDate || targetDate) : ''),
+      notes: prev.notes || '',
+      updatedAt: now,
+      updatedBy: window.currentUser?.name || 'Cópia Local'
+    };
+    c.updatedAt = now;
+    saveCopiesLocal();
+    refreshSpoolVisuals();
+  }
+
+  function countCopyItems(c) {
+    if (!c) return { tags: 0, markups: 0 };
+    const tags = Object.values(c.tagStatuses || {}).filter(t => t && t.status && t.status !== 'not-started').length;
+    const markups = Object.values(c.markups || {}).filter(m => m && !m.deleted && (m.kind === 'pipe' || m.kind === 'region' || (m.kind === 'valve-status' && m.status && m.status !== 'not-started'))).length;
+    return { tags, markups };
+  }
+
+  function updateCopyBtnBadge() {
+    const count = Object.keys(copySessionsMap || {}).length;
+    const btn = $('pvBtnCopyMode');
+    if (btn) {
+      const active = isCopyMode();
+      btn.classList.toggle('on', active);
+      btn.classList.toggle('is-copy-active', active);
+      btn.textContent = active
+        ? `📋 Em Cópia (${count})`
+        : (count ? `📋 Cópia / Rascunho (${count})` : '📋 Cópia / Rascunho');
+    }
+    const emptyBtn = $('pvOpenCopyFromEmpty');
+    if (emptyBtn) {
+      emptyBtn.textContent = count ? `📋 Modo Cópia (${count})` : '📋 Marcar PDF em Cópia';
+    }
+  }
+
+  function renderCopyBanner() {
+    const banner = $('pvCopyBanner');
+    const shell = $('pvShell');
+    const copy = getActiveCopy();
+    if (shell) shell.classList.toggle('is-copy-mode', Boolean(copy));
+    updateCopyBtnBadge();
+    if (!banner) return;
+    if (!copy) {
+      banner.hidden = true;
+      banner.innerHTML = '';
+      // Reexibe botão de importar TAGs na barra lateral quando sair da cópia
+      if ($('pvBtnImportAll')) $('pvBtnImportAll').hidden = false;
+      return;
+    }
+    if ($('pvBtnImportAll')) $('pvBtnImportAll').hidden = true;
+    const counts = countCopyItems(copy);
+    const isUpload = copy.sourceType === 'upload';
+    const pageNavHtml = pranchaNumPages > 1
+      ? `<div class="pv-copy-page-nav">
+          <button type="button" class="pv-btn small" id="pvCopyPrevPg" ${pranchaPageNum <= 1 ? 'disabled' : ''}>◀</button>
+          <span>Pág. ${pranchaPageNum}/${pranchaNumPages}</span>
+          <button type="button" class="pv-btn small" id="pvCopyNextPg" ${pranchaPageNum >= pranchaNumPages ? 'disabled' : ''}>▶</button>
+        </div>`
+      : '';
+    const modeSwitchHtml = isUpload
+      ? `<button type="button" class="pv-btn small" id="pvCopyToggleKind" title="Alternar detecção e ferramentas entre Tubos/Válvulas e Suportes">${isSupportMode() ? '🔩 Modo: Suportes (trocar p/ Tubos)' : '📐 Modo: Tubos/Válvulas (trocar p/ Suportes)'}</button>`
+      : '';
+
+    banner.hidden = false;
+    banner.innerHTML = `
+      <div class="pv-copy-banner-left">
+        <span class="pv-copy-pill">📋 MODO CÓPIA ISOLADA</span>
+        <strong class="pv-copy-name" title="${escHtml(copy.name)}">${escHtml(copy.name)}</strong>
+        <span class="pv-copy-meta">${isUpload ? '📄 PDF Avulso' : `${escHtml(copy.dhCode || '')} · ${escHtml(copy.pranchaCode || '')}`} · ${counts.tags} TAG(s) · ${counts.markups} marcação(ões) — <em>não altera o projeto oficial</em></span>
+      </div>
+      <div class="pv-copy-banner-actions">
+        ${pageNavHtml}
+        ${modeSwitchHtml}
+        <button type="button" class="pv-btn small" id="pvCopyRenameBtn" title="Renomear esta cópia">✏️ Renomear</button>
+        <button type="button" class="pv-btn small" id="pvCopyManageBtn" title="Abrir lista de cópias ou criar nova">📂 Cópias</button>
+        <button type="button" class="pv-btn small primary" id="pvCopyExitBtn" title="Sair do Modo Cópia e voltar à marcação oficial">✕ Sair da Cópia</button>
+      </div>
+    `;
+
+    if ($('pvCopyRenameBtn')) $('pvCopyRenameBtn').onclick = () => renameCopySession(copy.id);
+    if ($('pvCopyManageBtn')) $('pvCopyManageBtn').onclick = () => openCopyModeModal();
+    if ($('pvCopyExitBtn')) $('pvCopyExitBtn').onclick = () => exitCopyMode();
+    if ($('pvCopyPrevPg')) {
+      $('pvCopyPrevPg').onclick = async () => {
+        if (pranchaPageNum > 1) {
+          pranchaPageNum--;
+          copy.pageNum = pranchaPageNum;
+          saveCopiesLocal();
+          await renderPranchaPage(getCurrentPranchaObj(), ++pranchaRenderToken);
+          renderCopyBanner();
+        }
+      };
+    }
+    if ($('pvCopyNextPg')) {
+      $('pvCopyNextPg').onclick = async () => {
+        if (pranchaPageNum < pranchaNumPages) {
+          pranchaPageNum++;
+          copy.pageNum = pranchaPageNum;
+          saveCopiesLocal();
+          await renderPranchaPage(getCurrentPranchaObj(), ++pranchaRenderToken);
+          renderCopyBanner();
+        }
+      };
+    }
+    if ($('pvCopyToggleKind')) {
+      $('pvCopyToggleKind').onclick = async () => {
+        copy.sheetMode = copy.sheetMode === 'suportes' ? 'pranchas' : 'suportes';
+        copy.updatedAt = new Date().toISOString();
+        saveCopiesLocal();
+        await openCopySession(copy.id);
+      };
+    }
+  }
+
+  async function createProjectCopySession({ name = '', cloneCurrent = false } = {}) {
+    const curPrancha = getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
+    if (!curPrancha) {
+      if (typeof toast === 'function') toast('Abra uma prancha primeiro ou escolha "Abrir PDF Avulso".', true);
+      return null;
+    }
+    const now = new Date().toISOString();
+    const id = 'copy_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    const defaultName = (cloneCurrent ? 'Cópia ' : 'Rascunho ') + (curPrancha.code || 'Prancha') + ' · ' + new Date().toLocaleDateString('pt-BR');
+    const finalName = String(name || '').trim() || defaultName;
+    const chUnit = getActiveChillerUnit();
+
+    const tagStatuses = {};
+    const markups = {};
+
+    if (cloneCurrent) {
+      // Snapshot dos status atuais de todas as TAGs/Suportes/Válvulas visíveis nesta prancha
+      const wasCopy = activeCopyId;
+      activeCopyId = null; // garante leitura da marcação oficial ao clonar
+      try {
+        for (const t of pranchaTags) {
+          if (isValveTagCode(t.tag)) {
+            const vm = findValveStatusRecord(t.tag);
+            if (vm && !vm.deleted) {
+              const vKey = getValveMarkupKey(t.tag);
+              markups[vKey] = JSON.parse(JSON.stringify(vm));
+            }
+          } else {
+            const sp = findSpoolByTag(t.tag);
+            if (sp && sp.status && sp.status !== 'not-started') {
+              const k = getCopyTagKey(t.tag);
+              tagStatuses[k] = {
+                tag: String(t.tag).trim(),
+                status: sp.status,
+                statusDate: sp.statusDate || '',
+                installedDate: sp.installedDate || '',
+                receivedDate: sp.receivedDate || '',
+                notes: sp.notes || '',
+                updatedAt: sp.updatedAt || now
+              };
+            }
+          }
+        }
+        // Snapshot de todas as marcações 2D (tubos, regiões/cavaletes, pins)
+        const curMarkups = Object.values(markupsMap).filter(m => isMarkupOnActivePrancha(m));
+        for (const m of curMarkups) {
+          const cloneObj = JSON.parse(JSON.stringify(m));
+          const newMkId = 'cmk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+          cloneObj.id = newMkId;
+          cloneObj.pageNum = pranchaPageNum;
+          markups[newMkId] = cloneObj;
+        }
+      } finally {
+        activeCopyId = wasCopy;
+      }
+    }
+
+    const session = {
+      id,
+      name: finalName,
+      createdAt: now,
+      updatedAt: now,
+      sourceType: 'project',
+      dhId: activeDhId,
+      dhCode: getActiveDhCode(),
+      sheetMode: isSupportMode() ? 'suportes' : 'pranchas',
+      pranchaId: curPrancha.id,
+      pranchaCode: curPrancha.code || curPrancha.title || 'Prancha',
+      pranchaTitle: curPrancha.title || curPrancha.code || 'Prancha',
+      pranchaArea: curPrancha.area || '',
+      pranchaPavimento: curPrancha.pavimento || '',
+      chillerUnitId: chUnit ? chUnit.id : null,
+      pageNum: pranchaPageNum || 1,
+      pdfBlobId: null,
+      tagStatuses,
+      markups
+    };
+
+    copySessionsMap[id] = session;
+    saveCopiesLocal();
+    await openCopySession(id);
+    if (typeof toast === 'function') {
+      toast(cloneCurrent
+        ? `📋 Cópia "${finalName}" criada com a marcação atual! Pode editar livremente sem afetar o oficial.`
+        : `📋 Cópia em branco "${finalName}" pronta para marcar! O projeto oficial permanece intacto.`);
+    }
+    return session;
+  }
+
+  async function createUploadCopySession(file, { name = '', sheetMode = 'pranchas' } = {}) {
+    if (!file) return null;
+    setBusy(`Preparando cópia isolada de "${file.name}"…`);
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      const now = new Date().toISOString();
+      const id = 'copy_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+      const blobId = 'copypdf_' + id;
+      const baseCode = String(file.name || 'Projeto.pdf').replace(/\.pdf$/i, '').trim();
+      const finalName = String(name || '').trim() || `Cópia ${baseCode}`;
+
+      await saveCopyPdfToIdb({
+        id: blobId,
+        fileName: file.name,
+        arrayBuffer,
+        savedAt: now
+      });
+
+      const session = {
+        id,
+        name: finalName,
+        createdAt: now,
+        updatedAt: now,
+        sourceType: 'upload',
+        dhId: activeDhId,
+        dhCode: 'PDF Avulso',
+        sheetMode: sheetMode === 'suportes' ? 'suportes' : 'pranchas',
+        pranchaId: blobId,
+        pranchaCode: baseCode,
+        pranchaTitle: baseCode,
+        pranchaArea: sheetMode === 'suportes' ? 'Suportes (Cópia Avulsa)' : 'Tubulação / Válvulas (Cópia Avulsa)',
+        pranchaPavimento: 'Cópia',
+        chillerUnitId: null,
+        pageNum: 1,
+        pdfBlobId: blobId,
+        tagStatuses: {},
+        markups: {}
+      };
+
+      copySessionsMap[id] = session;
+      saveCopiesLocal();
+      setBusy('');
+      await openCopySession(id);
+      if (typeof toast === 'function') {
+        toast(`📄 PDF avulso "${finalName}" aberto em Modo Cópia! Nada foi enviado ao projeto oficial.`);
+      }
+      return session;
+    } catch (e) {
+      setBusy('');
+      console.error('ProjetosVistas: erro ao abrir PDF avulso em cópia', e);
+      if (typeof toast === 'function') toast('Não foi possível abrir este PDF em Modo Cópia.', true);
+      return null;
+    }
+  }
+
+  async function openCopySession(copyId) {
+    const copy = copySessionsMap[copyId];
+    if (!copy) return;
+
+    if (!isCopyMode()) {
+      copyReturnContext = {
+        dhId: activeDhId,
+        mode: activeMode,
+        pranchaId: activePranchaId,
+        chillerUnitId: activeChillerUnitId
+      };
+    }
+
+    activeCopyId = copy.id;
+    activeCopyDoc = null;
+
+    const targetMode = copy.sheetMode === 'suportes' ? 'suportes' : 'pranchas';
+    const modeChanged = activeMode !== targetMode;
+    activeMode = targetMode;
+
+    if (copy.sourceType === 'project') {
+      if (copy.dhId && copy.dhId !== activeDhId) {
+        activeDhId = copy.dhId;
+        await ensureManifest(activeDhId);
+        if ($('pvDhSelect')) $('pvDhSelect').value = activeDhId;
+      }
+      if (copy.chillerUnitId) {
+        activeChillerUnitId = copy.chillerUnitId;
+      }
+      if (modeChanged || !$('pvViewport')) {
+        renderShellBody(true);
+      }
+      const list = getActiveSheetList();
+      const targetPr = list.find(p => String(p.id) === String(copy.pranchaId))
+        || list.find(p => String(p.code) === String(copy.pranchaCode));
+      if (!targetPr) {
+        activeCopyId = null;
+        if (typeof toast === 'function') toast('A prancha original desta cópia não foi encontrada neste DH.', true);
+        renderCopyBanner();
+        return;
+      }
+      await loadPrancha(targetPr.id);
+      renderCopyBanner();
+      renderPranchaSidebarList();
+      return;
+    }
+
+    // PDF avulso salvo localmente no IndexedDB de cópias
+    const pdfRec = await loadCopyPdfFromIdb(copy.pdfBlobId);
+    if (!pdfRec || !pdfRec.arrayBuffer) {
+      activeCopyId = null;
+      if (typeof toast === 'function') toast('Arquivo PDF desta cópia avulsa não encontrado neste aparelho.', true);
+      renderCopyBanner();
+      return;
+    }
+
+    activeCopyDoc = {
+      id: copy.pdfBlobId,
+      code: copy.pranchaCode || copy.name,
+      title: copy.pranchaTitle || copy.name,
+      area: copy.pranchaArea || 'Cópia Avulsa',
+      pavimento: copy.pranchaPavimento || 'Cópia',
+      kind: targetMode === 'suportes' ? 'suporte' : 'prancha',
+      arrayBuffer: pdfRec.arrayBuffer,
+      isCopyStandalone: true
+    };
+
+    if (modeChanged || !$('pvViewport')) {
+      renderShellBody(true);
+    }
+    await loadPrancha(activeCopyDoc.id, null, { overrideDoc: activeCopyDoc, initialPage: copy.pageNum || 1 });
+    renderCopyBanner();
+    renderPranchaSidebarList();
+  }
+
+  async function exitCopyMode({ silent = false, skipReload = false } = {}) {
+    if (!isCopyMode()) return;
+    const wasUpload = Boolean(activeCopyDoc);
+    const ret = copyReturnContext;
+    activeCopyId = null;
+    activeCopyDoc = null;
+    copyReturnContext = null;
+
+    renderCopyBanner();
+    if (!silent && typeof toast === 'function') {
+      toast('✅ Saiu do Modo Cópia. Você voltou à marcação oficial (sua cópia ficou salva localmente).');
+    }
+
+    if (skipReload) return;
+
+    if (wasUpload && ret) {
+      activeDhId = ret.dhId || activeDhId;
+      activeMode = (ret.mode === 'suportes' || ret.mode === 'pranchas') ? ret.mode : 'pranchas';
+      if ($('pvDhSelect')) $('pvDhSelect').value = activeDhId;
+      await ensureManifest(activeDhId);
+      renderShellBody(true);
+      const list = getActiveSheetList();
+      if (list.length) {
+        const targetId = list.some(p => p.id === ret.pranchaId) ? ret.pranchaId : list[0].id;
+        await loadPrancha(targetId);
+      } else {
+        renderPranchaSidebarList();
+        renderEmptyPranchaState();
+      }
+      return;
+    }
+
+    renderPranchaSidebarList();
+    refreshSpoolVisuals();
+  }
+
+  function renameCopySession(copyId) {
+    const c = copySessionsMap[copyId];
+    if (!c) return;
+    const novo = prompt('Novo nome para esta cópia de marcação:', c.name || '');
+    if (novo === null) return;
+    const trimmed = novo.trim();
+    if (!trimmed) return;
+    c.name = trimmed;
+    c.updatedAt = new Date().toISOString();
+    saveCopiesLocal();
+    if (activeCopyId === copyId) renderCopyBanner();
+    const modal = $('pvCopyModal');
+    if (modal && !modal.hidden) openCopyModeModal();
+    if (typeof toast === 'function') toast(`Cópia renomeada para "${trimmed}".`);
+  }
+
+  async function deleteCopySession(copyId) {
+    const c = copySessionsMap[copyId];
+    if (!c) return;
+    if (!confirm(`Excluir a cópia "${c.name}"?\n\nIsso apaga apenas esta cópia local. A marcação oficial do projeto não é afetada.`)) return;
+    const wasActive = activeCopyId === copyId;
+    const blobId = c.pdfBlobId;
+    delete copySessionsMap[copyId];
+    saveCopiesLocal();
+    if (blobId) await deleteCopyPdfFromIdb(blobId);
+    if (wasActive) {
+      await exitCopyMode({ silent: true });
+    }
+    updateCopyBtnBadge();
+    const modal = $('pvCopyModal');
+    if (modal && !modal.hidden) openCopyModeModal();
+    if (typeof toast === 'function') toast(`Cópia "${c.name}" excluída.`);
+  }
+
+  async function duplicateCopySession(copyId) {
+    const src = copySessionsMap[copyId];
+    if (!src) return;
+    const now = new Date().toISOString();
+    const newId = 'copy_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    const clone = JSON.parse(JSON.stringify(src));
+    clone.id = newId;
+    clone.name = `${src.name} (cópia)`;
+    clone.createdAt = now;
+    clone.updatedAt = now;
+    if (src.sourceType === 'upload' && src.pdfBlobId) {
+      const pdfRec = await loadCopyPdfFromIdb(src.pdfBlobId);
+      if (pdfRec && pdfRec.arrayBuffer) {
+        const newBlobId = 'copypdf_' + newId;
+        await saveCopyPdfToIdb({
+          id: newBlobId,
+          fileName: pdfRec.fileName,
+          arrayBuffer: pdfRec.arrayBuffer.slice(0),
+          savedAt: now
+        });
+        clone.pdfBlobId = newBlobId;
+        clone.pranchaId = newBlobId;
+      }
+    }
+    copySessionsMap[newId] = clone;
+    saveCopiesLocal();
+    updateCopyBtnBadge();
+    openCopyModeModal();
+    if (typeof toast === 'function') toast(`Cópia duplicada: "${clone.name}".`);
+  }
+
+  function openCopyModeModal() {
+    let overlay = $('pvCopyModal');
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'pvCopyModal';
+      overlay.className = 'pv-pdfs-modal';
+      $('pvShell')?.appendChild(overlay);
+    }
+
+    const curPrancha = !activeCopyDoc ? getActiveSheetList().find(p => String(p.id) === String(activePranchaId)) : null;
+    const copies = Object.values(copySessionsMap || {}).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    const curSheetLabel = curPrancha ? `${getActiveDhCode()} · ${curPrancha.code}` : 'Nenhuma prancha aberta';
+
+    const rowsHtml = copies.length
+      ? copies.map(c => {
+        const counts = countCopyItems(c);
+        const isCurrent = activeCopyId === c.id;
+        const dtStr = c.updatedAt ? new Date(c.updatedAt).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : '';
+        const originBadge = c.sourceType === 'upload' ? '📄 PDF Avulso' : `${escHtml(c.dhCode || '')} · ${escHtml(c.pranchaCode || '')}`;
+        const kindBadge = c.sheetMode === 'suportes' ? '🔩 Suportes' : '📐 Tubos / Válvulas';
+        return `
+          <div class="pv-pdf-row ${isCurrent ? 'is-copy-current' : ''}" data-copy-id="${escHtml(c.id)}">
+            <div class="pv-pdf-info">
+              <strong>${isCurrent ? '🟢 ' : '📋 '}${escHtml(c.name)}</strong>
+              <small>${originBadge} · ${kindBadge} · ${counts.tags} TAG(s) · ${counts.markups} marcação(ões) · ${escHtml(dtStr)}</small>
+            </div>
+            <button type="button" class="pv-btn small primary" data-copy-open="${escHtml(c.id)}">${isCurrent ? 'Continuar' : 'Abrir'}</button>
+            <button type="button" class="pv-btn small" data-copy-ren="${escHtml(c.id)}" title="Renomear cópia">✏️</button>
+            <button type="button" class="pv-btn small" data-copy-dup="${escHtml(c.id)}" title="Duplicar cópia">📑</button>
+            <button type="button" class="pv-btn small" data-copy-del="${escHtml(c.id)}" style="color:#b91c1c;border-color:#fca5a5;" title="Excluir cópia">🗑️</button>
+          </div>
+        `;
+      }).join('')
+      : `<p class="pv-empty-note" style="padding:20px 8px;">Nenhuma cópia salva ainda. Crie uma cópia da prancha atual ou abra qualquer PDF avulso acima para marcar livremente!</p>`;
+
+    overlay.innerHTML = `
+      <div class="pv-pdfs-box pv-copy-modal-box">
+        <div class="pv-card-head" style="margin-bottom:12px;">
+          <div>
+            <h3 style="margin:0;font-size:15.5px;">📋 Modo Cópia / Rascunho Isolado</h3>
+            <small style="color:#64748b;">Use todas as ferramentas (tubos, suportes, válvulas, cavaletes, filtros e download PNG/PDF/Relatório) sem mexer na marcação oficial.</small>
+          </div>
+          <button type="button" class="pv-card-x" id="pvCopyModalClose" aria-label="Fechar">×</button>
+        </div>
+
+        <div class="pv-copy-create-panel">
+          <div class="pv-copy-name-row">
+            <label for="pvCopyNewName">Nome da nova cópia (opcional):</label>
+            <input type="text" id="pvCopyNewName" class="pv-copy-input" placeholder="Ex.: Estudo Avanço Semana 12, Envio Cliente, Revisão Campo..." />
+          </div>
+
+          <div class="pv-copy-cards">
+            <div class="pv-copy-card">
+              <div class="pv-copy-card-title">✨ Nova Cópia em Branco</div>
+              <p>Abre uma cópia limpa de <b>${escHtml(curSheetLabel)}</b> sem nenhuma pintura atual.</p>
+              <button type="button" class="pv-btn primary" id="pvCopyStartBlank" ${!curPrancha ? 'disabled' : ''}>Criar em Branco</button>
+            </div>
+
+            <div class="pv-copy-card">
+              <div class="pv-copy-card-title">📋 Clonar Marcação Atual</div>
+              <p>Copia a pintura atual (TAGs, tubos, válvulas e cavaletes) de <b>${escHtml(curSheetLabel)}</b> para editar por cima.</p>
+              <button type="button" class="pv-btn primary" id="pvCopyStartClone" ${!curPrancha ? 'disabled' : ''}>Clonar Atual</button>
+            </div>
+
+            <div class="pv-copy-card">
+              <div class="pv-copy-card-title">📄 Qualquer PDF Avulso</div>
+              <p>Carregue qualquer PDF do computador/celular só para marcar e baixar — sem adicionar ao projeto oficial.</p>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:auto;">
+                <select id="pvCopyUploadMode" class="pv-pdf-kind-sel" title="Tipo de detecção de TAGs para este PDF">
+                  <option value="pranchas">📐 Tubos / Válvulas</option>
+                  <option value="suportes">🔩 Suportes</option>
+                </select>
+                <button type="button" class="pv-btn primary" id="pvCopyPickPdf">Escolher PDF…</button>
+                <input type="file" id="pvCopyPdfInput" accept=".pdf" hidden />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="pv-copy-list-head">
+          <strong>📂 Minhas Cópias Salvas neste Aparelho (${copies.length})</strong>
+          ${isCopyMode() ? `<button type="button" class="pv-btn small" id="pvCopyModalExitBtn" style="color:#b45309;border-color:#fcd34d;">✕ Sair da Cópia Atual</button>` : ''}
+        </div>
+        <div class="pv-pdfs-list">${rowsHtml}</div>
+      </div>
+    `;
+    overlay.hidden = false;
+
+    const closeModal = () => { overlay.hidden = true; };
+    if ($('pvCopyModalClose')) $('pvCopyModalClose').onclick = closeModal;
+    overlay.onclick = e => { if (e.target === overlay) closeModal(); };
+
+    const getNameVal = () => String($('pvCopyNewName')?.value || '').trim();
+
+    if ($('pvCopyStartBlank')) {
+      $('pvCopyStartBlank').onclick = async () => {
+        const nm = getNameVal();
+        closeModal();
+        await createProjectCopySession({ name: nm, cloneCurrent: false });
+      };
+    }
+    if ($('pvCopyStartClone')) {
+      $('pvCopyStartClone').onclick = async () => {
+        const nm = getNameVal();
+        closeModal();
+        await createProjectCopySession({ name: nm, cloneCurrent: true });
+      };
+    }
+    if ($('pvCopyPickPdf')) {
+      $('pvCopyPickPdf').onclick = () => $('pvCopyPdfInput')?.click();
+    }
+    if ($('pvCopyPdfInput')) {
+      $('pvCopyPdfInput').onchange = async e => {
+        const f = e.target.files?.[0];
+        const nm = getNameVal();
+        const sm = $('pvCopyUploadMode')?.value || 'pranchas';
+        e.target.value = '';
+        if (f) {
+          closeModal();
+          await createUploadCopySession(f, { name: nm, sheetMode: sm });
+        }
+      };
+    }
+    if ($('pvCopyModalExitBtn')) {
+      $('pvCopyModalExitBtn').onclick = async () => {
+        closeModal();
+        await exitCopyMode();
+      };
+    }
+
+    overlay.querySelectorAll('[data-copy-open]').forEach(btn => {
+      btn.onclick = async () => {
+        const cid = btn.dataset.copyOpen;
+        closeModal();
+        await openCopySession(cid);
+      };
+    });
+    overlay.querySelectorAll('[data-copy-ren]').forEach(btn => {
+      btn.onclick = () => renameCopySession(btn.dataset.copyRen);
+    });
+    overlay.querySelectorAll('[data-copy-dup]').forEach(btn => {
+      btn.onclick = () => duplicateCopySession(btn.dataset.copyDup);
+    });
+    overlay.querySelectorAll('[data-copy-del]').forEach(btn => {
+      btn.onclick = () => deleteCopySession(btn.dataset.copyDel);
     });
   }
 
@@ -821,6 +1595,7 @@
   }
 
   loadMarkupsLocal();
+  loadCopiesLocal();
   loadChillerConfigLocal();
   window.addEventListener('online', () => {
     if (hasPendingMarkupsSync()) syncMarkupsNow();
@@ -1321,6 +2096,9 @@
             existing.storageBucket = rd.storageBucket || CUSTOM_PDFS_BUCKET;
           }
           if (remoteTime > localTime) {
+            const prevPages = existing.pages || 0;
+            const prevStoragePath = existing.storagePath || '';
+            const prevRev = existing.rev || '';
             existing.code = rd.code || existing.code;
             existing.kind = rd.kind || existing.kind;
             existing.area = rd.area || existing.area;
@@ -1331,13 +2109,14 @@
             existing.pages = rd.pages || existing.pages;
             existing.dhId = rd.dhId || existing.dhId;
             existing.dhCode = rd.dhCode || existing.dhCode;
-            if (rd.storagePath && rd.storagePath !== existing.storagePath) {
+            if (rd.storagePath && (rd.storagePath !== prevStoragePath || (rd.pages && rd.pages !== prevPages) || (rd.rev && rd.rev !== prevRev))) {
               existing.storagePath = rd.storagePath;
               existing.storageBucket = rd.storageBucket || CUSTOM_PDFS_BUCKET;
               existing.arrayBuffer = null;
             }
             existing.updatedAt = rd.updatedAt;
             await saveCustomDocToIdb(existing);
+            clearSpoolCadernoCaches();
             updated++;
           }
         } else {
@@ -1752,7 +2531,8 @@
   }
 
   function getActivePranchaMarkups() {
-    return Object.values(markupsMap).filter(m => isMarkupOnActivePrancha(m));
+    const store = getActiveMarkupsStore();
+    return Object.values(store || {}).filter(m => isMarkupOnActivePrancha(m));
   }
 
   function getMarkupVisualStatusKey(m) {
@@ -2053,13 +2833,33 @@
         number: vm.tag || String(tag).trim(),
         dh: typeof normalizeDh === 'function' ? normalizeDh(dhCode) : dhCode,
         area: 'valvulas',
-        sectorName: 'Planta Executiva (Válvulas)',
+        sectorName: isCopyMode() ? 'Cópia Isolada (Válvulas)' : 'Planta Executiva (Válvulas)',
         status: vm.status || 'not-started',
         installedDate: vm.installedDate || '',
         receivedDate: vm.receivedDate || '',
         statusDate: vm.statusDate || '',
         updatedAt: vm.updatedAt || '',
-        isValveVisualOnly: true
+        isValveVisualOnly: true,
+        isCopyOnly: isCopyMode()
+      };
+    }
+    if (isCopyMode()) {
+      const rec = findCopyTagRecord(tag);
+      if (!rec) return null;
+      const copy = getActiveCopy();
+      return {
+        id: 'copy_tag_' + getCopyTagKey(tag),
+        number: rec.tag || String(tag).trim(),
+        dh: copy?.dhCode || dhCode,
+        area: copy?.pranchaArea || 'Cópia Isolada',
+        sectorName: `Cópia: ${copy?.name || 'Rascunho'}`,
+        status: rec.status || 'not-started',
+        installedDate: rec.installedDate || '',
+        receivedDate: rec.receivedDate || '',
+        statusDate: rec.statusDate || '',
+        updatedAt: rec.updatedAt || '',
+        notes: rec.notes || '',
+        isCopyOnly: true
       };
     }
     const effectiveTag = opts?.raw ? String(tag || '').trim() : resolveScopedTag(tag, opts?.unitId);
@@ -2159,8 +2959,23 @@
     // 1) Busca exata O(1) (ex.: "1705 #1", "8004 #1-CH-4-4.6-1", "SP-1205", "0305", "ST-0138 #12")
     const exact = lookupByIndexKey(isChillerScoped ? idx.byNormAll : idx.byNormNonChiller, norm);
     const exactBest = exact.length ? pickBest(exact) : null;
-    // Em modo Suportes ou busca estrita, cada ocorrência numerada é independente.
-    if (isAnySupportMode() || opts?.exactOnly) {
+    // Em modo Suportes, cada ocorrência numerada (#1, #2...) é independente, mas faz ponte segura
+    // entre "ST-XXXX" (sem #1) e "ST-XXXX #1" para evitar duplicatas entre prancha e caderno.
+    if (isAnySupportMode()) {
+      if (exactBest) return exactBest;
+      const supInstMatch = String(effectiveTag || '').trim().match(/^(.+?)\s*#(\d+)$/);
+      if (supInstMatch && parseInt(supInstMatch[2], 10) === 1) {
+        const bareNorm = normalizeTag(supInstMatch[1]);
+        const bareHits = bareNorm ? lookupByIndexKey(idx.byNormNonChiller, bareNorm) : [];
+        if (bareHits.length) return pickBest(bareHits);
+      } else if (!supInstMatch) {
+        const firstNorm = normalizeTag(`${effectiveTag} #1`);
+        const firstHits = firstNorm ? lookupByIndexKey(idx.byNormNonChiller, firstNorm) : [];
+        if (firstHits.length) return pickBest(firstHits);
+      }
+      return null;
+    }
+    if (opts?.exactOnly) {
       return exactBest;
     }
     // Se já existe registro exato para esta TAG (incluindo ocorrências "#1", "#2" ou Chiller),
@@ -2434,6 +3249,10 @@
   }
 
   function applyStatusToTag(tag, newStatus, areaName = '') {
+    if (isCopyMode()) {
+      applyCopyTagStatus(tag, newStatus);
+      return;
+    }
     // Válvulas (VBO/VEF/...) são marcadas apenas visualmente na prancha e sincronizadas via prancha_markups_v1,
     // sem entrar na Lista de Spools nem no Mapa por Setor.
     if (!isAnySupportMode() && isValveTagCode(tag)) {
@@ -2701,6 +3520,10 @@
     spoolInfoCache.clear();
     spoolCadernoIndexedKeys.clear();
     spoolLookupInFlight.clear();
+    supportInfoCache.clear();
+    supportCadernoIndexedKeys.clear();
+    supportLookupInFlight.clear();
+    cadernoTagIndexCache.clear();
   }
 
   function findCadernoForTag(tag) {
@@ -2802,7 +3625,9 @@
       const buf = await downloadCustomPdfFromCloud(docObj);
       if (buf) {
         docObj.arrayBuffer = buf;
-        await saveCustomDocToIdb(docObj);
+        const orig = customDocs.find(d => String(d.id) === String(docObj.id));
+        if (orig && orig !== docObj) orig.arrayBuffer = buf;
+        await saveCustomDocToIdb(orig || docObj);
       }
     }
     if (docObj.arrayBuffer) {
@@ -3114,9 +3939,9 @@
   }
 
   /* ================= Motor de Prancha Vetorial + Hotspots de TAG ================= */
-  async function loadPrancha(pranchaId, autoFocusTag = null) {
+  async function loadPrancha(pranchaId, autoFocusTag = null, opts = null) {
     const list = getActiveSheetList();
-    const prancha = list.find(p => p.id === pranchaId) || list[0];
+    const prancha = opts?.overrideDoc || list.find(p => p.id === pranchaId) || list[0];
     if (!prancha) {
       renderEmptyPranchaState();
       return;
@@ -3149,10 +3974,10 @@
 
       pranchaPdfDoc = doc;
       pranchaNumPages = doc.numPages;
-      pranchaPageNum = 1;
+      pranchaPageNum = Math.max(1, Math.min(pranchaNumPages, opts?.initialPage || 1));
 
       // Se um PDF de suporte enviado tem mais de 1 página, ele é um Caderno de Suportes -> move automaticamente para 📋 Cadernos Suportes!
-      if (isSupportMode() && pranchaNumPages > 1 && String(prancha.id || '').startsWith('custom-')) {
+      if (!isCopyMode() && isSupportMode() && pranchaNumPages > 1 && String(prancha.id || '').startsWith('custom-')) {
         prancha.kind = 'caderno-suporte';
         prancha.pages = pranchaNumPages;
         prancha.area = 'Caderno de Suportes';
@@ -3806,7 +4631,7 @@
     }
 
     // Restaura TAGs marcadas manualmente nesta prancha (útil para PDFs com texto 100% vetorizado/SHX sem anotações)
-    Object.values(markupsMap || {}).forEach(m => {
+    Object.values(getActiveMarkupsStore() || {}).forEach(m => {
       if (!isMarkupOnActivePrancha(m) || m.kind !== 'tag-pin' || !m.tag) return;
       pranchaTags.push({
         tag: m.tag,
@@ -3823,7 +4648,7 @@
 
   function buildPranchaTagStockMap() {
     const stockMap = new Map();
-    if (isAnySupportMode() || typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return stockMap;
+    if (isCopyMode() || isAnySupportMode() || typeof spoolDb === 'undefined' || !Array.isArray(spoolDb)) return stockMap;
 
     try {
       const dhCode = typeof getActiveDhCode === 'function' ? getActiveDhCode() : '';
@@ -4499,7 +5324,7 @@
   function getCadernoPreviewKey(cad) {
     if (!cad) return '';
     const revOv = revOverrides.get(String(cad.id || ''));
-    return `${cad.id || ''}::${revOv?.updatedAt || cad.file || cad.code || ''}`;
+    return `${cad.id || ''}::${revOv?.updatedAt || cad.updatedAt || cad.file || cad.code || ''}::${revOv?.pages || cad.pages || 0}`;
   }
 
   function supportCodeLooseKey(raw) {
@@ -5526,7 +6351,12 @@
         : `<button type="button" class="pv-btn" id="pvRegisterTag">➕ Cadastrar no Controle</button>`}
       </div>
     `;
+    const prevKey = card.dataset.activeKey || '';
+    const nextKey = `tag:${tag}`;
+    const shouldResetScroll = card.hidden || prevKey !== nextKey;
+    card.dataset.activeKey = nextKey;
     card.hidden = false;
+    if (shouldResetScroll) card.scrollTop = 0;
 
     const drawingBox = $('pvTagDrawingBox');
     let initialDrawingRendered = false;
@@ -5593,7 +6423,7 @@
             let changed = false;
             if (!sp.diameter && info.diameter) { sp.diameter = info.diameter; changed = true; }
             if (!sp.lengthMeters && info.lengthMeters) { sp.lengthMeters = info.lengthMeters; changed = true; }
-            if (changed && typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') {
+            if (changed && !isCopyMode() && typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') {
               spoolSaveAll(spoolDb);
             }
           }
@@ -5633,11 +6463,15 @@
     });
     const quickRecBtn = $('pvQuickReceiveTagBtn');
     if (quickRecBtn) {
-      quickRecBtn.onclick = () => {
-        if (typeof spoolOpenQuickReceiveModal === 'function') {
-          spoolOpenQuickReceiveModal(baseTagStr);
-        }
-      };
+      if (isCopyMode()) {
+        quickRecBtn.hidden = true;
+      } else {
+        quickRecBtn.onclick = () => {
+          if (typeof spoolOpenQuickReceiveModal === 'function') {
+            spoolOpenQuickReceiveModal(baseTagStr);
+          }
+        };
+      }
     }
     const openCadBtn = $('pvOpenCadernoForTag');
     if (openCadBtn && (caderno || hasSupportCadernos || hasSpoolCadernos)) {
@@ -5646,6 +6480,26 @@
     const openModalBtn = $('pvOpenSpoolModal');
     if (openModalBtn && sp) {
       openModalBtn.onclick = () => {
+        if (isCopyMode()) {
+          const copy = getActiveCopy();
+          const key = getCopyTagKey(tag);
+          const curNotes = sp.notes || '';
+          const newNotes = prompt(`Observação na CÓPIA para TAG ${tag}:`, curNotes);
+          if (newNotes === null) return;
+          if (copy) {
+            if (!copy.tagStatuses) copy.tagStatuses = {};
+            if (!copy.tagStatuses[key]) {
+              copy.tagStatuses[key] = { tag: String(tag).trim(), status: sp.status || 'not-started', updatedAt: new Date().toISOString() };
+            }
+            copy.tagStatuses[key].notes = newNotes.trim();
+            copy.tagStatuses[key].updatedAt = new Date().toISOString();
+            copy.updatedAt = new Date().toISOString();
+            saveCopiesLocal();
+          }
+          showTagInspectorCard(tag, areaName);
+          if (typeof toast === 'function') toast(`Observação da TAG ${tag} salva na cópia!`);
+          return;
+        }
         if (isSup) {
           const curNotes = sp.notes || '';
           const newNotes = prompt(`Observação / Ficha do Suporte ${tag} (${dhCode}):`, curNotes);
@@ -6462,11 +7316,12 @@
       el.addEventListener('click', e => {
         e.stopPropagation();
         const id = el.dataset.mkId;
-        const m = markupsMap[id] || Array.from(autoTracedByTag.values()).find(x => x.id === id);
+        const store = getActiveMarkupsStore();
+        const m = store[id] || Array.from(autoTracedByTag.values()).find(x => x.id === id);
         if (!m) return;
         if (pranchaTool === 'mark') {
           if (m.linkedTag) {
-            const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+            const curPrancha = getCurrentPranchaObj();
             applyStatusToTag(m.linkedTag, pranchaMarkStatus, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
           } else {
             updateMarkupStatus(id, pranchaMarkStatus);
@@ -6474,7 +7329,7 @@
           return;
         }
         if (m.isAutoTraced && m.linkedTag) {
-          const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+          const curPrancha = getCurrentPranchaObj();
           onPranchaTagClick(m.linkedTag, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
           return;
         }
@@ -6485,7 +7340,7 @@
       });
       el.addEventListener('contextmenu', e => {
         const id = el.dataset.mkId;
-        if (!markupsMap[id]) return;
+        if (!getActiveMarkupsStore()[id]) return;
         e.preventDefault();
         e.stopPropagation();
         deleteMarkupById(id);
@@ -6495,11 +7350,12 @@
   }
 
   function deleteMarkupById(id) {
-    const m = markupsMap[id];
+    const store = getActiveMarkupsStore();
+    const m = store[id];
     if (!m || m.deleted) return;
     m.deleted = true;
     m.updatedAt = new Date().toISOString();
-    scheduleMarkupsSync();
+    persistActiveMarkups();
     if (pranchaSelectedMarkupId === id) {
       pranchaSelectedMarkupId = null;
       if ($('pvTagCard')) $('pvTagCard').hidden = true;
@@ -6507,6 +7363,7 @@
     const pop = $('pvMarkupPopover');
     if (pop) pop.hidden = true;
     renderPranchaMarkups();
+    if (isCopyMode()) renderCopyBanner();
     setStatusMsg(`Marcação "${m.label || (m.kind === 'region' ? 'Cavalete' : 'Tubo')}" cancelada.`);
   }
 
@@ -6514,7 +7371,8 @@
     const pop = $('pvMarkupPopover');
     const vp = $('pvViewport');
     if (!pop || !vp) return;
-    const m = pranchaSelectedMarkupId ? markupsMap[pranchaSelectedMarkupId] : null;
+    const store = getActiveMarkupsStore();
+    const m = pranchaSelectedMarkupId ? store[pranchaSelectedMarkupId] : null;
     if (!m || !isMarkupOnActivePrancha(m)) {
       pop.hidden = true;
       return;
@@ -6557,7 +7415,8 @@
   }
 
   function updateMarkupStatus(id, newStatus) {
-    const m = markupsMap[id];
+    const store = getActiveMarkupsStore();
+    const m = store[id];
     if (!m) return;
     const isPrev = newStatus === 'installed-prev';
     const isToday = newStatus === 'installed-today';
@@ -6566,14 +7425,15 @@
     const dbStatus = (isPrev || isToday) ? 'installed' : ((isTodayRec || isPrevRec) ? 'received' : newStatus);
     const targetDate = (isPrev || isPrevRec) ? yesterdayLocalStr() : todayLocalStr();
     if (m.linkedTag) {
-      const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+      const curPrancha = getCurrentPranchaObj();
       applyStatusToTag(m.linkedTag, newStatus, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
     }
     m.status = dbStatus;
     m.statusDate = targetDate;
     m.updatedAt = new Date().toISOString();
-    scheduleMarkupsSync();
+    persistActiveMarkups();
     renderPranchaMarkups();
+    if (isCopyMode()) renderCopyBanner();
     const stKey = getMarkupVisualStatusKey(m);
     const st = STATUS_META[stKey] || STATUS_META['not-started'];
     setStatusMsg(`${m.label || (m.kind === 'region' ? 'Cavalete' : 'Tubo')} marcado como ${st.icon} ${st.label}.`);
@@ -6613,7 +7473,12 @@
         <button type="button" class="pv-btn" id="pvMkDelete" style="color:#b91c1c;border-color:#fca5a5;">🗑️ Apagar</button>
       </div>
     `;
+    const prevKey = card.dataset.activeKey || '';
+    const nextKey = `mk:${m.id}`;
+    const shouldResetScroll = card.hidden || prevKey !== nextKey;
+    card.dataset.activeKey = nextKey;
     card.hidden = false;
+    if (shouldResetScroll) card.scrollTop = 0;
 
     $('pvTagCardClose').onclick = () => {
       card.hidden = true;
@@ -6634,7 +7499,7 @@
         m.label = trimmed;
       }
       m.updatedAt = new Date().toISOString();
-      scheduleMarkupsSync();
+      persistActiveMarkups();
       renderPranchaMarkups();
       showMarkupInspectorCard(m);
     };
@@ -6642,7 +7507,8 @@
   }
 
   function undoLastMarkup() {
-    const list = Object.values(markupsMap)
+    const store = getActiveMarkupsStore();
+    const list = Object.values(store || {})
       .filter(m => isMarkupOnActivePrancha(m))
       .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     if (!list.length) {
@@ -6653,29 +7519,43 @@
     const last = list[0];
     last.deleted = true;
     last.updatedAt = new Date().toISOString();
-    scheduleMarkupsSync();
+    persistActiveMarkups();
     if (pranchaSelectedMarkupId === last.id) {
       pranchaSelectedMarkupId = null;
       if ($('pvTagCard')) $('pvTagCard').hidden = true;
     }
     renderPranchaMarkups();
+    if (isCopyMode()) renderCopyBanner();
     setStatusMsg(`Desfeito: ${last.label || 'última marcação'} (${list.length - 1} restante(s)).`);
   }
 
   function clearAllPranchaMarkups() {
     const list = getActivePranchaMarkups();
-    if (!list.length) {
+    const copy = getActiveCopy();
+    const copyTagCount = copy ? Object.values(copy.tagStatuses || {}).filter(t => t && t.status && t.status !== 'not-started').length : 0;
+    if (!list.length && !copyTagCount) {
       if (typeof toast === 'function') toast('Não há marcações nesta prancha para limpar.', true);
       return;
     }
-    if (!confirm(`Limpar todas as ${list.length} marcações de tubos/cavaletes desta prancha? (As TAGs no controle de spools não são apagadas.)`)) return;
+    const msg = copy
+      ? `Limpar todas as ${list.length} marcações e ${copyTagCount} TAG(s) pintadas desta CÓPIA? (O projeto oficial não é afetado.)`
+      : `Limpar todas as ${list.length} marcações de tubos/cavaletes desta prancha? (As TAGs no controle de spools não são apagadas.)`;
+    if (!confirm(msg)) return;
     const now = new Date().toISOString();
     list.forEach(m => { m.deleted = true; m.updatedAt = now; });
+    if (copy) {
+      copy.tagStatuses = {};
+    }
     pranchaSelectedMarkupId = null;
     if ($('pvTagCard')) $('pvTagCard').hidden = true;
-    scheduleMarkupsSync();
+    persistActiveMarkups();
     renderPranchaMarkups();
-    setStatusMsg(`Todas as ${list.length} marcações desta prancha foram limpas.`);
+    if (copy) {
+      renderPranchaHotspots();
+      renderPranchaTagsPanel();
+      renderCopyBanner();
+    }
+    setStatusMsg(copy ? 'Todas as marcações desta cópia foram limpas.' : `Todas as ${list.length} marcações desta prancha foram limpas.`);
   }
 
   function snapPipePoint(prevPt, rawPt, shiftKey) {
@@ -6703,7 +7583,7 @@
 
     const id = 'mk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
     const now = new Date().toISOString();
-    const curPrancha = getPranchasList().find(p => p.id === activePranchaId);
+    const curPrancha = getCurrentPranchaObj();
 
     // Mede automaticamente a espessura real do tubo no início ou meio do primeiro trecho
     let autoThickness = pranchaPipeThickness;
@@ -6723,9 +7603,11 @@
     const midPt = cleanPts[Math.floor(cleanPts.length / 2)];
     const nearTagRaw = pranchaSelectedTag || detectNearbySpoolTag(midPt[0], midPt[1]);
     const nearTag = nearTagRaw ? resolveScopedTag(nearTagRaw) : null;
-    markupsMap[id] = {
+    const store = getActiveMarkupsStore();
+    store[id] = {
       id,
       pranchaKey: getActivePranchaKey(),
+      pageNum: pranchaPageNum,
       kind: 'pipe',
       points: cleanPts,
       thickness: autoThickness,
@@ -6741,8 +7623,9 @@
     setStatusMsg(nearTag
       ? `Tubo pintado (${cleanPts.length - 1} trecho(s)) e vinculado à TAG ${nearTag} (${stLabel}).`
       : `Encaminhamento pintado (${cleanPts.length - 1} trecho(s) · ${stLabel}).`);
-    scheduleMarkupsSync();
+    persistActiveMarkups();
     renderPranchaMarkups();
+    if (isCopyMode()) renderCopyBanner();
   }
 
   function bindViewportPanZoom() {
@@ -6997,14 +7880,15 @@
             const pts = [draftShape.points[0], [draftShape.curX, draftShape.curY]];
             draftShape = null;
             commitDraftPipe(pts);
-          } else if (draftShape.hitMkId && markupsMap[draftShape.hitMkId]) {
+          } else if (draftShape.hitMkId && getActiveMarkupsStore()[draftShape.hitMkId]) {
             // Clique simples em cima de uma marcação existente -> abre botão Cancelar marcação
+            const store = getActiveMarkupsStore();
             const mkId = draftShape.hitMkId;
             draftShape = null;
             pranchaSelectedMarkupId = mkId;
-            pranchaSelectedTag = markupsMap[mkId].linkedTag || null;
+            pranchaSelectedTag = store[mkId].linkedTag || null;
             renderPranchaMarkups();
-            showMarkupInspectorCard(markupsMap[mkId]);
+            showMarkupInspectorCard(store[mkId]);
           } else {
             // Clique simples em tubo -> ativa modo polilinha com curvas!
             draftShape.isDrag = false;
@@ -7021,12 +7905,13 @@
       if (draftShape && draftShape.kind === 'region') {
         const s = draftShape;
         draftShape = null;
+        const store = getActiveMarkupsStore();
         const dx = Math.abs(s.x2 - s.x1), dy = Math.abs(s.y2 - s.y1);
-        if (Math.hypot(dx, dy) <= 0.0004 && s.hitMkId && markupsMap[s.hitMkId]) {
+        if (Math.hypot(dx, dy) <= 0.0004 && s.hitMkId && store[s.hitMkId]) {
           pranchaSelectedMarkupId = s.hitMkId;
-          pranchaSelectedTag = markupsMap[s.hitMkId].linkedTag || null;
+          pranchaSelectedTag = store[s.hitMkId].linkedTag || null;
           renderPranchaMarkups();
-          showMarkupInspectorCard(markupsMap[s.hitMkId]);
+          showMarkupInspectorCard(store[s.hitMkId]);
         } else if (Math.hypot(dx, dy) > 0.0004) {
           const id = 'mk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
           const now = new Date().toISOString();
@@ -7040,9 +7925,10 @@
 
           const rx = Math.min(s.x1, s.x2), ry = Math.min(s.y1, s.y2);
           const eqLabel = detectNearbyEquipmentLabel(rx, ry, dx, dy) || 'Cavalete / Equipamento';
-          markupsMap[id] = {
+          store[id] = {
             id,
             pranchaKey: getActivePranchaKey(),
+            pageNum: pranchaPageNum,
             kind: 'region',
             rect: [rx, ry, dx, dy],
             linkedTag: '',
@@ -7052,7 +7938,8 @@
             updatedAt: now
           };
           setStatusMsg(`Cavalete "${eqLabel}" marcado (${stLabel}).`);
-          scheduleMarkupsSync();
+          persistActiveMarkups();
+          if (isCopyMode()) renderCopyBanner();
         }
         renderPranchaMarkups();
       }
@@ -7061,15 +7948,17 @@
       if (e && e.type === 'pointerup' && pranchaTool === 'pan' && pranchaMarkMode && !dragMoved && !startedOnInteractive && pranchaTags.length === 0) {
         const pt = clientToPranchaPct(e.clientX, e.clientY);
         if (pt) {
-          const curPr = getPranchasList().find(p => p.id === activePranchaId);
+          const curPr = getCurrentPranchaObj();
           const areaName = curPr ? `${curPr.pavimento} · ${curPr.area}` : '';
           const rawTag = prompt('Esta prancha não tem texto selecionável.\nDigite o número da TAG nesta posição (ex.: 8025, 8135):', '');
           const cleanTag = String(rawTag || '').trim().toUpperCase();
           if (cleanTag) {
             const pinId = 'pin_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-            markupsMap[pinId] = {
+            const store = getActiveMarkupsStore();
+            store[pinId] = {
               id: pinId,
               pranchaKey: getActivePranchaKey(),
+              pageNum: pranchaPageNum,
               kind: 'tag-pin',
               tag: cleanTag,
               xPct: pt.xPct,
@@ -7078,7 +7967,7 @@
               hPct: 0.014,
               updatedAt: new Date().toISOString()
             };
-            scheduleMarkupsSync();
+            persistActiveMarkups();
             pranchaTags.push({
               tag: cleanTag,
               baseTag: cleanTag,
@@ -7132,28 +8021,36 @@
     const el = $('pvPranchaSelect');
     const list = getActiveSheetList();
     const icon = isSupportMode() ? '🔩' : '📐';
+    const inCopy = isCopyMode();
     if (el) {
-      el.innerHTML = list.map(p => {
+      let optsHtml = list.map(p => {
         const suffix = (!p.customRenamed && p.area) ? ` — ${escHtml(p.area)}` : '';
         return `<option value="${escHtml(p.id)}" ${p.id === activePranchaId ? 'selected' : ''}>${icon} [${escHtml(p.pavimento)}] ${escHtml(p.code)}${suffix}</option>`;
       }).join('');
+      if (inCopy && activeCopyDoc) {
+        optsHtml = `<option value="${escHtml(activeCopyDoc.id)}" selected>📋 [Cópia Avulsa] ${escHtml(activeCopyDoc.code)}</option>` + optsHtml;
+      }
+      el.innerHTML = optsHtml;
     }
-    const hasDoc = Boolean(activePranchaId && list.some(p => p.id === activePranchaId));
+    const hasDoc = Boolean(activePranchaId && (activeCopyDoc || list.some(p => p.id === activePranchaId)));
     const renBtn = $('pvBtnRenamePrancha');
-    if (renBtn) renBtn.hidden = !hasDoc;
+    if (renBtn) renBtn.hidden = !hasDoc || inCopy;
     const prtBtn = $('pvBtnPrintPrancha');
-    if (prtBtn) prtBtn.hidden = !hasDoc;
+    if (prtBtn) prtBtn.hidden = !hasDoc || Boolean(activeCopyDoc);
     const dlBtn = $('pvBtnDownloadPrancha');
-    if (dlBtn) dlBtn.hidden = !hasDoc;
+    if (dlBtn) dlBtn.hidden = !hasDoc || Boolean(activeCopyDoc);
     const repBtn = $('pvBtnReplaceRev');
-    if (repBtn) repBtn.hidden = !hasDoc;
+    if (repBtn) repBtn.hidden = !hasDoc || inCopy;
     const delBtn = $('pvBtnDelPrancha');
-    if (delBtn) delBtn.hidden = !hasDoc;
+    if (delBtn) delBtn.hidden = !hasDoc || inCopy;
+    const chBtn = $('pvBtnChillers');
+    if (chBtn) chBtn.hidden = isSupportMode() || inCopy;
     const mvBtn = $('pvBtnMoveCat');
     if (mvBtn) {
-      mvBtn.hidden = !hasDoc;
+      mvBtn.hidden = !hasDoc || inCopy;
       mvBtn.textContent = isSupportMode() ? '📐 Mover p/ Pranchas' : '🔩 Mover p/ Suportes';
     }
+    updateCopyBtnBadge();
   }
 
   function renderVistasBar(prancha) {
@@ -8147,6 +9044,66 @@
     }) || null;
   }
 
+  async function countDedupSupportTagsOnPage(page) {
+    const vp = page.getViewport({ scale: 1 });
+    const tc = await page.getTextContent();
+    const seenPositions = [];
+    const countByCode = new Map();
+    const isSamePos = (p, x, y, w, h) => {
+      const dx = Math.abs(p.xPct - x);
+      const dy = Math.abs(p.yPct - y);
+      if (Math.hypot(dx, dy) < 0.0022) return true;
+      return dx < ((p.wPct || 0.006) + (w || 0.006)) * 0.42
+        && dy < ((p.hPct || 0.004) + (h || 0.004)) * 0.42;
+    };
+    const pushItem = (raw, xPct, yPct, wPct, hPct, isVertical) => {
+      const matches = String(raw || '').match(SUPPORT_TAG_RE);
+      if (!matches || !matches.length) return;
+      matches.forEach((m, idx) => {
+        const code = normalizeSupportCode(m);
+        if (!code) return;
+        const segW = isVertical ? wPct : (wPct / Math.max(1, matches.length));
+        const segH = isVertical ? (hPct / Math.max(1, matches.length)) : hPct;
+        const tokXPct = (!isVertical && matches.length > 1) ? Math.min(0.99, xPct - wPct * 0.5 + segW * (idx + 0.5)) : xPct;
+        const tokYPct = (isVertical && matches.length > 1) ? Math.min(0.99, yPct - hPct * 0.5 + segH * (idx + 0.5)) : yPct;
+        if (seenPositions.some(p => p.baseTag === code && isSamePos(p, tokXPct, tokYPct, segW, segH))) return;
+        seenPositions.push({ baseTag: code, xPct: tokXPct, yPct: tokYPct, wPct: Math.max(0.004, segW), hPct: Math.max(0.004, segH) });
+        countByCode.set(code, (countByCode.get(code) || 0) + 1);
+      });
+    };
+
+    for (const it of (tc.items || [])) {
+      const raw = (it.str || '').trim();
+      if (!raw || !it.transform) continue;
+      const tr = pdfjsLib.Util.transform(vp.transform, it.transform);
+      const scaleX = Math.hypot(tr[0], tr[1]) || 10;
+      const scaleY = Math.hypot(tr[2], tr[3]) || 10;
+      const fontH = Math.max(scaleX, scaleY, 6);
+      const isVertical = Math.abs(tr[1]) > Math.abs(tr[0]) * 1.4;
+      const wPx = isVertical ? Math.max(fontH, 10) : Math.max(Math.abs((it.width || 0) * vp.scale), fontH * raw.length * 0.48, 12);
+      const hPx = isVertical ? Math.max(Math.abs((it.width || 0) * vp.scale), fontH * raw.length * 0.48, 12) : Math.max(fontH, 10);
+      const xPct = Math.min(0.995, Math.max(0.005, (isVertical ? tr[4] : (tr[4] + wPx * 0.5)) / vp.width));
+      const yPct = Math.min(0.995, Math.max(0.005, (isVertical ? (tr[5] - hPx * 0.5) : (tr[5] - fontH * 0.35)) / vp.height));
+      pushItem(raw, xPct, yPct, Math.min(0.15, wPx / vp.width), Math.min(0.15, hPx / vp.height), isVertical);
+    }
+
+    if (typeof page.getAnnotations === 'function') {
+      try {
+        const annots = await page.getAnnotations();
+        for (const a of (annots || [])) {
+          const raw = String(a?.contentsObj?.str ?? a?.contents ?? a?.fieldValue ?? a?.richText?.str ?? '').trim();
+          if (!raw || !Array.isArray(a?.rect) || a.rect.length < 4) continue;
+          const r = vp.convertToViewportRectangle(a.rect);
+          const x1 = Math.min(r[0], r[2]), x2 = Math.max(r[0], r[2]);
+          const y1 = Math.min(r[1], r[3]), y2 = Math.max(r[1], r[3]);
+          const wPx = Math.max(10, x2 - x1), hPx = Math.max(8, y2 - y1);
+          pushItem(raw, ((x1 + x2) * 0.5) / vp.width, ((y1 + y2) * 0.5) / vp.height, Math.min(0.15, wPx / vp.width), Math.min(0.15, hPx / vp.height), hPx > wPx * 1.4);
+        }
+      } catch (_) { }
+    }
+    return countByCode;
+  }
+
   async function importAllProjectSupports(onProgress = null) {
     if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) {
       return { added: 0, updated: 0, totalTypes: 0, cadernosRead: 0, pranchasRead: 0 };
@@ -8212,9 +9169,28 @@
           continue;
         }
 
+        // Mapeia códigos oficiais (com ficha técnica / score >= 40) por página deste caderno
+        const pagePrimaryCodes = new Map();
+        for (const [code, pageNum] of idxMap.entries()) {
+          const info = supportInfoCache.get(code) || null;
+          if (info && (!info.cadernoId || info.cadernoId === cad.id)) {
+            if (!pagePrimaryCodes.has(pageNum)) pagePrimaryCodes.set(pageNum, new Set());
+            pagePrimaryCodes.get(pageNum).add(code);
+          }
+        }
+
         for (const [code, pageNum] of idxMap.entries()) {
           const info = supportInfoCache.get(code) || null;
           if (info && info.cadernoId && info.cadernoId !== cad.id) continue;
+          // Ignora falsos positivos de texto colado na mesma página de um suporte oficial
+          // (ex.: ST-0003V / ST-0003S / ST-00030 quando ST-0003 já é o titular da página)
+          if (!info) {
+            const prims = pagePrimaryCodes.get(pageNum);
+            const isGhostOfPrimary = prims && Array.from(prims).some(pCode =>
+              code !== pCode && code.startsWith(pCode) && /^[0A-Z]$/.test(code.slice(pCode.length))
+            );
+            if (isGhostOfPrimary) continue;
+          }
           importedTypes.add(code);
 
           const rows = Array.isArray(info?.environments) && info.environments.length
@@ -8300,16 +9276,24 @@
           const countByCode = new Map();
           for (let p = 1; p <= doc.numPages; p++) {
             const page = await doc.getPage(p);
-            const tc = await page.getTextContent();
-            const fullText = (tc.items || []).map(i => i.str || '').join(' ');
-            SUPPORT_TAG_FLEX_RE.lastIndex = 0;
-            let m;
-            while ((m = SUPPORT_TAG_FLEX_RE.exec(fullText)) !== null) {
-              const code = normalizeSupportCode(`${m[1]}-${m[2]}`);
-              countByCode.set(code, (countByCode.get(code) || 0) + 1);
+            const pageCounts = await countDedupSupportTagsOnPage(page);
+            for (const [code, cnt] of pageCounts.entries()) {
+              countByCode.set(code, (countByCode.get(code) || 0) + cnt);
             }
           }
           for (const [code, qty] of countByCode.entries()) {
+            // Se o código já foi importado de um Caderno oficial (DF-SUP) ou já existe no banco
+            // para este DH, não cria instâncias extras a partir de repetições visuais na prancha
+            // (plantas/cortes/legendas citam o mesmo suporte várias vezes).
+            const alreadyInDb = spoolSupportDb.some(it => {
+              const itDh = typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh;
+              if (itDh !== dhNorm) return false;
+              const base = typeof spoolSupportBaseCode === 'function'
+                ? spoolSupportBaseCode(it.number)
+                : normalizeSupportCode(String(it.number || '').replace(/\s*#\d+$/, ''));
+              return base === code;
+            });
+            if (importedTypes.has(code) || alreadyInDb) continue;
             importedTypes.add(code);
             const info = supportInfoCache.get(code) || null;
             const structText = Array.isArray(info?.structure) ? info.structure.join(', ') : '';
@@ -8357,6 +9341,172 @@
       if (typeof renderSpools === 'function') renderSpools();
       refreshSpoolVisuals();
       return { added, updated, totalTypes: importedTypes.size, cadernosRead, pranchasRead };
+    } finally {
+      if (typeof onProgress !== 'function') setBusy('');
+    }
+  }
+
+  async function reconcileProjectSupports(onProgress = null) {
+    if (typeof spoolSupportDb === 'undefined' || !Array.isArray(spoolSupportDb)) {
+      return { removed: 0, preservedMarked: 0, codesChecked: 0 };
+    }
+    const report = (msg) => {
+      if (typeof onProgress === 'function') onProgress(msg);
+      else setBusy(msg);
+    };
+
+    try {
+      report('Carregando cadernos e pranchas para reconciliar quantidades…');
+      await ensurePdfJs();
+      await ensureCatalog();
+      if (!customDocs.length) {
+        try { await loadCustomDocsFromIdb(); } catch (_) { }
+        try { await pullCustomDocsRemote({ silent: true }); } catch (_) { }
+      }
+      const dhs = Array.isArray(catalog?.dhs) ? catalog.dhs : [];
+      for (const d of dhs) {
+        if (d.manifestUrl) await ensureManifest(d.id);
+      }
+
+      const allCadernos = getAllSupportCadernosPrioritized();
+      const allPranchas = [];
+      const seenPr = new Set();
+      for (const [dhId, m] of manifests.entries()) {
+        (Array.isArray(m?.suportes) ? m.suportes : []).forEach(p => {
+          if (p?.id && !seenPr.has(p.id)) {
+            seenPr.add(p.id);
+            allPranchas.push({ ...p, dhId });
+          }
+        });
+      }
+      customDocs.filter(d => d.kind === 'suporte').forEach(p => {
+        if (p?.id && !seenPr.has(p.id)) {
+          seenPr.add(p.id);
+          allPranchas.push({ ...p, dhId: p.dhId || activeDhId });
+        }
+      });
+
+      // Mapa "DH|CODE" -> { cadernoQty, pranchaMaxQty }
+      const expectedMap = new Map();
+      const ensureExp = (dhNorm, code) => {
+        const k = `${dhNorm}|${code}`;
+        if (!expectedMap.has(k)) expectedMap.set(k, { cadernoQty: 0, pranchaMaxQty: 0 });
+        return expectedMap.get(k);
+      };
+
+      // 1) Quantidades oficiais dos Cadernos (somente quando há tabela SETOR | AMBIENTE | TAG | QTDE)
+      for (let ci = 0; ci < allCadernos.length; ci++) {
+        const cad = allCadernos[ci];
+        const dhEntry = dhs.find(d => d.id === cad.dhId);
+        const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhEntry?.dhCode || getActiveDhCode() || 'DH 04') : (dhEntry?.dhCode || 'DH 04');
+        report(`Verificando caderno ${ci + 1}/${allCadernos.length}: ${cad.code}…`);
+        let idxMap;
+        try {
+          idxMap = await indexSupportCaderno(cad, null, { silent: true });
+        } catch (_) { continue; }
+        for (const [code] of idxMap.entries()) {
+          const info = supportInfoCache.get(code) || null;
+          if (!info || (info.cadernoId && info.cadernoId !== cad.id)) continue;
+          const officialQty = (Array.isArray(info.environments) && info.environments.length)
+            ? info.environments.reduce((s, r) => s + Math.max(1, r.qty || 1), 0)
+            : 0;
+          if (officialQty > 0) {
+            const e = ensureExp(dhNorm, code);
+            e.cadernoQty = Math.max(e.cadernoQty, officialQty);
+          }
+        }
+      }
+
+      // 2) Quantidades reais deduplicadas por posição (X/Y) nas Pranchas de Suportes
+      const pdfjs = await ensurePdfJs();
+      for (let pi = 0; pi < allPranchas.length; pi++) {
+        const pr = allPranchas[pi];
+        const dhEntry = dhs.find(d => d.id === pr.dhId);
+        const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(dhEntry?.dhCode || getActiveDhCode() || 'DH 04') : (dhEntry?.dhCode || 'DH 04');
+        if (!pr.arrayBuffer && !pr.storagePath && !pr.file) continue;
+        report(`Contando suportes na prancha ${pi + 1}/${allPranchas.length}: ${pr.code}…`);
+        let doc = null;
+        try {
+          doc = await loadPdfDocument(pdfjs, pr);
+          const prCounts = new Map();
+          for (let p = 1; p <= doc.numPages; p++) {
+            const page = await doc.getPage(p);
+            const pageCounts = await countDedupSupportTagsOnPage(page);
+            for (const [code, cnt] of pageCounts.entries()) {
+              prCounts.set(code, (prCounts.get(code) || 0) + cnt);
+            }
+          }
+          for (const [code, cnt] of prCounts.entries()) {
+            const e = ensureExp(dhNorm, code);
+            e.pranchaMaxQty = Math.max(e.pranchaMaxQty, cnt);
+          }
+        } catch (err) {
+          console.warn('ProjetosVistas: falha ao reconciliar prancha', pr.code, err);
+        } finally {
+          if (doc && typeof doc.destroy === 'function') {
+            try { await doc.destroy(); } catch (_) { }
+          }
+        }
+      }
+
+      // 3) Primeiro roda normalização/limpeza de fantasmas e duplicatas ST-XXXX vs ST-XXXX #1
+      const beforeTotal = spoolSupportDb.length;
+      if (typeof spoolNormalizeSupportsInPlace === 'function') {
+        spoolNormalizeSupportsInPlace();
+      }
+
+      // 4) Para cada (DH, CODE) com quantidade real conhecida, remove APENAS excedentes Pendentes ('not-started')
+      const groups = new Map();
+      spoolSupportDb.forEach(item => {
+        if (!item || !item.number) return;
+        const dhNorm = typeof normalizeDh === 'function' ? normalizeDh(item.dh) : item.dh;
+        const base = typeof spoolSupportBaseCode === 'function'
+          ? spoolSupportBaseCode(item.number)
+          : normalizeSupportCode(String(item.number).replace(/\s*#\d+$/, ''));
+        if (!base) return;
+        const k = `${dhNorm}|${base}`;
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(item);
+      });
+
+      const idsToRemove = new Set();
+      let codesChecked = 0;
+      let preservedMarked = 0;
+      for (const [k, items] of groups.entries()) {
+        const exp = expectedMap.get(k);
+        if (!exp) continue;
+        const targetQty = exp.cadernoQty > 0 ? exp.cadernoQty : exp.pranchaMaxQty;
+        if (!targetQty || targetQty <= 0) continue;
+        codesChecked++;
+        if (items.length <= targetQty) continue;
+
+        const excess = items.length - targetQty;
+        const marked = items.filter(it => it.status && it.status !== 'not-started');
+        preservedMarked += marked.length;
+        const pendings = items
+          .filter(it => !it.status || it.status === 'not-started')
+          .sort((a, b) => {
+            const ma = String(a.number || '').match(/#(\d+)$/);
+            const mb = String(b.number || '').match(/#(\d+)$/);
+            const na = ma ? parseInt(ma[1], 10) : 0;
+            const nb = mb ? parseInt(mb[1], 10) : 0;
+            // Remove primeiro os maiores #N (ex.: #46..#24) que não existem na prancha
+            return nb - na;
+          });
+        pendings.slice(0, excess).forEach(it => {
+          if (it.id) idsToRemove.add(it.id);
+        });
+      }
+
+      if (idsToRemove.size > 0) {
+        spoolSupportDb = spoolSupportDb.filter(it => !idsToRemove.has(it.id));
+        invalidateSpoolLookupIndex();
+        if (typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+      }
+      const totalRemoved = Math.max(0, beforeTotal - spoolSupportDb.length);
+      if (typeof renderSpools === 'function') renderSpools();
+      refreshSpoolVisuals();
+      return { removed: totalRemoved, preservedMarked, codesChecked };
     } finally {
       if (typeof onProgress !== 'function') setBusy('');
     }
@@ -8871,21 +10021,37 @@
   }
 
   /* ================= Motor de Cadernos de Fabricação (Tubos & Suportes) ================= */
-  const SUPPORT_TAG_FLEX_RE = /\b(ST|SUP|SM|SF|SG|SA|SH|SP)\s*[-–—_]?\s*(\d{2,5}[A-Z]?)\b/gi;
+  const SUPPORT_TAG_FLEX_RE = /(?<![A-Z0-9])(ST|SUP|SM|SF|SG|SA|SH|SP)\s*[-–—_.]?\s*(\d{2,5}[A-Z]?)(?![A-Z0-9])/gi;
+  const SUPPORT_TAG_COMPACT_RE = /(?<![A-Z0-9])(ST|SUP|SM|SF|SG|SA|SH|SP)[-–—_.]+(\d{2,4}(?:[A-Z](?![A-Z0-9]))?)(?![A-Z0-9])/gi;
 
-  function extractSupportCodesFromPageText(items) {
+  function extractSupportCodesFromPageText(items, visualRows = null) {
     const fullText = (items || []).map(i => i.str || '').join(' ');
-    const compactText = (items || []).map(i => (i.str || '').trim()).join('');
     const codes = new Set();
-    let m;
-    SUPPORT_TAG_FLEX_RE.lastIndex = 0;
-    while ((m = SUPPORT_TAG_FLEX_RE.exec(fullText)) !== null) {
-      codes.add(normalizeSupportCode(`${m[1]}-${m[2]}`));
-    }
-    if (!codes.size) {
-      SUPPORT_TAG_FLEX_RE.lastIndex = 0;
-      while ((m = SUPPORT_TAG_FLEX_RE.exec(compactText)) !== null) {
+    const scanText = (txt, re) => {
+      if (!txt) return;
+      let m;
+      re.lastIndex = 0;
+      while ((m = re.exec(txt)) !== null) {
         codes.add(normalizeSupportCode(`${m[1]}-${m[2]}`));
+      }
+    };
+    scanText(fullText, SUPPORT_TAG_FLEX_RE);
+    if (Array.isArray(visualRows) && visualRows.length) {
+      for (const row of visualRows) {
+        scanText(row, SUPPORT_TAG_FLEX_RE);
+      }
+    }
+    // Só tenta reconstruir texto compactado (sem espaços) quando a página NÃO teve
+    // códigos reconhecidos com espaçamento normal (ex.: AutoCAD/Revit exportando
+    // "S","T","-","0","1","5","6" em itens separados). Rodar compactText sempre
+    // colava "ST-0003" + "VISTA"/"SUPORTE"/"0" gerando fantasmas ST-0003V/S/0.
+    if (!codes.size) {
+      const compactText = (items || []).map(i => (i.str || '').trim()).join('');
+      scanText(compactText, SUPPORT_TAG_COMPACT_RE);
+      if (!codes.size && Array.isArray(visualRows) && visualRows.length) {
+        for (const row of visualRows) {
+          scanText(row.replace(/\s+/g, ''), SUPPORT_TAG_COMPACT_RE);
+        }
       }
     }
     return { fullText, codes: Array.from(codes) };
@@ -9011,7 +10177,10 @@
   async function indexSupportCaderno(cad, existingDoc = null, { silent = false } = {}) {
     if (!cad) return new Map();
     const revOv = revOverrides.get(String(cad.id || ''));
-    const key = `${cad.id}::${revOv?.updatedAt || cad.file || cad.code || ''}`;
+    const verSig = revOv?.updatedAt || cad.updatedAt || '';
+    const pageSig = revOv?.pages || cad.pages || 0;
+    const sizeSig = revOv?.arrayBuffer?.byteLength || cad.arrayBuffer?.byteLength || 0;
+    const key = `${cad.id}::${verSig}::${pageSig}::${sizeSig}::${cad.file || cad.code || ''}`;
     let index = cadernoTagIndexCache.get(key);
     if (index && supportCadernoIndexedKeys.has(key)) return index;
 
@@ -9036,10 +10205,31 @@
         const page = await doc.getPage(p);
         const tc = await page.getTextContent();
         const items = tc.items || [];
-        const { fullText, codes } = extractSupportCodesFromPageText(items);
+        const visualRows = buildVisualRowsFromItems(items);
+        let { fullText, codes } = extractSupportCodesFromPageText(items, visualRows);
+        // Sempre lê anotações PDF (AutoCAD SHX Text), mesclando com o texto da página
+        // para não perder códigos quando o carimbo TrueType já teve alguma correspondência.
+        if (typeof page.getAnnotations === 'function') {
+          try {
+            const annots = await page.getAnnotations();
+            const annotItems = (annots || [])
+              .map(a => ({ str: String(a?.contentsObj?.str ?? a?.contents ?? a?.fieldValue ?? a?.richText?.str ?? '').trim() }))
+              .filter(a => a.str);
+            if (annotItems.length) {
+              const fromAnnots = extractSupportCodesFromPageText(annotItems);
+              if (fromAnnots.fullText) {
+                fullText = (fullText ? fullText + ' ' : '') + fromAnnots.fullText;
+              }
+              if (fromAnnots.codes.length) {
+                const mergedCodes = new Set(codes);
+                fromAnnots.codes.forEach(c => mergedCodes.add(c));
+                codes = Array.from(mergedCodes);
+              }
+            }
+          } catch (_) { }
+        }
         if (!codes.length) continue;
 
-        const visualRows = buildVisualRowsFromItems(items);
         const normalizedText = fullText.replace(SUPPORT_TAG_FLEX_RE, (_, a, b) => normalizeSupportCode(`${a}-${b}`));
 
         for (const code of codes) {
@@ -9311,6 +10501,8 @@
     if (prtAllBtn) prtAllBtn.hidden = !hasDoc;
     const dlBtn = $('pvBtnDownloadCad');
     if (dlBtn) dlBtn.hidden = !hasDoc;
+    const appBtn = $('pvBtnAppendCad');
+    if (appBtn) appBtn.hidden = !hasDoc;
     const delBtn = $('pvBtnDelCad');
     if (delBtn) delBtn.hidden = !hasDoc;
   }
@@ -9500,6 +10692,106 @@
   }
 
   /* ================= Upload, Categoria, Troca de Revisão e Exclusão de PDFs ================= */
+  const PDFLIB_CDN = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js';
+  let pdflibPromise = null;
+
+  function ensurePdfLib() {
+    if (window.PDFLib) return Promise.resolve(window.PDFLib);
+    if (pdflibPromise) return pdflibPromise;
+    pdflibPromise = new Promise((resolve, reject) => {
+      const sc = document.createElement('script');
+      sc.src = PDFLIB_CDN;
+      sc.async = true;
+      sc.onload = () => window.PDFLib ? resolve(window.PDFLib) : reject(new Error('PDFLib não inicializou.'));
+      sc.onerror = () => { pdflibPromise = null; reject(new Error('Não foi possível carregar pdf-lib (verifique a internet).')); };
+      document.head.appendChild(sc);
+    });
+    return pdflibPromise;
+  }
+
+  async function appendPdfsToCaderno(docId, files) {
+    if (!docId || !files || !files.length) return;
+    const pdfFiles = Array.from(files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
+    if (!pdfFiles.length) {
+      if (typeof toast === 'function') toast('Selecione ao menos um arquivo PDF válido.', true);
+      return;
+    }
+    const list = getCadernosList();
+    const cad = list.find(c => String(c.id) === String(docId))
+      || customDocs.find(c => String(c.id) === String(docId))
+      || getAllManifestDocs().find(c => String(c.id) === String(docId));
+    if (!cad) {
+      if (typeof toast === 'function') toast('Caderno não encontrado.', true);
+      return;
+    }
+
+    setBusy(`Juntando ${pdfFiles.length} PDF(s) em ${cad.code}…`);
+    try {
+      const PDFLib = await ensurePdfLib();
+      const baseBytes = await getDocPdfBytes(cad);
+      const mergedDoc = await PDFLib.PDFDocument.load(baseBytes, { ignoreEncryption: true });
+      const prevPages = mergedDoc.getPageCount();
+      let addedPages = 0;
+
+      for (const f of pdfFiles) {
+        const addBuf = await f.arrayBuffer();
+        const addDoc = await PDFLib.PDFDocument.load(addBuf, { ignoreEncryption: true });
+        const copied = await mergedDoc.copyPages(addDoc, addDoc.getPageIndices());
+        copied.forEach(pg => mergedDoc.addPage(pg));
+        addedPages += copied.length;
+      }
+
+      const finalBytes = await mergedDoc.save();
+      const finalBuf = finalBytes.buffer.slice(finalBytes.byteOffset, finalBytes.byteOffset + finalBytes.byteLength);
+      const totalPages = mergedDoc.getPageCount();
+      const now = new Date().toISOString();
+
+      const customDoc = customDocs.find(d => String(d.id) === String(docId));
+      if (customDoc) {
+        customDoc.arrayBuffer = finalBuf;
+        customDoc.pages = totalPages;
+        customDoc.updatedAt = now;
+        await saveCustomDocToIdb(customDoc);
+        uploadCustomPdfToCloud(customDoc).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
+      } else {
+        const ov = {
+          id: 'rev-override-' + docId,
+          isRevOverride: true,
+          targetId: String(docId),
+          arrayBuffer: finalBuf,
+          file: cad.file || (cad.code + '.pdf'),
+          pages: totalPages,
+          rev: 'Atualizado',
+          updatedAt: now
+        };
+        revOverrides.set(String(docId), ov);
+        await saveCustomDocToIdb(ov);
+        uploadCustomPdfToCloud(ov).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
+      }
+
+      // Limpa caches de indexação e miniaturas para reconhecer imediatamente os novos suportes/spools anexados
+      clearSpoolCadernoCaches();
+      supportInfoCache.clear();
+      supportCadernoIndexedKeys.clear();
+      supportLookupInFlight.clear();
+      cadernoTagIndexCache.clear();
+      tagPreviewImgCache.clear();
+      tagPreviewPdfCache.forEach(d => { try { if (d !== cadernoPdfDoc) d.destroy?.(); } catch (_) { } });
+      tagPreviewPdfCache.clear();
+
+      await loadCaderno(docId, null, prevPages + 1);
+      renderCadernoSelector();
+      if (typeof toast === 'function') {
+        toast(`✅ ${addedPages} página(s) anexada(s) em "${cad.code}" (agora com ${totalPages} pág.) e sincronizada(s) na nuvem!`);
+      }
+    } catch (err) {
+      console.error('ProjetosVistas: erro ao anexar PDF no caderno:', err);
+      if (typeof toast === 'function') toast('Não foi possível anexar o PDF: ' + (err?.message || err), true);
+    } finally {
+      setBusy('');
+    }
+  }
+
   async function replaceDocRevision(docId, file) {
     if (!docId || !file) return;
     if (!file.name.toLowerCase().endsWith('.pdf')) {
@@ -9658,12 +10950,12 @@
 
   function cleanupPrintResources() {
     if (activePrintFrame) {
-      try { activePrintFrame.remove(); } catch {}
+      try { activePrintFrame.remove(); } catch { }
       activePrintFrame = null;
     }
     while (activePrintBlobUrls.length) {
       const u = activePrintBlobUrls.pop();
-      try { URL.revokeObjectURL(u); } catch {}
+      try { URL.revokeObjectURL(u); } catch { }
     }
   }
 
@@ -10194,8 +11486,9 @@
   async function renderPaintedPranchaCanvas(options = {}) {
     const maxWidth = options.maxWidth || 3200;
     const includeHeaderFooter = options.includeHeaderFooter !== false;
-    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
-    const dhCode = getActiveDhCode();
+    const curPrancha = getCurrentPranchaObj();
+    const copy = getActiveCopy();
+    const dhCode = copy?.sourceType === 'upload' ? 'PDF Avulso' : getActiveDhCode();
     const baseCanvas = $('pvCanvas');
     if (!pranchaPdfPage && (!baseCanvas || !baseCanvas.width)) return null;
 
@@ -10355,7 +11648,9 @@
     const pad = Math.max(18, Math.round(sheetW * 0.012));
     octx.fillStyle = '#ffffff';
     octx.font = `800 ${titleSz}px system-ui, -apple-system, sans-serif`;
-    const prTitle = `${dhCode} · ${curPrancha?.code || 'Prancha 2D'}${(!curPrancha?.customRenamed && curPrancha?.area) ? ` — ${curPrancha.area}` : ''}`;
+    const prTitle = copy
+      ? `CÓPIA: ${copy.name} · ${dhCode} · ${curPrancha?.code || 'Prancha 2D'}`
+      : `${dhCode} · ${curPrancha?.code || 'Prancha 2D'}${(!curPrancha?.customRenamed && curPrancha?.area) ? ` — ${curPrancha.area}` : ''}`;
     octx.fillText(prTitle, pad, Math.round(headH * 0.46));
 
     octx.fillStyle = '#cbd5e1';
@@ -10804,14 +12099,18 @@
         <p>Clique em <b>📤 Subir PDF</b> para carregar uma prancha deste DH com detecção automática de TAGs, ou abra <b>📂 Meus PDFs</b> para gerenciar os arquivos já enviados.</p>
         <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
           <button type="button" class="pv-btn primary" id="pvUploadPranchaBtn">📤 Subir PDF</button>
+          <button type="button" class="pv-btn" id="pvOpenCopyFromEmpty">📋 Marcar PDF em Cópia</button>
           <button type="button" class="pv-btn" id="pvOpenMyPdfsFromPrancha">📂 Meus PDFs (${customDocs.length})</button>
         </div>
       </div>
     `;
     const upPrBtn = $('pvUploadPranchaBtn');
     if (upPrBtn) upPrBtn.onclick = () => $('pvPdfInput')?.click();
+    const cpPrBtn = $('pvOpenCopyFromEmpty');
+    if (cpPrBtn) cpPrBtn.onclick = openCopyModeModal;
     const myPrBtn = $('pvOpenMyPdfsFromPrancha');
     if (myPrBtn) myPrBtn.onclick = openManagePdfsModal;
+    updateCopyBtnBadge();
   }
 
   function renderEmptyCadernoState() {
@@ -10881,6 +12180,8 @@
               <button type="button" class="pv-btn" id="pvBtnPrintCadPage" title="Imprimir somente a página atual em alta resolução" hidden>🖨️ Imprimir Página</button>
               <button type="button" class="pv-btn" id="pvBtnPrintCadAll" title="Imprimir o arquivo PDF completo (todas as páginas)" hidden>🖨️ Imprimir Tudo</button>
               <button type="button" class="pv-btn" id="pvBtnDownloadCad" title="Baixar arquivo PDF deste caderno" hidden>⬇️ Baixar PDF</button>
+              <button type="button" class="pv-btn" id="pvBtnAppendCad" title="Anexar páginas de outro PDF (ex.: ficha de suporte faltante) dentro deste mesmo caderno" hidden>➕ Anexar PDF</button>
+              <input type="file" id="pvAppendCadInput" accept=".pdf" multiple hidden>
               <button type="button" class="pv-btn" id="pvBtnDelCad" title="Excluir este caderno enviado" style="color:#b91c1c;border-color:#fca5a5;" hidden>🗑️ Excluir PDF</button>
             </div>
             <div class="pv-cad-search">
@@ -10922,7 +12223,7 @@
       <div class="pv-prancha-layout ${sideCollapsed ? 'side-collapsed' : ''}" id="pvPranchaLayout">
         <div class="pv-prancha-main">
           <div class="pv-subbar">
-            <div style="display:flex;gap:6px;align-items:center;min-width:0;flex:1;flex-wrap:wrap;">
+            <div class="pv-doc-grp">
               <select id="pvPranchaSelect" class="pv-select" aria-label="Selecionar prancha"></select>
               <button type="button" class="pv-btn" id="pvBtnRenamePrancha" title="Editar nome deste projeto/prancha" style="flex-shrink:0;" hidden>✏️ Renomear</button>
               <button type="button" class="pv-btn" id="pvBtnPrintPrancha" title="Imprimir o arquivo PDF original desta prancha" style="flex-shrink:0;" hidden>🖨️ Imprimir PDF</button>
@@ -10931,6 +12232,7 @@
               <input type="file" id="pvReplaceRevInput" accept=".pdf" hidden>
               <button type="button" class="pv-btn" id="pvBtnMoveCat" title="Mover este PDF entre Pranchas e Suportes" style="flex-shrink:0;" hidden>${isSupportMode() ? '📐 Mover p/ Pranchas' : '🔩 Mover p/ Suportes'}</button>
               <button type="button" class="pv-btn" id="pvBtnChillers" title="Configurar Prancha Típica de Chiller (14x: 7 Sul + 7 Norte) e Planta Geral" style="flex-shrink:0;" ${isSupportMode() ? 'hidden' : ''}>❄️ Modo Chiller</button>
+              <button type="button" class="pv-btn pv-btn-copy" id="pvBtnCopyMode" title="Criar ou abrir uma cópia isolada para marcar tubos, suportes, válvulas e baixar sem mexer na marcação oficial" style="flex-shrink:0;">📋 Cópia / Rascunho</button>
               <button type="button" class="pv-btn" id="pvBtnDelPrancha" title="Excluir esta prancha" style="color:#b91c1c;border-color:#fca5a5;flex-shrink:0;" hidden>🗑️ Excluir PDF</button>
             </div>
             <div class="pv-tools-grp">
@@ -10952,6 +12254,7 @@
           </div>
 
           <div id="pvVistasBar" class="pv-vistas-bar"></div>
+          <div id="pvCopyBanner" class="pv-copy-banner" hidden></div>
           <div id="pvChillerBar" class="pv-chiller-bar" hidden></div>
 
           <div id="pvMarkBar" class="pv-mark-bar" ${pranchaTool !== 'pan' ? '' : 'hidden'}>
@@ -10989,9 +12292,9 @@
               <button type="button" id="pvTouchFit" title="Enquadrar prancha">⊞</button>
             </div>
             <div id="pvMarkupPopover" class="pv-mk-popover" hidden></div>
-            <div id="pvTagCard" class="pv-tag-card" hidden></div>
             <div id="pvMsg" class="pv-msg">Carregando prancha…</div>
           </div>
+          <div id="pvTagCard" class="pv-tag-card" hidden></div>
         </div>
 
         <aside class="pv-side">
@@ -11026,18 +12329,31 @@
     `;
 
     bindPranchaEvents();
+    renderCopyBanner();
     const list = getActiveSheetList();
-    if (list.length) loadPrancha(list.some(p => p.id === activePranchaId) ? activePranchaId : list[0].id);
-    else {
+    if (!skipInitialLoad) {
+      if (list.length) loadPrancha(list.some(p => p.id === activePranchaId) ? activePranchaId : list[0].id);
+      else {
+        renderPranchaSidebarList();
+        renderEmptyPranchaState();
+      }
+    } else {
       renderPranchaSidebarList();
-      renderEmptyPranchaState();
     }
   }
 
   function bindPranchaEvents() {
     bindViewportPanZoom();
     if ($('pvPranchaSelect')) {
-      $('pvPranchaSelect').onchange = e => loadPrancha(e.target.value);
+      $('pvPranchaSelect').onchange = e => {
+        if (isCopyMode()) {
+          exitCopyMode({ silent: false, skipReload: true });
+        }
+        loadPrancha(e.target.value);
+      };
+    }
+    if ($('pvBtnCopyMode')) {
+      $('pvBtnCopyMode').onclick = () => openCopyModeModal();
     }
     if ($('pvBtnRenamePrancha')) {
       $('pvBtnRenamePrancha').onclick = () => renameProjectDoc(activePranchaId);
@@ -11134,7 +12450,7 @@
         pranchaMarkStatus = btn.dataset.pvMst;
         document.querySelectorAll('[data-pv-mst]').forEach(b => b.classList.toggle('on', b.dataset.pvMst === pranchaMarkStatus));
         // Se já houver uma marcação desenhada (tubo/cavalete) selecionada na prancha, aplica o novo status nela!
-        if (pranchaSelectedMarkupId && markupsMap[pranchaSelectedMarkupId]) {
+        if (pranchaSelectedMarkupId && getActiveMarkupsStore()[pranchaSelectedMarkupId]) {
           updateMarkupStatus(pranchaSelectedMarkupId, pranchaMarkStatus);
           return;
         }
@@ -11271,6 +12587,17 @@
     if ($('pvBtnDownloadCad')) {
       $('pvBtnDownloadCad').onclick = () => downloadProjectDocPdf(activeCadernoId);
     }
+    if ($('pvBtnAppendCad')) {
+      $('pvBtnAppendCad').onclick = () => $('pvAppendCadInput')?.click();
+    }
+    if ($('pvAppendCadInput')) {
+      $('pvAppendCadInput').onchange = e => {
+        if (e.target.files?.length && activeCadernoId) {
+          appendPdfsToCaderno(activeCadernoId, e.target.files);
+        }
+        e.target.value = '';
+      };
+    }
     if ($('pvBtnDelCad')) {
       $('pvBtnDelCad').onclick = () => deleteCustomDoc(activeCadernoId);
     }
@@ -11352,6 +12679,9 @@
   }
 
   async function switchDh(dhId) {
+    if (isCopyMode()) {
+      exitCopyMode({ silent: false, skipReload: true });
+    }
     activeDhId = dhId;
     safeLocalSet('obraflow_proj_dh_v1', dhId);
     activePranchaId = null;
@@ -11378,6 +12708,9 @@
   }
 
   function switchMode(mode) {
+    if (isCopyMode()) {
+      exitCopyMode({ silent: false, skipReload: true });
+    }
     activeMode = mode;
     if (barsCollapsed && mode !== 'pranchas' && mode !== 'suportes') {
       barsCollapsed = false;
@@ -11401,6 +12734,7 @@
     if (isSheet2dMode()) {
       autoEnsureAllChillerSpools(activeDhId, { silent: false });
       renderChillerBar();
+      renderCopyBanner();
       renderPranchaHotspots();
       renderChillerGeneralPins();
       renderPranchaMarkups();
@@ -11598,12 +12932,14 @@
     getPendingSyncCount: () => (hasPendingMarkupsSync() ? 1 : 0) + (hasPendingChillerSync() ? 1 : 0),
     precacheAllProjectsOffline,
     importAllProjectSupports,
+    reconcileProjectSupports,
     importAllProjectSpools,
     importSpoolsFromDocs,
     downloadPaintedPranchaPng,
     downloadPaintedPranchaPdf,
     openPaintedPranchaReport,
     exportPranchaTableExcel,
+    openCopyModeModal,
     openSupportTypeModal,
     closeSupportTypeModal,
     printCadernoCurrentPage,

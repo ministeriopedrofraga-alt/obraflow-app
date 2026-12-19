@@ -526,15 +526,25 @@ function getEffectiveAccessRole(user = currentUser) {
   if (!user) return 'visitante';
   if (isSystemAdminEmail(user.email)) return 'admin';
 
+  const roleRank = { admin: 4, gestor: 3, engenheiro: 2, operador: 1, visitante: 0 };
   let role = normalizeAccessRole(user.role || user.accessRole || user.access_role);
   if (typeof userApprovals !== 'undefined' && Array.isArray(userApprovals)) {
     const email = String(user.email || '').trim().toLowerCase();
-    const approval = userApprovals.find(item =>
-      (user.id && item?.id === user.id) ||
-      (email && String(item?.email || '').trim().toLowerCase() === email)
+    const matches = userApprovals.filter(item =>
+      item && (
+        (user.id && String(item.id) === String(user.id)) ||
+        (email && String(item.email || '').trim().toLowerCase() === email)
+      ) && (item.status === 'approved' || item.status === 'active')
     );
-    if (approval && (approval.status === 'approved' || approval.status === 'active')) {
-      role = normalizeAccessRole(approval.role || role);
+    if (matches.length) {
+      // Se houver mais de um registro para o mesmo e-mail, prioriza o maior privilégio aprovado / mais recente
+      const best = matches.slice().sort((a, b) => {
+        const ra = roleRank[normalizeAccessRole(a.role)] || 0;
+        const rb = roleRank[normalizeAccessRole(b.role)] || 0;
+        if (rb !== ra) return rb - ra;
+        return String(b.updated_at || b.approved_at || '').localeCompare(String(a.updated_at || a.approved_at || ''));
+      })[0];
+      role = normalizeAccessRole(best.role || role);
     }
   }
   return role;
@@ -926,25 +936,37 @@ async function verifyCurrentUserSession({ force = false } = {}) {
       lastSessionCheckAt = Date.now();
       const emailLower = String(currentUser.email || '').trim().toLowerCase();
       const isSysAdmin = isSystemAdminEmail(emailLower);
-      const identifier = currentUser.id && isValidUUID(currentUser.id)
-        ? `id=eq.${encodeURIComponent(currentUser.id)}`
-        : `email=eq.${encodeURIComponent(emailLower)}`;
+      const identifier = emailLower
+        ? `email=ilike.${encodeURIComponent(emailLower)}`
+        : `id=eq.${encodeURIComponent(currentUser.id)}`;
 
       const [rows] = await Promise.all([
         supabaseRestRequest(
-          `user_approvals?${identifier}&select=id,name,email,role,company,status`,
+          `user_approvals?${identifier}&select=id,name,email,role,company,status,updated_at,approved_at&order=updated_at.desc`,
           { flushPending: false, timeoutMs: 15000 }
         ).catch(() => null),
         syncUserCredentialsFromSupabase({ force })
       ]);
 
-      let account = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
-      if (!account && emailLower && currentUser.id) {
-        const byEmailRows = await supabaseRestRequest(
-          `user_approvals?email=eq.${encodeURIComponent(emailLower)}&select=id,name,email,role,company,status`,
+      const roleRank = { admin: 4, gestor: 3, engenheiro: 2, operador: 1, visitante: 0 };
+      const pickBestAccount = (list) => {
+        if (!Array.isArray(list) || !list.length) return null;
+        const activeList = list.filter(r => r && (r.status === 'approved' || r.status === 'active'));
+        const pool = activeList.length ? activeList : list;
+        return pool.slice().sort((a, b) => {
+          const ra = roleRank[normalizeAccessRole(a?.role)] || 0;
+          const rb = roleRank[normalizeAccessRole(b?.role)] || 0;
+          if (rb !== ra) return rb - ra;
+          return String(b?.updated_at || b?.approved_at || '').localeCompare(String(a?.updated_at || a?.approved_at || ''));
+        })[0];
+      };
+      let account = pickBestAccount(rows);
+      if (!account && currentUser.id && isValidUUID(currentUser.id)) {
+        const byIdRows = await supabaseRestRequest(
+          `user_approvals?id=eq.${encodeURIComponent(currentUser.id)}&select=id,name,email,role,company,status,updated_at,approved_at`,
           { flushPending: false, timeoutMs: 15000 }
         ).catch(() => null);
-        if (Array.isArray(byEmailRows) && byEmailRows.length > 0) account = byEmailRows[0];
+        account = pickBestAccount(byIdRows);
       }
 
       if (!isSysAdmin) {
@@ -1172,7 +1194,7 @@ async function saveUserApprovalToSupabase(record) {
 
     if (p.email) {
       try {
-        const patchByEmail = await supabaseRestRequest(`user_approvals?email=eq.${encodeURIComponent(p.email.toLowerCase())}`, {
+        const patchByEmail = await supabaseRestRequest(`user_approvals?email=ilike.${encodeURIComponent(p.email.toLowerCase())}`, {
           method: 'PATCH',
           headers: { 'Prefer': 'return=representation' },
           body: JSON.stringify(p)
@@ -5943,15 +5965,15 @@ function renderEquipmentHistory(selectedDate = '') {
           </thead>
           <tbody id="equipmentHistoryBody">
             ${sortedHistory.map(item => {
-              const eq = equipments.find(e => e.id === item.equipmentId || String(e.code || '').toUpperCase() === String(item.equipmentCode || '').toUpperCase());
-              const code = eq?.code || item.equipmentCode || '—';
-              const name = eq?.name || eq?.model || '';
-              const dayKey = equipmentHistoryDateKey(item.date);
-              const meta = equipmentHistoryActionMeta(item.action);
-              const localText = [item.dataHall || item.place || '', item.location || ''].filter(v => v && v !== '—').join(' · ') || '—';
-              const noteText = [item.activity || '', item.notes || ''].filter(Boolean).join(' — ') || '—';
-              const searchBlob = `${code} ${name} ${item.person || ''} ${item.company || ''} ${localText} ${noteText} ${meta.label}`.toLowerCase();
-              return `<tr class="equipment-history-row" data-day="${esc(dayKey)}" data-code="${esc(String(code).toUpperCase())}" data-action="${esc(item.action || '')}" data-search="${esc(searchBlob)}">
+    const eq = equipments.find(e => e.id === item.equipmentId || String(e.code || '').toUpperCase() === String(item.equipmentCode || '').toUpperCase());
+    const code = eq?.code || item.equipmentCode || '—';
+    const name = eq?.name || eq?.model || '';
+    const dayKey = equipmentHistoryDateKey(item.date);
+    const meta = equipmentHistoryActionMeta(item.action);
+    const localText = [item.dataHall || item.place || '', item.location || ''].filter(v => v && v !== '—').join(' · ') || '—';
+    const noteText = [item.activity || '', item.notes || ''].filter(Boolean).join(' — ') || '—';
+    const searchBlob = `${code} ${name} ${item.person || ''} ${item.company || ''} ${localText} ${noteText} ${meta.label}`.toLowerCase();
+    return `<tr class="equipment-history-row" data-day="${esc(dayKey)}" data-code="${esc(String(code).toUpperCase())}" data-action="${esc(item.action || '')}" data-search="${esc(searchBlob)}">
                 <td><strong>${fullDate(item.date)}</strong></td>
                 <td><span class="status ${meta.cls}">${meta.label}</span></td>
                 <td><strong>${esc(code)}</strong>${name ? `<small class="table-sub">${esc(name)}</small>` : ''}</td>
@@ -5960,7 +5982,7 @@ function renderEquipmentHistory(selectedDate = '') {
                 <td>${esc(localText)}</td>
                 <td>${esc(noteText)}</td>
               </tr>`;
-            }).join('')}
+  }).join('')}
           </tbody>
         </table>
       </div>
@@ -7415,12 +7437,16 @@ function renderCompanies() {
       ? renderWorkforceCompaniesView(companies)
       : renderWorkforceControl(companies);
   const canEdit = isMasterUser();
+  if (!canEdit && currentUser && navigator.onLine !== false && (!window._lastWorkforceRoleRefreshAt || Date.now() - window._lastWorkforceRoleRefreshAt > 15000)) {
+    window._lastWorkforceRoleRefreshAt = Date.now();
+    verifyCurrentUserSession({ force: true }).catch(() => { });
+  }
   const masterBadge = canEdit
     ? `<span class="badge" style="background:#e7f5ee; color:#206b49; font-weight:700; font-size:11px; padding:6px 10px; border-radius:6px; display:inline-flex; align-items:center; gap:4px;">🔒 Modo Edição Master</span>`
     : `<span class="badge" style="background:#f1f5f9; color:#475569; font-weight:600; font-size:11px; padding:6px 10px; border-radius:6px; display:inline-flex; align-items:center; gap:4px;">👁️ Apenas Leitura (Edição restrita a Master)</span>`;
   const headerActions = `
     ${masterBadge}
-    <button class="button button-outline" onclick="syncWorkforceFromSupabase().then(() => { renderCompanies(); toast('Marcações e efetivo sincronizados com a nuvem!'); })">${icon('refresh')} Sincronizar</button>
+    <button class="button button-outline" onclick="Promise.all([verifyCurrentUserSession({ force: true }), syncWorkforceFromSupabase()]).then(() => { renderCompanies(); toast('Marcações e efetivo sincronizados com a nuvem!'); })">${icon('refresh')} Sincronizar</button>
     ${canEdit ? `<button class="button button-outline" onclick="openCompanyModal()">${icon('building')} Cadastrar empresa</button>` : ''}
     ${canEdit ? `<button class="button button-outline" onclick="openWorkforceModal()">${icon('plus')} Cadastro em massa</button>` : ''}
     <button class="button button-outline" onclick="openWorkforceCopyModal()">${icon('clipboard')} Copiar relação</button>
@@ -9085,9 +9111,9 @@ if (installAppButton) {
 
 const isLocalDevHost = ['localhost', '127.0.0.1'].includes(location.hostname);
 if ('serviceWorker' in navigator && isLocalDevHost) {
-  navigator.serviceWorker.getRegistrations().then(regs => regs.forEach(r => r.unregister())).catch(() => {});
+  navigator.serviceWorker.getRegistrations().then(regs => regs.forEach(r => r.unregister())).catch(() => { });
   if ('caches' in window) {
-    caches.keys().then(keys => keys.filter(k => k.startsWith('datacenter-omnia-')).forEach(k => caches.delete(k))).catch(() => {});
+    caches.keys().then(keys => keys.filter(k => k.startsWith('datacenter-omnia-')).forEach(k => caches.delete(k))).catch(() => { });
   }
 } else if ('serviceWorker' in navigator) {
   const hadServiceWorkerController = Boolean(navigator.serviceWorker.controller);
