@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'datacenter-omnia-';
-const APP_VERSION = '20261219_prancha_status_excel_v268';
+const APP_VERSION = '20261222_checkin_map_v283';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${APP_VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${APP_VERSION}`;
 const PROJECTS_CACHE = `${CACHE_PREFIX}projetos-v2`;
@@ -18,19 +18,25 @@ const APP_SHELL = [
   `/projetos-vistas.js?v=${APP_VERSION}`,
   `/support-type-modal.js?v=${APP_VERSION}`,
   `/support-reports.js?v=${APP_VERSION}`,
+  `/checkin-map.js?v=${APP_VERSION}`,
   `/checkin.js?v=${APP_VERSION}`,
   `/qr-scanner.js?v=${APP_VERSION}`,
   `/app.js?v=${APP_VERSION}`,
+  '/assets/icons/datacenter-omnia-192.png',
+  '/assets/icons/datacenter-omnia-512.png',
+  '/assets/icons/apple-touch-icon.png'
+];
+
+const OPTIONAL_APP_ASSETS = [
   '/exceljs.min.js',
   '/assets/workforce-seed.json',
+  '/assets/plantas/mapa-terreo.json',
+  '/assets/plantas/mapa-cobertura.json',
   '/assets/projetos/catalog.json',
   '/assets/heating-cooling-logo.png',
   '/assets/heating-cooling-logo.jpg',
   '/assets/afonso-franca-logo.png',
   '/assets/formularios/FOR-ALM-5.1-check-list-de-equipamentos-rev01.xlsx',
-  '/assets/icons/datacenter-omnia-192.png',
-  '/assets/icons/datacenter-omnia-512.png',
-  '/assets/icons/apple-touch-icon.png',
   '/assets/vendor/html5-qrcode.min.js',
   '/Modelo_Importacao_Spools_Lista_Suspensa.xlsx',
   '/Planilha_Spools_SUPERCORE_DH04.xlsx'
@@ -50,7 +56,10 @@ function isCacheableResponse(response) {
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(SHELL_CACHE);
-    await cache.addAll(APP_SHELL);
+    // Usa allSettled para que uma falha pontual de rede ou arquivo ausente nunca
+    // impeça a instalação do Service Worker (requisito para instalar o PWA no celular).
+    await Promise.allSettled(APP_SHELL.map(url => cache.add(url)));
+    await Promise.allSettled(OPTIONAL_APP_ASSETS.map(url => cache.add(url)));
     await Promise.allSettled(OPTIONAL_LIBRARIES.map(url => cache.add(url)));
     await self.skipWaiting();
   })());

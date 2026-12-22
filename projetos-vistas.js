@@ -73,9 +73,12 @@
   let pranchaShowHotspots = true;
   let pranchaTagStyle = 'clean'; // 'clean' (realce exato sem sobreposição) | 'pill' (etiqueta compacta)
   let pranchaMarkMode = false;
-  let pranchaTool = 'pan'; // 'pan' | 'mark' | 'pipe' | 'region'
+  let pranchaTool = 'pan'; // 'pan' | 'mark' | 'pipe' | 'region' | 'text'
   let pranchaMarkStatus = 'installed-today';
   let pranchaPipeThickness = 1.4; // Espessura no viewBox da prancha (1.4 = fino/2", 2.8 = médio 4-6", 4.8 = grosso 8-14")
+  let pranchaTextColor = '#dc2626';
+  let pranchaTextSize = 11; // Tamanho no viewBox da prancha (8 = pequeno, 11 = médio, 16 = grande)
+  let draggingTextMarkup = null;
   let pranchaSelectedTag = null;
   let pranchaSelectedMarkupId = null;
   let pranchaTagSearch = '';
@@ -615,8 +618,16 @@
 
     if (!isAnySupportMode() && isValveTagCode(tag)) {
       if (!c.markups || typeof c.markups !== 'object') c.markups = {};
+      const normTag = normalizeTag(tag);
       const vKey = getValveMarkupKey(tag);
-      const prev = c.markups[vKey];
+      const existingRec = findValveStatusRecord(tag) || c.markups[vKey] || null;
+      // Remove duplicatas antigas (ex.: cmk_... clonadas de valve-status) para a mesma válvula nesta página
+      for (const [mkId, mk] of Object.entries(c.markups)) {
+        if (mkId === vKey || !mk || mk.kind !== 'valve-status') continue;
+        if ((!mk.pageNum || mk.pageNum === pranchaPageNum) && normalizeTag(mk.tag) === normTag) {
+          delete c.markups[mkId];
+        }
+      }
       c.markups[vKey] = {
         id: vKey,
         kind: 'valve-status',
@@ -626,12 +637,15 @@
         status: dbStatus,
         statusDate: (dbStatus === 'installed' || dbStatus === 'received') ? targetDate : '',
         installedDate: dbStatus === 'installed' ? targetDate : '',
-        receivedDate: dbStatus === 'received' ? targetDate : (dbStatus === 'installed' ? (prev?.receivedDate || targetDate) : ''),
+        receivedDate: dbStatus === 'received' ? targetDate : (dbStatus === 'installed' ? (existingRec?.receivedDate || targetDate) : ''),
+        pranchaObs: existingRec?.pranchaObs || '',
         updatedAt: now,
         updatedBy: window.currentUser?.name || 'Cópia Local'
       };
       c.updatedAt = now;
       saveCopiesLocal();
+      updateCopyBtnBadge();
+      renderCopyBanner();
       refreshSpoolVisuals();
       return;
     }
@@ -647,18 +661,21 @@
       installedDate: dbStatus === 'installed' ? targetDate : '',
       receivedDate: dbStatus === 'received' ? targetDate : (dbStatus === 'installed' ? (prev.receivedDate || targetDate) : ''),
       notes: prev.notes || '',
+      pranchaObs: prev.pranchaObs || '',
       updatedAt: now,
       updatedBy: window.currentUser?.name || 'Cópia Local'
     };
     c.updatedAt = now;
     saveCopiesLocal();
+    updateCopyBtnBadge();
+    renderCopyBanner();
     refreshSpoolVisuals();
   }
 
   function countCopyItems(c) {
     if (!c) return { tags: 0, markups: 0 };
-    const tags = Object.values(c.tagStatuses || {}).filter(t => t && t.status && t.status !== 'not-started').length;
-    const markups = Object.values(c.markups || {}).filter(m => m && !m.deleted && (m.kind === 'pipe' || m.kind === 'region' || (m.kind === 'valve-status' && m.status && m.status !== 'not-started'))).length;
+    const tags = Object.values(c.tagStatuses || {}).filter(t => t && ((t.status && t.status !== 'not-started') || String(t.pranchaObs || '').trim())).length;
+    const markups = Object.values(c.markups || {}).filter(m => m && !m.deleted && (m.kind === 'pipe' || m.kind === 'region' || m.kind === 'text' || (m.kind === 'valve-status' && m.status && m.status !== 'not-started'))).length;
     return { tags, markups };
   }
 
@@ -758,17 +775,23 @@
     }
   }
 
-  async function createProjectCopySession({ name = '', cloneCurrent = false } = {}) {
-    const curPrancha = getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
+  async function createProjectCopySession({ name = '', cloneCurrent = false, targetSheetMode = null, targetPranchaId = null } = {}) {
+    const chosenMode = targetSheetMode === 'suportes'
+      ? 'suportes'
+      : (targetSheetMode === 'pranchas' ? 'pranchas' : (isSupportMode() ? 'suportes' : 'pranchas'));
+    const candidateList = chosenMode === 'suportes' ? getSuportesList() : getPranchasList();
+    const curPrancha = targetPranchaId
+      ? candidateList.find(p => String(p.id) === String(targetPranchaId))
+      : getActiveSheetList().find(p => String(p.id) === String(activePranchaId));
     if (!curPrancha) {
-      if (typeof toast === 'function') toast('Abra uma prancha primeiro ou escolha "Abrir PDF Avulso".', true);
+      if (typeof toast === 'function') toast('Escolha uma prancha do sistema ou clique em "Abrir PDF Avulso".', true);
       return null;
     }
     const now = new Date().toISOString();
     const id = 'copy_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
     const defaultName = (cloneCurrent ? 'Cópia ' : 'Rascunho ') + (curPrancha.code || 'Prancha') + ' · ' + new Date().toLocaleDateString('pt-BR');
     const finalName = String(name || '').trim() || defaultName;
-    const chUnit = getActiveChillerUnit();
+    const chUnit = (!targetPranchaId || String(targetPranchaId) === String(activePranchaId)) ? getActiveChillerUnit() : null;
 
     const tagStatuses = {};
     const markups = {};
@@ -782,8 +805,11 @@
           if (isValveTagCode(t.tag)) {
             const vm = findValveStatusRecord(t.tag);
             if (vm && !vm.deleted) {
-              const vKey = getValveMarkupKey(t.tag);
-              markups[vKey] = JSON.parse(JSON.stringify(vm));
+              const vKey = `valve::${activeDhId || 'dh-04'}::${curPrancha.id || 'none'}::${normalizeTag(t.tag)}`;
+              const clonedValve = JSON.parse(JSON.stringify(vm));
+              clonedValve.id = vKey;
+              clonedValve.pageNum = pranchaPageNum;
+              markups[vKey] = clonedValve;
             }
           } else {
             const sp = findSpoolByTag(t.tag);
@@ -796,13 +822,14 @@
                 installedDate: sp.installedDate || '',
                 receivedDate: sp.receivedDate || '',
                 notes: sp.notes || '',
+                pranchaObs: sp.pranchaObs || '',
                 updatedAt: sp.updatedAt || now
               };
             }
           }
         }
-        // Snapshot de todas as marcações 2D (tubos, regiões/cavaletes, pins)
-        const curMarkups = Object.values(markupsMap).filter(m => isMarkupOnActivePrancha(m));
+        // Snapshot de todas as marcações 2D (tubos, regiões/cavaletes, textos), sem duplicar valve-status
+        const curMarkups = Object.values(markupsMap).filter(m => isMarkupOnActivePrancha(m) && m.kind !== 'valve-status');
         for (const m of curMarkups) {
           const cloneObj = JSON.parse(JSON.stringify(m));
           const newMkId = 'cmk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
@@ -823,7 +850,7 @@
       sourceType: 'project',
       dhId: activeDhId,
       dhCode: getActiveDhCode(),
-      sheetMode: isSupportMode() ? 'suportes' : 'pranchas',
+      sheetMode: chosenMode,
       pranchaId: curPrancha.id,
       pranchaCode: curPrancha.code || curPrancha.title || 'Prancha',
       pranchaTitle: curPrancha.title || curPrancha.code || 'Prancha',
@@ -1088,6 +1115,26 @@
     }
 
     const curPrancha = !activeCopyDoc ? getActiveSheetList().find(p => String(p.id) === String(activePranchaId)) : null;
+    const allPipeSheets = getPranchasList();
+    const allSupSheets = getSuportesList();
+    const hasAnySystemSheet = allPipeSheets.length > 0 || allSupSheets.length > 0;
+    const currentBlankVal = curPrancha ? `${isSupportMode() ? 'suportes' : 'pranchas'}::${curPrancha.id}` : '';
+    const blankSelectOptionsHtml = [
+      allPipeSheets.length
+        ? `<optgroup label="📐 Tubulação / Válvulas (${getActiveDhCode()})">${allPipeSheets.map(p => {
+          const val = `pranchas::${p.id}`;
+          const lbl = `${p.code || p.title || 'Prancha'}${p.area ? ` — ${p.area}` : ''}`;
+          return `<option value="${escHtml(val)}" ${val === currentBlankVal ? 'selected' : ''}>${escHtml(lbl)}</option>`;
+        }).join('')}</optgroup>`
+        : '',
+      allSupSheets.length
+        ? `<optgroup label="🔩 Suportes (${getActiveDhCode()})">${allSupSheets.map(p => {
+          const val = `suportes::${p.id}`;
+          const lbl = `${p.code || p.title || 'Prancha Suportes'}${p.area ? ` — ${p.area}` : ''}`;
+          return `<option value="${escHtml(val)}" ${val === currentBlankVal ? 'selected' : ''}>${escHtml(lbl)}</option>`;
+        }).join('')}</optgroup>`
+        : ''
+    ].filter(Boolean).join('');
     const copies = Object.values(copySessionsMap || {}).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     const curSheetLabel = curPrancha ? `${getActiveDhCode()} · ${curPrancha.code}` : 'Nenhuma prancha aberta';
 
@@ -1132,8 +1179,9 @@
           <div class="pv-copy-cards">
             <div class="pv-copy-card">
               <div class="pv-copy-card-title">✨ Nova Cópia em Branco</div>
-              <p>Abre uma cópia limpa de <b>${escHtml(curSheetLabel)}</b> sem nenhuma pintura atual.</p>
-              <button type="button" class="pv-btn primary" id="pvCopyStartBlank" ${!curPrancha ? 'disabled' : ''}>Criar em Branco</button>
+              <p>Escolha qualquer prancha do sistema para abrir <b>zerada</b>, sem marcações oficiais, e riscar/escrever livremente.</p>
+              ${hasAnySystemSheet ? `<select id="pvCopyBlankSheetSelect" class="pv-copy-select" title="Escolha qual prancha do sistema abrir zerada">${blankSelectOptionsHtml}</select>` : ''}
+              <button type="button" class="pv-btn primary" id="pvCopyStartBlank" ${!hasAnySystemSheet ? 'disabled' : ''}>Criar em Branco</button>
             </div>
 
             <div class="pv-copy-card">
@@ -1175,8 +1223,12 @@
     if ($('pvCopyStartBlank')) {
       $('pvCopyStartBlank').onclick = async () => {
         const nm = getNameVal();
+        const selVal = String($('pvCopyBlankSheetSelect')?.value || '');
+        const sepIdx = selVal.indexOf('::');
+        const targetSheetMode = sepIdx > 0 ? selVal.slice(0, sepIdx) : null;
+        const targetPranchaId = sepIdx > 0 ? selVal.slice(sepIdx + 2) : null;
         closeModal();
-        await createProjectCopySession({ name: nm, cloneCurrent: false });
+        await createProjectCopySession({ name: nm, cloneCurrent: false, targetSheetMode, targetPranchaId });
       };
     }
     if ($('pvCopyStartClone')) {
@@ -2327,6 +2379,7 @@
   function matchesKindFilter(m) {
     if (pranchaKindFilter === 'all') return true;
     if (!m) return false;
+    if (m.kind === 'text') return true;
     if (pranchaKindFilter === 'cavalete') return m.kind === 'region';
     if (pranchaKindFilter === 'spools') return !!m.linkedTag || !!m.isAutoTraced;
     if (pranchaKindFilter === 'straight') {
@@ -4171,12 +4224,12 @@
     const vw = vpEl ? Math.max(100, vpEl.clientWidth) : 1024;
     const vh = vpEl ? Math.max(100, vpEl.clientHeight) : 768;
     const dpr = getHiResEffectiveDpr(vw, vh, isTouch);
-    // Ativa overlay vetorial HD sempre que o zoom superar a resolução nativa do canvas base
-    if (pranchaZoom * dpr <= 1.05) return;
+    // Ativa overlay vetorial HD sempre que o zoom se aproximar ou superar a resolução nativa do canvas base
+    if (pranchaZoom * dpr <= 0.85) return;
     const pageKey = `${getActivePranchaKey()}::p${pranchaPageNum}`;
     const isHeavy = isTouch && hiResHeavyPageKeys.has(pageKey);
     // Em PDFs CAD pesados no tablet, usa apenas um debounce um pouco maior ao parar o dedo (sem nunca desligar o HD)
-    const delayMs = isTouch ? (isHeavy ? 420 : 260) : 200;
+    const delayMs = isTouch ? (isHeavy ? 380 : 240) : 140;
     hiResTimer = setTimeout(() => {
       hiResTimer = null;
       if (pranchaInteracting) return;
@@ -4196,49 +4249,81 @@
     const vh = Math.max(100, vpEl.clientHeight);
     const dpr = getHiResEffectiveDpr(vw, vh, isTouch);
 
-    // Escala vetorial real do PDF na tela atual
-    const effectiveScale = pranchaBaseScale * pranchaZoom * dpr;
-    const vp = pranchaPdfPage.getViewport({ scale: effectiveScale });
+    // Captura snapshot consistente do estado de zoom/pan para este tile
+    const snapZoom = pranchaZoom;
+    const snapPanX = pranchaPanX;
+    const snapPanY = pranchaPanY;
+
+    // Escala vetorial real do PDF na tela atual, protegida contra estouro de canvas interno do pdf.js em zooms extremos
+    const vp1 = pranchaPdfPage.getViewport({ scale: 1 });
+    const desiredScale = pranchaBaseScale * snapZoom * dpr;
+    const maxVpDim = isTouch ? 16000 : 28000;
+    const maxSafeScale = maxVpDim / Math.max(1, vp1.width, vp1.height);
+    const renderScale = Math.min(desiredScale, maxSafeScale);
+    const postScale = desiredScale / Math.max(0.0001, renderScale);
+    const vp = pranchaPdfPage.getViewport({ scale: renderScale });
 
     const targetW = Math.round(vw * dpr);
     const targetH = Math.round(vh * dpr);
-    if (hi.width !== targetW) hi.width = targetW;
-    if (hi.height !== targetH) hi.height = targetH;
-    hi.style.width = vw + 'px';
-    hi.style.height = vh + 'px';
+    if (targetW < 10 || targetH < 10) return;
 
-    const ctx = hi.getContext('2d', { alpha: false });
+    // Renderiza em canvas offscreen recém-criado para evitar corrupção de clip/transform após cancelamentos de zoom
+    const tmp = document.createElement('canvas');
+    tmp.width = targetW;
+    tmp.height = targetH;
+    const ctx = tmp.getContext('2d', { alpha: false });
+    if (!ctx) return;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#cbd5e1';
-    ctx.fillRect(0, 0, hi.width, hi.height);
+    ctx.fillRect(0, 0, targetW, targetH);
 
-    // Fundo branco apenas na área da folha
-    const sheetX = pranchaPanX * dpr;
-    const sheetY = pranchaPanY * dpr;
-    const sheetW = pranchaBaseW * pranchaZoom * dpr;
-    const sheetH = pranchaBaseH * pranchaZoom * dpr;
+    // Fundo branco e clip apenas na área exata da folha
+    const sheetX = snapPanX * dpr;
+    const sheetY = snapPanY * dpr;
+    const sheetW = pranchaBaseW * snapZoom * dpr;
+    const sheetH = pranchaBaseH * snapZoom * dpr;
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(sheetX, sheetY, sheetW, sheetH);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(sheetX, sheetY, sheetW, sheetH);
+    ctx.clip();
 
     const t0 = performance.now();
     try {
       hiResRenderTask = pranchaPdfPage.render({
         canvasContext: ctx,
         viewport: vp,
-        transform: [1, 0, 0, 1, sheetX, sheetY]
+        transform: [postScale, 0, 0, postScale, sheetX, sheetY]
       });
       await hiResRenderTask.promise;
       hiResRenderTask = null;
+      ctx.restore();
       const elapsed = performance.now() - t0;
       if (isTouch && elapsed > 380) {
         hiResHeavyPageKeys.add(`${getActivePranchaKey()}::p${pranchaPageNum}`);
       }
       if (myToken === hiResToken && !pranchaInteracting) {
-        hi.style.opacity = '1';
+        if (hi.width !== targetW) hi.width = targetW;
+        if (hi.height !== targetH) hi.height = targetH;
+        hi.style.width = vw + 'px';
+        hi.style.height = vh + 'px';
+        const hctx = hi.getContext('2d', { alpha: false });
+        if (hctx) {
+          hctx.setTransform(1, 0, 0, 1, 0, 0);
+          hctx.drawImage(tmp, 0, 0);
+          hi.style.opacity = '1';
+        }
       }
     } catch (e) {
       if (e?.name !== 'RenderingCancelledException') {
         console.warn('ProjetosVistas: hi-res render aviso:', e);
       }
+    } finally {
+      tmp.width = 0;
+      tmp.height = 0;
     }
   }
 
@@ -4261,7 +4346,7 @@
     // Casa TAGs reais de equipamento Chiller (ex: CH-4-4.1-1, CH-SC-Z-2-1, CH-SC2-1), ignorando válvulas (EV-CH-..., VBO-CH-..., sufixo -01..-09)
     const CHILLER_EQUIP_RE = /(?:^|[\s(,;])(CH-[A-Z0-9]+(?:[-.][A-Z0-9]+)+)(?=$|[\s),;])/gi;
     const supportMode = isSupportMode();
-    const VALVE_TAG_RE = /\b(?:VBO|VEF|VBL|VRE|VGV|VGL|VRT|VMO|VPC|VPR|VAG)-[A-Z0-9]+(?:[.-][A-Z0-9]+)+\b/gi;
+    const VALVE_TAG_RE = /\b(?:VBO|VEF|VBL|VRE|VGV|VGL|VRT|VMO|VPC|VPR|VAG|EV)-[A-Z0-9]+(?:[.-][A-Z0-9]+)+\b/gi;
     const valveTags = [];
     const seenValves = [];
     // Deduplica apenas caixas realmente coincidentes/sobrepostas (ex.: texto + anotação SHX no mesmo ponto),
@@ -4514,10 +4599,17 @@
       });
     }
 
-    // Em plantas executivas (DE-TUB) ou pranchas sem números de spool, permite marcar válvulas (VBO/VEF...)
-    // apenas visualmente no projeto (salvas em prancha_markups_v1, sem entrar na Lista de Spools).
-    if (!supportMode && valveTags.length && (pranchaTags.length === 0 || /^DE-TUB/i.test(String(prancha?.code || '')))) {
-      pranchaTags = valveTags;
+    // Em plantas executivas (DE-TUB) ou pranchas sem números de spool, usa as válvulas (VBO/VEF/EV...);
+    // em pranchas mistas (ou cópias livres) que contêm spools E válvulas, mescla ambas para permitir marcar válvulas também!
+    if (!supportMode && valveTags.length) {
+      if (pranchaTags.length === 0 || /DE-TUB/i.test(String(prancha?.code || prancha?.title || ''))) {
+        pranchaTags = valveTags;
+      } else {
+        for (const vt of valveTags) {
+          const overlapsExisting = pranchaTags.some(p => isSameTagPosition(p, vt.xPct, vt.yPct, vt.wPct, vt.hPct));
+          if (!overlapsExisting) pranchaTags.push(vt);
+        }
+      }
     }
 
     // Quando o mesmo número de TAG/tubo/suporte repete na prancha (ex.: vários tubos 1574 ou suportes ST-0012),
@@ -4764,13 +4856,16 @@
       }
       const st = STATUS_META[stKey] || STATUS_META['not-started'];
       const isSelected = pranchaSelectedTag === t.tag;
+      const manualObs = isManualTagObservation(t.tag, sp) ? getTagObservationText(t.tag, sp) : '';
+      const obsTitleSuffix = manualObs ? ` · 💬 Obs: ${manualObs}` : '';
+      const obsDotHtml = manualObs ? `<span class="pv-hotspot-note-dot" aria-hidden="true">💬</span>` : '';
       const boxStyle = pranchaTagStyle === 'clean'
         ? `left:${(t.xPct * 100).toFixed(3)}%;top:${(t.yPct * 100).toFixed(3)}%;width:${((t.wPct || 0.012) * 100).toFixed(3)}%;height:${((t.hPct || 0.009) * 100).toFixed(3)}%;--pv-c:${st.css};--pv-bg:${st.bg};--pv-bd:${st.border};`
         : `left:${(t.xPct * 100).toFixed(3)}%;top:${(t.yPct * 100).toFixed(3)}%;--pv-c:${st.css};--pv-bg:${st.bg};--pv-bd:${st.border};`;
       const innerTxt = pranchaTagStyle === 'clean'
-        ? ''
-        : `${escHtml(t.tag)}${ratioBadge ? ` ${ratioBadge}` : ''}`;
-      return `<button type="button" class="pv-hotspot ${pranchaTagStyle === 'clean' ? 'is-clean' : 'is-pill'} ${hasFilter ? 'is-filter-match' : ''} ${isSelected ? 'is-selected' : ''} st-${stKey}" data-pv-tag="${escHtml(t.tag)}" data-pv-idx="${idx}" style="${boxStyle}" title="TAG ${escHtml(t.tag)} · ${st.label}${escHtml(stockTitleSuffix)}">${innerTxt}</button>`;
+        ? obsDotHtml
+        : `${escHtml(t.tag)}${ratioBadge ? ` ${ratioBadge}` : ''}${obsDotHtml}`;
+      return `<button type="button" class="pv-hotspot ${pranchaTagStyle === 'clean' ? 'is-clean' : 'is-pill'} ${hasFilter ? 'is-filter-match' : ''} ${isSelected ? 'is-selected' : ''} ${manualObs ? 'has-notes' : ''} st-${stKey}" data-pv-tag="${escHtml(t.tag)}" data-pv-idx="${idx}" style="${boxStyle}" title="TAG ${escHtml(t.tag)} · ${st.label}${escHtml(stockTitleSuffix)}${escHtml(obsTitleSuffix)}">${innerTxt}</button>`;
     }).join('');
 
     layer.querySelectorAll('.pv-hotspot').forEach(btn => {
@@ -6236,6 +6331,105 @@
     }
   }
 
+  function getTagObservationText(tag, sp = null) {
+    const rec = sp || findSpoolByTag(tag);
+    if (rec && String(rec.pranchaObs || '').trim()) return String(rec.pranchaObs).trim();
+    if (isValveTagCode(tag)) {
+      const vm = findValveStatusRecord(tag);
+      if (vm && String(vm.pranchaObs || '').trim()) return String(vm.pranchaObs).trim();
+    }
+    return '';
+  }
+
+  function isManualTagObservation(tag, sp = null) {
+    return Boolean(getTagObservationText(tag, sp));
+  }
+
+  function saveTagObservation(tag, rawText, areaName = '') {
+    const trimmed = String(rawText || '').trim();
+    const now = new Date().toISOString();
+    const isSup = isSupportMode();
+    const isValve = !isSup && isValveTagCode(tag);
+
+    if (isCopyMode()) {
+      const copy = getActiveCopy();
+      if (!copy) return;
+      if (isValve) {
+        const vKey = getValveMarkupKey(tag);
+        if (!copy.markups) copy.markups = {};
+        const prev = copy.markups[vKey] || {
+          id: vKey,
+          pranchaKey: getActivePranchaKey(),
+          pageNum: pranchaPageNum,
+          kind: 'valve-status',
+          tag: String(tag).trim(),
+          status: 'not-started'
+        };
+        prev.pranchaObs = trimmed;
+        prev.updatedAt = now;
+        copy.markups[vKey] = prev;
+      } else {
+        const key = getCopyTagKey(tag);
+        if (!copy.tagStatuses) copy.tagStatuses = {};
+        const prev = copy.tagStatuses[key] || {
+          tag: String(tag).trim(),
+          status: 'not-started'
+        };
+        prev.pranchaObs = trimmed;
+        prev.updatedAt = now;
+        copy.tagStatuses[key] = prev;
+      }
+      copy.updatedAt = now;
+      saveCopiesLocal();
+      renderPranchaHotspots();
+      renderPranchaTagsPanel();
+      renderCopyBanner();
+      showTagInspectorCard(tag, areaName);
+      if (typeof toast === 'function') toast(trimmed ? `💬 Observação da TAG ${tag} salva na cópia!` : `Observação da TAG ${tag} removida.`);
+      return;
+    }
+
+    if (isValve) {
+      const store = getActiveMarkupsStore();
+      const vKey = getValveMarkupKey(tag);
+      const curPrancha = getCurrentPranchaObj();
+      const prev = findValveStatusRecord(tag) || store[vKey] || {
+        id: vKey,
+        pranchaKey: getActivePranchaKey(),
+        pranchaCode: curPrancha?.code || '',
+        pageNum: pranchaPageNum,
+        kind: 'valve-status',
+        tag: String(tag).trim(),
+        status: 'not-started'
+      };
+      prev.pranchaObs = trimmed;
+      prev.updatedAt = now;
+      prev.deleted = false;
+      store[prev.id || vKey] = prev;
+      persistActiveMarkups();
+      renderPranchaHotspots();
+      renderPranchaTagsPanel();
+      showTagInspectorCard(tag, areaName);
+      if (typeof toast === 'function') toast(trimmed ? `💬 Observação da válvula ${tag} salva!` : `Observação da válvula ${tag} removida.`);
+      return;
+    }
+
+    const sp = ensureSpoolForTag(tag, areaName || getCurrentPranchaObj()?.area || '');
+    if (!sp) return;
+    sp.pranchaObs = trimmed;
+    sp.updatedAt = now;
+    if (isSup) {
+      if (typeof spoolSaveAuxiliary === 'function') spoolSaveAuxiliary();
+    } else if (typeof spoolSaveAll === 'function' && typeof spoolDb !== 'undefined') {
+      spoolSaveAll(spoolDb);
+    }
+    if (typeof renderSpools === 'function') renderSpools();
+    renderPranchaHotspots();
+    renderPranchaTagsPanel();
+    showTagInspectorCard(tag, areaName);
+    if (typeof toast === 'function') toast(trimmed ? `💬 Observação de ${tag} salva!` : `Observação de ${tag} removida.`);
+  }
+
   function showTagInspectorCard(tag, areaName = '') {
     const card = $('pvTagCard');
     if (!card) return;
@@ -6343,6 +6537,14 @@
         <button type="button" class="pv-st-btn ${sp?.status === 'rejected' ? 'active-red' : ''}" data-pv-st="rejected">🔴 Reprovar</button>
         <button type="button" class="pv-st-btn ${sp?.status === 'returned' ? 'active-orange' : ''}" data-pv-st="returned">↩️ Devolver</button>
         <button type="button" class="pv-st-btn ${sp?.status === 'not-started' ? 'active-gray' : ''}" data-pv-st="not-started" style="grid-column:1/-1;">⚪ Pendente</button>
+      </div>
+      <div class="pv-obs-box">
+        <label for="pvTagNotesInput">💬 Observação ${isCopyMode() ? '<span class="pv-obs-badge-copy">Cópia</span>' : ''}</label>
+        <textarea id="pvTagNotesInput" rows="2" placeholder="Escreva uma observação para este ${isSup ? 'suporte' : (isValveTagCode(tag) ? 'item/válvula' : 'spool')}... (Ctrl+Enter salva)">${escHtml(getTagObservationText(tag, sp))}</textarea>
+        <div class="pv-obs-actions">
+          <button type="button" class="pv-btn small primary" id="pvTagNotesSaveBtn">💾 Salvar Obs.</button>
+          ${getTagObservationText(tag, sp) ? `<button type="button" class="pv-btn small" id="pvTagNotesClearBtn" title="Limpar observação">✕ Limpar</button>` : ''}
+        </div>
       </div>
       <div class="pv-card-actions">
         ${!isSup && !isValveTagCode(tag) ? `<button type="button" class="pv-btn" id="pvQuickReceiveTagBtn" style="background:#fef3c7;color:#92400e;border-color:#f59e0b;font-weight:800;">📥 Receber ${escHtml(baseTagStr)}</button>` : ''}
@@ -6455,6 +6657,21 @@
       pranchaSelectedTag = null;
       renderPranchaHotspots();
     };
+    const notesInput = $('pvTagNotesInput');
+    const notesSaveBtn = $('pvTagNotesSaveBtn');
+    const notesClearBtn = $('pvTagNotesClearBtn');
+    if (notesSaveBtn && notesInput) {
+      notesSaveBtn.onclick = () => saveTagObservation(tag, notesInput.value, areaName);
+      notesInput.onkeydown = ev => {
+        if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+          ev.preventDefault();
+          saveTagObservation(tag, notesInput.value, areaName);
+        }
+      };
+    }
+    if (notesClearBtn) {
+      notesClearBtn.onclick = () => saveTagObservation(tag, '', areaName);
+    }
     card.querySelectorAll('[data-pv-st]').forEach(btn => {
       btn.onclick = () => {
         applyStatusToTag(tag, btn.dataset.pvSt, areaName || curPrancha?.area || '');
@@ -7270,10 +7487,33 @@
     const parts = [];
 
     for (const m of list) {
+      const isSel = pranchaSelectedMarkupId === m.id;
+      if (m.kind === 'text' && String(m.text || '').trim()) {
+        const lines = String(m.text).split(/\r?\n/).filter((l, idx, arr) => l.length > 0 || (idx > 0 && idx < arr.length - 1));
+        if (!lines.length) continue;
+        const fontSz = Math.max(5, Math.min(28, Number(m.fontSize) || 11));
+        const lineH = fontSz * 1.28;
+        const padX = fontSz * 0.48;
+        const padY = fontSz * 0.34;
+        const maxChars = Math.max(...lines.map(l => l.length), 1);
+        const boxW = Math.max(fontSz * 2.2, maxChars * fontSz * 0.58 + padX * 2);
+        const boxH = lines.length * lineH + padY * 2;
+        const x = (Number(m.xPct) || 0) * pranchaBaseW;
+        const y = (Number(m.yPct) || 0) * pranchaBaseH;
+        const col = m.color || '#dc2626';
+        const borderW = Math.max(0.8, fontSz * 0.11);
+        const tspans = lines.map((ln, idx) =>
+          `<tspan x="${(x + padX).toFixed(1)}" dy="${idx === 0 ? (padY + fontSz * 0.88).toFixed(1) : lineH.toFixed(1)}">${escHtml(ln)}</tspan>`
+        ).join('');
+        parts.push(`<g class="pv-mk-text ${isSel ? 'is-sel' : ''}" data-mk-id="${escHtml(m.id)}" data-mk-kind="text">
+          <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${boxW.toFixed(1)}" height="${boxH.toFixed(1)}" rx="${Math.max(2, fontSz * 0.28).toFixed(1)}" fill="#ffffff" fill-opacity="0.93" stroke="${col}" stroke-width="${borderW.toFixed(1)}" />
+          <text x="${(x + padX).toFixed(1)}" y="${y.toFixed(1)}" fill="${col}" stroke="none" font-size="${fontSz.toFixed(1)}" font-weight="700" font-family="system-ui, -apple-system, Segoe UI, sans-serif">${tspans}</text>
+        </g>`);
+        continue;
+      }
       const stKey = getMarkupVisualStatusKey(m);
       if (!matchesStatusFilter(stKey) || !matchesKindFilter(m)) continue;
       const st = STATUS_META[stKey] || STATUS_META['not-started'];
-      const isSel = pranchaSelectedMarkupId === m.id;
       const strokeW = Math.max(0.8, Math.min(10, (m.thickness || 1.4)));
       if (m.kind === 'pipe' && Array.isArray(m.points) && m.points.length >= 2) {
         const ptsAttr = m.points.map(([xp, yp]) => `${(xp * pranchaBaseW).toFixed(1)},${(yp * pranchaBaseH).toFixed(1)}`).join(' ');
@@ -7319,7 +7559,7 @@
         const store = getActiveMarkupsStore();
         const m = store[id] || Array.from(autoTracedByTag.values()).find(x => x.id === id);
         if (!m) return;
-        if (pranchaTool === 'mark') {
+        if (pranchaTool === 'mark' && m.kind !== 'text') {
           if (m.linkedTag) {
             const curPrancha = getCurrentPranchaObj();
             applyStatusToTag(m.linkedTag, pranchaMarkStatus, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
@@ -7378,7 +7618,10 @@
       return;
     }
     let axPct = 0.5, ayPct = 0.5;
-    if (m.kind === 'region' && Array.isArray(m.rect) && m.rect.length === 4) {
+    if (m.kind === 'text') {
+      axPct = Number(m.xPct) || 0.5;
+      ayPct = Number(m.yPct) || 0.5;
+    } else if (m.kind === 'region' && Array.isArray(m.rect) && m.rect.length === 4) {
       axPct = m.rect[0] + m.rect[2];
       ayPct = m.rect[1];
     } else if (m.kind === 'pipe' && Array.isArray(m.points) && m.points.length >= 2) {
@@ -7395,19 +7638,32 @@
 
     if (pop.dataset.mkId !== m.id) {
       pop.dataset.mkId = m.id;
-      pop.innerHTML = `
-        <div class="pv-mk-pop-grp">
-          <button type="button" class="pv-mk-act-btn is-blue" id="pvMkQuickToday" title="Marcar como Instalado Hoje (Azul)">🔵 Hoje</button>
-          <button type="button" class="pv-mk-act-btn is-green" id="pvMkQuickPrev" title="Marcar como Instalado Anterior (Verde)">🟢 Anterior</button>
-          <button type="button" class="pv-mk-del-btn" id="pvMkQuickDel" title="Cancelar esta marcação">✕ Cancelar</button>
-        </div>
-      `;
-      const btnToday = $('pvMkQuickToday');
-      if (btnToday) btnToday.onclick = ev => { ev.stopPropagation(); updateMarkupStatus(m.id, 'installed-today'); };
-      const btnPrev = $('pvMkQuickPrev');
-      if (btnPrev) btnPrev.onclick = ev => { ev.stopPropagation(); updateMarkupStatus(m.id, 'installed-prev'); };
-      const btnDel = $('pvMkQuickDel');
-      if (btnDel) btnDel.onclick = ev => { ev.stopPropagation(); deleteMarkupById(m.id); };
+      if (m.kind === 'text') {
+        pop.innerHTML = `
+          <div class="pv-mk-pop-grp">
+            <button type="button" class="pv-mk-act-btn is-blue" id="pvMkQuickEditText" title="Editar esta anotação">✏️ Editar</button>
+            <button type="button" class="pv-mk-del-btn" id="pvMkQuickDel" title="Apagar esta anotação">✕ Apagar</button>
+          </div>
+        `;
+        const btnEdit = $('pvMkQuickEditText');
+        if (btnEdit) btnEdit.onclick = ev => { ev.stopPropagation(); openInlineTextNoteEditor(m.xPct, m.yPct, m); };
+        const btnDel = $('pvMkQuickDel');
+        if (btnDel) btnDel.onclick = ev => { ev.stopPropagation(); deleteMarkupById(m.id); };
+      } else {
+        pop.innerHTML = `
+          <div class="pv-mk-pop-grp">
+            <button type="button" class="pv-mk-act-btn is-blue" id="pvMkQuickToday" title="Marcar como Instalado Hoje (Azul)">🔵 Hoje</button>
+            <button type="button" class="pv-mk-act-btn is-green" id="pvMkQuickPrev" title="Marcar como Instalado Anterior (Verde)">🟢 Anterior</button>
+            <button type="button" class="pv-mk-del-btn" id="pvMkQuickDel" title="Cancelar esta marcação">✕ Cancelar</button>
+          </div>
+        `;
+        const btnToday = $('pvMkQuickToday');
+        if (btnToday) btnToday.onclick = ev => { ev.stopPropagation(); updateMarkupStatus(m.id, 'installed-today'); };
+        const btnPrev = $('pvMkQuickPrev');
+        if (btnPrev) btnPrev.onclick = ev => { ev.stopPropagation(); updateMarkupStatus(m.id, 'installed-prev'); };
+        const btnDel = $('pvMkQuickDel');
+        if (btnDel) btnDel.onclick = ev => { ev.stopPropagation(); deleteMarkupById(m.id); };
+      }
     }
     pop.style.left = clampedX.toFixed(1) + 'px';
     pop.style.top = clampedY.toFixed(1) + 'px';
@@ -7440,9 +7696,252 @@
     if (pranchaSelectedMarkupId === id) showMarkupInspectorCard(m);
   }
 
+  const TEXT_NOTE_COLORS = [
+    { hex: '#dc2626', label: 'Vermelho' },
+    { hex: '#1d4ed8', label: 'Azul' },
+    { hex: '#15803d', label: 'Verde' },
+    { hex: '#d97706', label: 'Laranja' },
+    { hex: '#7c3aed', label: 'Roxo' },
+    { hex: '#0f172a', label: 'Preto' }
+  ];
+
+  function closeInlineTextNoteEditor() {
+    const pop = $('pvTextEditorPop');
+    if (pop) {
+      pop.hidden = true;
+      pop.innerHTML = '';
+    }
+  }
+
+  function openInlineTextNoteEditor(xPct, yPct, existingMarkup = null) {
+    const pop = $('pvTextEditorPop');
+    const vp = $('pvViewport');
+    if (!pop || !vp) return;
+    let chosenColor = existingMarkup?.color || pranchaTextColor || '#dc2626';
+    let chosenSize = Number(existingMarkup?.fontSize) || pranchaTextSize || 11;
+
+    const px = xPct * pranchaBaseW * pranchaZoom + pranchaPanX;
+    const py = yPct * pranchaBaseH * pranchaZoom + pranchaPanY;
+    const vw = vp.clientWidth || 600;
+    const vh = vp.clientHeight || 400;
+    const left = Math.max(12, Math.min(vw - 292, px));
+    const top = Math.max(12, Math.min(vh - 185, py));
+
+    pop.innerHTML = `
+      <div class="pv-text-ed-head">
+        <strong>${existingMarkup ? '✏️ Editar Anotação' : '📝 Escrever na Planta'}</strong>
+        <button type="button" class="pv-card-x" id="pvTextEdClose" aria-label="Fechar">×</button>
+      </div>
+      <textarea id="pvTextEdInput" rows="3" placeholder="Digite a anotação... (Enter salva · Shift+Enter quebra linha)">${escHtml(existingMarkup?.text || '')}</textarea>
+      <div class="pv-text-ed-opts">
+        <div class="pv-text-ed-colors">
+          ${TEXT_NOTE_COLORS.map(c => `<button type="button" class="pv-color-dot ${c.hex === chosenColor ? 'on' : ''}" data-tc="${c.hex}" style="background:${c.hex};" title="${c.label}"></button>`).join('')}
+        </div>
+        <div class="pv-text-ed-sizes">
+          <button type="button" class="pv-btn small ${chosenSize <= 9 ? 'on' : ''}" data-ts="8" title="Texto pequeno">P</button>
+          <button type="button" class="pv-btn small ${chosenSize > 9 && chosenSize <= 13 ? 'on' : ''}" data-ts="11" title="Texto médio">M</button>
+          <button type="button" class="pv-btn small ${chosenSize > 13 ? 'on' : ''}" data-ts="16" title="Texto grande">G</button>
+        </div>
+      </div>
+      <div class="pv-text-ed-foot">
+        <button type="button" class="pv-btn small" id="pvTextEdCancel">Cancelar</button>
+        <button type="button" class="pv-btn small primary" id="pvTextEdSave">💾 Salvar</button>
+      </div>
+    `;
+    pop.style.left = `${left.toFixed(0)}px`;
+    pop.style.top = `${top.toFixed(0)}px`;
+    pop.hidden = false;
+
+    const input = $('pvTextEdInput');
+    if (input) {
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+
+    pop.querySelectorAll('[data-tc]').forEach(btn => {
+      btn.onclick = ev => {
+        ev.stopPropagation();
+        chosenColor = btn.dataset.tc;
+        pranchaTextColor = chosenColor;
+        pop.querySelectorAll('[data-tc]').forEach(b => b.classList.toggle('on', b.dataset.tc === chosenColor));
+        document.querySelectorAll('[data-pv-tcolor]').forEach(b => b.classList.toggle('on', b.dataset.pvTcolor === chosenColor));
+      };
+    });
+    pop.querySelectorAll('[data-ts]').forEach(btn => {
+      btn.onclick = ev => {
+        ev.stopPropagation();
+        chosenSize = parseFloat(btn.dataset.ts) || 11;
+        pranchaTextSize = chosenSize;
+        pop.querySelectorAll('[data-ts]').forEach(b => b.classList.toggle('on', parseFloat(b.dataset.ts) === chosenSize));
+        document.querySelectorAll('[data-pv-tsize]').forEach(b => b.classList.toggle('on', parseFloat(b.dataset.pvTsize) === chosenSize));
+      };
+    });
+
+    const commit = () => {
+      const val = String(input?.value || '').trim();
+      closeInlineTextNoteEditor();
+      if (!val) {
+        if (existingMarkup) deleteMarkupById(existingMarkup.id);
+        return;
+      }
+      const store = getActiveMarkupsStore();
+      const now = new Date().toISOString();
+      const curPrancha = getCurrentPranchaObj();
+      if (existingMarkup && store[existingMarkup.id]) {
+        const m = store[existingMarkup.id];
+        m.text = val;
+        m.label = val.split(/\r?\n/)[0].slice(0, 40);
+        m.color = chosenColor;
+        m.fontSize = chosenSize;
+        m.updatedAt = now;
+        persistActiveMarkups();
+        renderPranchaMarkups();
+        if (pranchaSelectedMarkupId === m.id) showMarkupInspectorCard(m);
+        if (isCopyMode()) renderCopyBanner();
+        setStatusMsg(`📝 Anotação atualizada.`);
+      } else {
+        const id = 'mk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+        store[id] = {
+          id,
+          pranchaKey: getActivePranchaKey(),
+          pranchaCode: curPrancha?.code || '',
+          pageNum: pranchaPageNum,
+          kind: 'text',
+          xPct,
+          yPct,
+          text: val,
+          label: val.split(/\r?\n/)[0].slice(0, 40),
+          color: chosenColor,
+          fontSize: chosenSize,
+          status: 'note',
+          updatedAt: now
+        };
+        pranchaSelectedMarkupId = id;
+        persistActiveMarkups();
+        renderPranchaMarkups();
+        if (isCopyMode()) renderCopyBanner();
+        setStatusMsg(`📝 Anotação adicionada na planta. Arraste o texto para reposicionar.`);
+      }
+    };
+
+    if ($('pvTextEdClose')) $('pvTextEdClose').onclick = ev => { ev.stopPropagation(); closeInlineTextNoteEditor(); };
+    if ($('pvTextEdCancel')) $('pvTextEdCancel').onclick = ev => { ev.stopPropagation(); closeInlineTextNoteEditor(); };
+    if ($('pvTextEdSave')) $('pvTextEdSave').onclick = ev => { ev.stopPropagation(); commit(); };
+    if (input) {
+      input.onkeydown = ev => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeInlineTextNoteEditor();
+        } else if (ev.key === 'Enter' && !ev.shiftKey) {
+          ev.preventDefault();
+          commit();
+        }
+      };
+    }
+  }
+
   function showMarkupInspectorCard(m) {
     const card = $('pvTagCard');
     if (!card || !m) return;
+    if (m.kind === 'text') {
+      const col = m.color || '#dc2626';
+      const fsz = Number(m.fontSize) || 11;
+      card.innerHTML = `
+        <div class="pv-card-head">
+          <div>
+            <span class="pv-st-badge" style="background:#f8fafc;color:${col};border-color:${col};">📝 Anotação Livre</span>
+            <h3>Texto na Planta</h3>
+          </div>
+          <button type="button" class="pv-card-x" id="pvTagCardClose" aria-label="Fechar">×</button>
+        </div>
+        <div class="pv-obs-box" style="margin-top:4px;">
+          <label for="pvMkTextEdit">Conteúdo do texto</label>
+          <textarea id="pvMkTextEdit" rows="3" placeholder="Digite o texto...">${escHtml(m.text || '')}</textarea>
+          <div class="pv-text-ed-opts" style="margin-top:6px;">
+            <div class="pv-text-ed-colors">
+              ${TEXT_NOTE_COLORS.map(c => `<button type="button" class="pv-color-dot ${c.hex === col ? 'on' : ''}" data-mk-tc="${c.hex}" style="background:${c.hex};" title="${c.label}"></button>`).join('')}
+            </div>
+            <div class="pv-text-ed-sizes">
+              <button type="button" class="pv-btn small ${fsz <= 9 ? 'on' : ''}" data-mk-ts="8">P</button>
+              <button type="button" class="pv-btn small ${fsz > 9 && fsz <= 13 ? 'on' : ''}" data-mk-ts="11">M</button>
+              <button type="button" class="pv-btn small ${fsz > 13 ? 'on' : ''}" data-mk-ts="16">G</button>
+            </div>
+          </div>
+          <small style="display:block;color:#64748b;margin-top:6px;">💡 Arraste o texto direto na planta para mudar de lugar.</small>
+        </div>
+        <div class="pv-card-actions" style="margin-top:10px;">
+          <button type="button" class="pv-btn primary" id="pvMkTextSave">💾 Salvar Texto</button>
+          <button type="button" class="pv-btn" id="pvMkDelete" style="color:#b91c1c;border-color:#fca5a5;">🗑️ Apagar</button>
+        </div>
+      `;
+      card.dataset.activeKey = `mk:${m.id}`;
+      card.hidden = false;
+      $('pvTagCardClose').onclick = () => {
+        card.hidden = true;
+        pranchaSelectedMarkupId = null;
+        renderPranchaMarkups();
+      };
+      card.querySelectorAll('[data-mk-tc]').forEach(btn => {
+        btn.onclick = () => {
+          m.color = btn.dataset.mkTc;
+          m.updatedAt = new Date().toISOString();
+          persistActiveMarkups();
+          renderPranchaMarkups();
+          showMarkupInspectorCard(m);
+        };
+      });
+      card.querySelectorAll('[data-mk-ts]').forEach(btn => {
+        btn.onclick = () => {
+          m.fontSize = parseFloat(btn.dataset.mkTs) || 11;
+          m.updatedAt = new Date().toISOString();
+          persistActiveMarkups();
+          renderPranchaMarkups();
+          showMarkupInspectorCard(m);
+        };
+      });
+      const saveTxt = () => {
+        const val = String($('pvMkTextEdit')?.value || '').trim();
+        if (!val) { deleteMarkupById(m.id); return; }
+        m.text = val;
+        m.label = val.split(/\r?\n/)[0].slice(0, 40);
+        m.updatedAt = new Date().toISOString();
+        persistActiveMarkups();
+        renderPranchaMarkups();
+        if (typeof toast === 'function') toast('Anotação atualizada!');
+      };
+      $('pvMkTextSave').onclick = saveTxt;
+      if ($('pvMkTextEdit')) {
+        $('pvMkTextEdit').onkeydown = ev => {
+          if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+            ev.preventDefault();
+            saveTxt();
+          }
+        };
+      }
+      $('pvMkDelete').onclick = () => deleteMarkupById(m.id);
+      const mkNotesInput = $('pvMkNotesInput');
+      const mkNotesSave = $('pvMkNotesSaveBtn');
+      const mkNotesClear = $('pvMkNotesClearBtn');
+      const saveMkNotes = (val) => {
+        m.notes = String(val || '').trim();
+        m.updatedAt = new Date().toISOString();
+        persistActiveMarkups();
+        renderPranchaMarkups();
+        showMarkupInspectorCard(m);
+        if (typeof toast === 'function') toast(m.notes ? '💬 Observação salva!' : 'Observação removida.');
+      };
+      if (mkNotesSave && mkNotesInput) {
+        mkNotesSave.onclick = () => saveMkNotes(mkNotesInput.value);
+        mkNotesInput.onkeydown = ev => {
+          if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+            ev.preventDefault();
+            saveMkNotes(mkNotesInput.value);
+          }
+        };
+      }
+      if (mkNotesClear) mkNotesClear.onclick = () => saveMkNotes('');
+      return;
+    }
     const stKey = getMarkupVisualStatusKey(m);
     const st = STATUS_META[stKey] || STATUS_META['not-started'];
     const kindLabel = m.kind === 'region' ? '🔧 Cavalete / Região' : (m.linkedTag ? `🧵 Tubo (TAG ${m.linkedTag})` : '📏 Tubo ≤ 2" / Encaminhamento');
@@ -7467,6 +7966,14 @@
         <button type="button" class="pv-st-btn ${stKey === 'received' ? 'active-amber' : ''}" data-mk-st="received">🟡 Recebido</button>
         <button type="button" class="pv-st-btn ${stKey === 'rejected' ? 'active-red' : ''}" data-mk-st="rejected">🔴 Reprovar</button>
         <button type="button" class="pv-st-btn ${stKey === 'not-started' ? 'active-gray' : ''}" data-mk-st="not-started">⚪ Pendente</button>
+      </div>
+      <div class="pv-obs-box">
+        <label for="pvMkNotesInput">💬 Observação</label>
+        <textarea id="pvMkNotesInput" rows="2" placeholder="Observação deste ${m.kind === 'region' ? 'cavalete / região' : 'trecho de tubo'}...">${escHtml(m.notes || '')}</textarea>
+        <div class="pv-obs-actions">
+          <button type="button" class="pv-btn small primary" id="pvMkNotesSaveBtn">💾 Salvar Obs.</button>
+          ${m.notes ? `<button type="button" class="pv-btn small" id="pvMkNotesClearBtn" title="Limpar observação">✕ Limpar</button>` : ''}
+        </div>
       </div>
       <div class="pv-card-actions">
         <button type="button" class="pv-btn" id="pvMkRename">✏️ Nome / TAG</button>
@@ -7504,6 +8011,27 @@
       showMarkupInspectorCard(m);
     };
     $('pvMkDelete').onclick = () => deleteMarkupById(m.id);
+    const mkNotesInput = $('pvMkNotesInput');
+    const mkNotesSave = $('pvMkNotesSaveBtn');
+    const mkNotesClear = $('pvMkNotesClearBtn');
+    const saveMkNotes = (val) => {
+      m.notes = String(val || '').trim();
+      m.updatedAt = new Date().toISOString();
+      persistActiveMarkups();
+      renderPranchaMarkups();
+      showMarkupInspectorCard(m);
+      if (typeof toast === 'function') toast(m.notes ? '💬 Observação salva!' : 'Observação removida.');
+    };
+    if (mkNotesSave && mkNotesInput) {
+      mkNotesSave.onclick = () => saveMkNotes(mkNotesInput.value);
+      mkNotesInput.onkeydown = ev => {
+        if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+          ev.preventDefault();
+          saveMkNotes(mkNotesInput.value);
+        }
+      };
+    }
+    if (mkNotesClear) mkNotesClear.onclick = () => saveMkNotes('');
   }
 
   function undoLastMarkup() {
@@ -7691,8 +8219,44 @@
     });
 
     vp.addEventListener('pointerdown', e => {
-      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-bar, .pv-mark-bar, .pv-touch-zoom, .pv-edge-toggle, .pv-chiller-modal-backdrop, button.pv-card-x')) return;
+      if (e.target.closest('.pv-tag-card, .pv-mk-popover, .pv-text-editor-pop, .pv-bar, .pv-mark-bar, .pv-touch-zoom, .pv-edge-toggle, .pv-chiller-modal-backdrop, button.pv-card-x')) return;
       if (chillerPinEditMode && e.target.closest('.pv-chiller-pin')) return;
+
+      // Arrastar anotação de texto existente para reposicionar (no modo pan ou texto)
+      const hitTextEl = e.target.closest('.pv-mk-text[data-mk-id]');
+      if (hitTextEl && e.button === 0 && (pranchaTool === 'pan' || pranchaTool === 'text')) {
+        const mkId = hitTextEl.dataset.mkId;
+        const store = getActiveMarkupsStore();
+        const m = store[mkId];
+        if (m && m.kind === 'text') {
+          const p = clientToPranchaPct(e.clientX, e.clientY);
+          if (p) {
+            draggingTextMarkup = {
+              id: mkId,
+              pointerId: e.pointerId,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              origXPct: Number(m.xPct) || 0,
+              origYPct: Number(m.yPct) || 0,
+              startXPct: p.xPct,
+              startYPct: p.yPct,
+              moved: false
+            };
+            try { vp.setPointerCapture(e.pointerId); } catch (_) { }
+            e.stopPropagation();
+            return;
+          }
+        }
+      }
+
+      // Modo Escrever Texto Livre: clique em qualquer ponto da planta abre editor flutuante
+      if (pranchaTool === 'text' && e.button === 0) {
+        const p = clientToPranchaPct(e.clientX, e.clientY);
+        if (!p) return;
+        e.stopPropagation();
+        openInlineTextNoteEditor(p.xPct, p.yPct, null);
+        return;
+      }
 
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -7803,6 +8367,24 @@
         return;
       }
 
+      if (draggingTextMarkup && e.pointerId === draggingTextMarkup.pointerId) {
+        const store = getActiveMarkupsStore();
+        const m = store[draggingTextMarkup.id];
+        if (m) {
+          const distPx = Math.hypot(e.clientX - draggingTextMarkup.startClientX, e.clientY - draggingTextMarkup.startClientY);
+          if (distPx >= 4) draggingTextMarkup.moved = true;
+          if (draggingTextMarkup.moved) {
+            const p = clientToPranchaPct(e.clientX, e.clientY);
+            if (p) {
+              m.xPct = Math.max(0.005, Math.min(0.96, draggingTextMarkup.origXPct + (p.xPct - draggingTextMarkup.startXPct)));
+              m.yPct = Math.max(0.005, Math.min(0.96, draggingTextMarkup.origYPct + (p.yPct - draggingTextMarkup.startYPct)));
+              renderPranchaMarkups();
+            }
+          }
+        }
+        return;
+      }
+
       if (draftShape) {
         const p = clientToPranchaPct(e.clientX, e.clientY);
         if (p) {
@@ -7838,6 +8420,26 @@
     });
 
     const endDrag = (e) => {
+      if (draggingTextMarkup && (!e || e.pointerId === draggingTextMarkup.pointerId)) {
+        const dtm = draggingTextMarkup;
+        draggingTextMarkup = null;
+        const store = getActiveMarkupsStore();
+        const m = store[dtm.id];
+        if (m) {
+          if (dtm.moved) {
+            m.updatedAt = new Date().toISOString();
+            persistActiveMarkups();
+            renderPranchaMarkups();
+            setStatusMsg('📝 Posição do texto atualizada.');
+          } else {
+            pranchaSelectedMarkupId = m.id;
+            renderPranchaMarkups();
+            showMarkupInspectorCard(m);
+          }
+        }
+        return;
+      }
+
       const wasInteractivePanOrPinch = Boolean(pinchState || dragMoved);
       if (e && activePointers.has(e.pointerId)) {
         activePointers.delete(e.pointerId);
@@ -9093,7 +9695,7 @@
       if (!window.ExcelJS && typeof ensureSpoolExcelLibrary === 'function') {
         await ensureSpoolExcelLibrary();
       }
-    } catch (_) {}
+    } catch (_) { }
 
     if (window.ExcelJS) {
       const wb = new ExcelJS.Workbook();
@@ -9251,14 +9853,14 @@
       };
       wsDet.columns = isSup
         ? [
-            { width: 18 }, { width: 14 }, { width: 17 }, { width: 12 }, { width: 22 },
-            { width: 26 }, { width: 22 }, { width: 17 }, { width: 17 }, { width: 20 }, { width: 34 }
-          ]
+          { width: 18 }, { width: 14 }, { width: 17 }, { width: 12 }, { width: 22 },
+          { width: 26 }, { width: 22 }, { width: 17 }, { width: 17 }, { width: 20 }, { width: 34 }
+        ]
         : [
-            { width: 18 }, { width: 17 }, { width: 12 }, { width: 22 }, { width: 26 },
-            { width: 22 }, { width: 20 }, { width: 13 }, { width: 16 }, { width: 17 },
-            { width: 17 }, { width: 20 }, { width: 34 }
-          ];
+          { width: 18 }, { width: 17 }, { width: 12 }, { width: 22 }, { width: 26 },
+          { width: 22 }, { width: 20 }, { width: 13 }, { width: 16 }, { width: 17 },
+          { width: 17 }, { width: 20 }, { width: 34 }
+        ];
 
       if (typeof downloadExcelJsWorkbook === 'function') {
         await downloadExcelJsWorkbook(wb, filename);
@@ -10773,191 +11375,191 @@
   }
 
   async function loadCaderno(cadernoId, searchTag = null, knownPage = null) {
-    let list = getCadernosList();
-    let cad = list.find(c => c.id === cadernoId);
-    if (!cad && isAnySupportMode()) {
-      const allSup = getAllSupportCadernosPrioritized();
-      cad = allSup.find(c => c.id === cadernoId) || list[0] || allSup[0];
-    } else if (!cad) {
-      const allSpool = getAllSpoolCadernosPrioritized();
-      cad = allSpool.find(c => c.id === cadernoId) || list[0] || allSpool[0];
-    }
-    if (!cad) {
-      renderEmptyCadernoState();
-      return;
-    }
-    activeCadernoId = cad.id;
-    renderCadernoSelector();
-
-    const token = ++cadernoRenderToken;
-    setBusy(`Abrindo ${cad.code}…`);
-    try {
-      const pdfjs = await ensurePdfJs();
-      const doc = await loadPdfDocument(pdfjs, cad);
-      if (token !== cadernoRenderToken) return;
-
-      cadernoPdfDoc = doc;
-      cadernoNumPages = doc.numPages;
-      cadernoPageNum = 1;
-
-      if (knownPage && knownPage >= 1 && knownPage <= doc.numPages) {
-        cadernoPageNum = knownPage;
-        const baseLabel = String(searchTag || '').replace(/\s*#\d+$/, '').trim();
-        setStatusMsg(`${baseLabel || 'Ficha'} aberta direto na página ${knownPage} de ${cadernoNumPages} (${cad.code}).`);
-      } else if (searchTag) {
-        const pg = await findTagPageInCaderno(cad, doc, searchTag);
-        if (token !== cadernoRenderToken) return;
-        if (pg) {
-          cadernoPageNum = pg;
-          setStatusMsg(`TAG ${searchTag} localizada na página ${pg} de ${cadernoNumPages} (${cad.code}).`);
-        } else {
-          setStatusMsg(`TAG ${searchTag} não encontrada em ${cad.code}. Exibindo página 1.`);
-        }
-      }
-      await renderCadernoPage(cad, token);
-    } catch (e) {
-      console.error('ProjetosVistas: erro ao abrir caderno', e);
-      setStatusMsg('⚠ Erro ao abrir caderno: ' + (e.message || e));
-    } finally {
-      if (token === cadernoRenderToken) setBusy('');
-    }
+  let list = getCadernosList();
+  let cad = list.find(c => c.id === cadernoId);
+  if (!cad && isAnySupportMode()) {
+    const allSup = getAllSupportCadernosPrioritized();
+    cad = allSup.find(c => c.id === cadernoId) || list[0] || allSup[0];
+  } else if (!cad) {
+    const allSpool = getAllSpoolCadernosPrioritized();
+    cad = allSpool.find(c => c.id === cadernoId) || list[0] || allSpool[0];
   }
+  if (!cad) {
+    renderEmptyCadernoState();
+    return;
+  }
+  activeCadernoId = cad.id;
+  renderCadernoSelector();
 
-  async function findTagPageInCaderno(cad, doc, tag) {
-    const baseTag = String(tag || '').replace(/\s*#\d+$/, '').trim();
-    const isSup = isAnySupportMode() || cad.kind === 'caderno-suporte';
-    if (isSup) {
-      const norm = normalizeSupportCode(baseTag);
-      const index = await indexSupportCaderno(cad, doc, { silent: false });
-      return index.get(norm) || null;
-    }
+  const token = ++cadernoRenderToken;
+  setBusy(`Abrindo ${cad.code}…`);
+  try {
+    const pdfjs = await ensurePdfJs();
+    const doc = await loadPdfDocument(pdfjs, cad);
+    if (token !== cadernoRenderToken) return;
 
-    const key = cad.id + '::' + cad.file;
-    let index = cadernoTagIndexCache.get(key);
-    const norm = normalizeTag(baseTag);
-    if (index && index.has(norm)) return index.get(norm);
+    cadernoPdfDoc = doc;
+    cadernoNumPages = doc.numPages;
+    cadernoPageNum = 1;
 
-    if (!index) {
-      index = new Map();
-      cadernoTagIndexCache.set(key, index);
-    }
-    cadernoIndexing = true;
-    setBusy(`Localizando TAG ${baseTag} em ${doc.numPages} páginas…`);
-    try {
-      for (let p = 1; p <= doc.numPages; p++) {
-        const page = await doc.getPage(p);
-        const tc = await page.getTextContent();
-        const fullText = (tc.items || []).map(i => i.str).join(' ');
-        const matches = fullText.match(/\b\d{4}\b/g) || [];
-        const isFichaPage = matches.length <= 12;
-        for (const m of matches) {
-          const n = parseInt(m, 10);
-          if (n >= 2020 && n <= 2035) continue;
-          if (!index.has(m) || isFichaPage) index.set(m, p);
-        }
+    if (knownPage && knownPage >= 1 && knownPage <= doc.numPages) {
+      cadernoPageNum = knownPage;
+      const baseLabel = String(searchTag || '').replace(/\s*#\d+$/, '').trim();
+      setStatusMsg(`${baseLabel || 'Ficha'} aberta direto na página ${knownPage} de ${cadernoNumPages} (${cad.code}).`);
+    } else if (searchTag) {
+      const pg = await findTagPageInCaderno(cad, doc, searchTag);
+      if (token !== cadernoRenderToken) return;
+      if (pg) {
+        cadernoPageNum = pg;
+        setStatusMsg(`TAG ${searchTag} localizada na página ${pg} de ${cadernoNumPages} (${cad.code}).`);
+      } else {
+        setStatusMsg(`TAG ${searchTag} não encontrada em ${cad.code}. Exibindo página 1.`);
       }
-    } finally {
-      cadernoIndexing = false;
     }
+    await renderCadernoPage(cad, token);
+  } catch (e) {
+    console.error('ProjetosVistas: erro ao abrir caderno', e);
+    setStatusMsg('⚠ Erro ao abrir caderno: ' + (e.message || e));
+  } finally {
+    if (token === cadernoRenderToken) setBusy('');
+  }
+}
+
+async function findTagPageInCaderno(cad, doc, tag) {
+  const baseTag = String(tag || '').replace(/\s*#\d+$/, '').trim();
+  const isSup = isAnySupportMode() || cad.kind === 'caderno-suporte';
+  if (isSup) {
+    const norm = normalizeSupportCode(baseTag);
+    const index = await indexSupportCaderno(cad, doc, { silent: false });
     return index.get(norm) || null;
   }
 
-  async function renderCadernoPage(cad, token = cadernoRenderToken) {
-    if (!cadernoPdfDoc) return;
-    const canvas = $('pvCadCanvas');
-    if (!canvas) return;
-    const page = await cadernoPdfDoc.getPage(cadernoPageNum);
-    if (token !== cadernoRenderToken) return;
+  const key = cad.id + '::' + cad.file;
+  let index = cadernoTagIndexCache.get(key);
+  const norm = normalizeTag(baseTag);
+  if (index && index.has(norm)) return index.get(norm);
 
-    const vp1 = page.getViewport({ scale: 1 });
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const maxCanvasSide = 4096;
-    const desiredScale = cadernoZoom * dpr;
-    const cappedScale = Math.min(desiredScale, maxCanvasSide / Math.max(vp1.width, vp1.height));
-    const vp = page.getViewport({ scale: cappedScale });
-    canvas.width = Math.round(vp.width);
-    canvas.height = Math.round(vp.height);
-    canvas.style.width = Math.round(vp1.width * cadernoZoom) + 'px';
-    canvas.style.height = Math.round(vp1.height * cadernoZoom) + 'px';
-
-    const ctx = canvas.getContext('2d', { alpha: false });
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
-    if (token !== cadernoRenderToken) return;
-
-    const lbl = $('pvCadPageLbl');
-    if (lbl) lbl.textContent = `Página ${cadernoPageNum} / ${cadernoNumPages}`;
-    cadernoPageTags = [];
+  if (!index) {
+    index = new Map();
+    cadernoTagIndexCache.set(key, index);
   }
-
-  function renderCadernoSelector() {
-    const sel = $('pvCadSelect');
-    if (!sel) return;
-    const list = getCadernosList();
-    sel.innerHTML = list.map(c => {
-      const suffix = (!c.customRenamed && c.area) ? ` — ${escHtml(c.area)}` : '';
-      return `<option value="${escHtml(c.id)}" ${c.id === activeCadernoId ? 'selected' : ''}>📑 [${escHtml(c.pavimento)}] ${escHtml(c.code)}${suffix} (${c.pages || '?'} pág.)</option>`;
-    }).join('');
-    const hasDoc = Boolean(activeCadernoId && list.some(c => c.id === activeCadernoId));
-    const renBtn = $('pvBtnRenameCad');
-    if (renBtn) renBtn.hidden = !hasDoc;
-    const prtPageBtn = $('pvBtnPrintCadPage');
-    if (prtPageBtn) prtPageBtn.hidden = !hasDoc;
-    const prtAllBtn = $('pvBtnPrintCadAll');
-    if (prtAllBtn) prtAllBtn.hidden = !hasDoc;
-    const dlBtn = $('pvBtnDownloadCad');
-    if (dlBtn) dlBtn.hidden = !hasDoc;
-    const appBtn = $('pvBtnAppendCad');
-    if (appBtn) appBtn.hidden = !hasDoc;
-    const delBtn = $('pvBtnDelCad');
-    if (delBtn) delBtn.hidden = !hasDoc;
-  }
-
-  function renderCadernoPageTagsBar() {
-    // Caderno é somente visualização/consulta; marcação de status fica nas Pranchas e na Lista de Spools.
-    const bar = $('pvCadTagsBar');
-    if (bar) bar.innerHTML = '';
-  }
-
-  function updateManagePdfsBadge() {
-    const allDocs = getAllManagedDocs();
-    const btn = $('pvManagePdfs');
-    if (btn) btn.textContent = `📂 Meus PDFs (${allDocs.length})`;
-    const supPrCount = getSuportesList().length;
-    const baseSupCad = getAllManifestDocs(activeDhId).filter(d => d.kind === 'caderno-suporte');
-    const baseSupCadCodes = new Set(baseSupCad.map(c => stripCopySuffix(c.code)));
-    const supCadCount = baseSupCad.length + customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId && !baseSupCadCodes.has(stripCopySuffix(d.code))).length;
-    const tabSup = document.querySelector('[data-pv-mode="suportes"]');
-    if (tabSup) tabSup.textContent = supPrCount ? `🔩 Pranchas Suportes (${supPrCount})` : '🔩 Pranchas Suportes';
-    const tabCadSup = document.querySelector('[data-pv-mode="cadernos-suporte"]');
-    if (tabCadSup) tabCadSup.textContent = supCadCount ? `📋 Cadernos Suportes (${supCadCount})` : '📋 Cadernos Suportes';
-  }
-
-  function openManagePdfsModal() {
-    let overlay = $('pvPdfsModal');
-    if (!overlay) {
-      overlay = document.createElement('div');
-      overlay.id = 'pvPdfsModal';
-      overlay.className = 'pv-pdfs-modal';
-      $('pvShell')?.appendChild(overlay);
-    }
-    const kindLabels = {
-      prancha: '📐 Prancha Tubos',
-      caderno: '📑 Caderno Tubos',
-      suporte: '🔩 Prancha Suportes',
-      'caderno-suporte': '📋 Caderno Suportes'
-    };
-    const allDocs = getAllManagedDocs();
-    const renderRows = () => {
-      if (!allDocs.length) {
-        return `<p class="pv-empty-note" style="padding:24px 8px;">Nenhum PDF cadastrado ainda. Use <b>📤 Subir PDF</b> para adicionar pranchas ou cadernos de qualquer DH.</p>`;
+  cadernoIndexing = true;
+  setBusy(`Localizando TAG ${baseTag} em ${doc.numPages} páginas…`);
+  try {
+    for (let p = 1; p <= doc.numPages; p++) {
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      const fullText = (tc.items || []).map(i => i.str).join(' ');
+      const matches = fullText.match(/\b\d{4}\b/g) || [];
+      const isFichaPage = matches.length <= 12;
+      for (const m of matches) {
+        const n = parseInt(m, 10);
+        if (n >= 2020 && n <= 2035) continue;
+        if (!index.has(m) || isFichaPage) index.set(m, p);
       }
-      return allDocs.map(d => {
-        const cloudBadge = d.isManifest
-          ? '📦 Projeto fixo'
-          : (d.storagePath ? '☁️ Na nuvem' : '📱 Só neste aparelho');
-        return `
+    }
+  } finally {
+    cadernoIndexing = false;
+  }
+  return index.get(norm) || null;
+}
+
+async function renderCadernoPage(cad, token = cadernoRenderToken) {
+  if (!cadernoPdfDoc) return;
+  const canvas = $('pvCadCanvas');
+  if (!canvas) return;
+  const page = await cadernoPdfDoc.getPage(cadernoPageNum);
+  if (token !== cadernoRenderToken) return;
+
+  const vp1 = page.getViewport({ scale: 1 });
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const maxCanvasSide = 4096;
+  const desiredScale = cadernoZoom * dpr;
+  const cappedScale = Math.min(desiredScale, maxCanvasSide / Math.max(vp1.width, vp1.height));
+  const vp = page.getViewport({ scale: cappedScale });
+  canvas.width = Math.round(vp.width);
+  canvas.height = Math.round(vp.height);
+  canvas.style.width = Math.round(vp1.width * cadernoZoom) + 'px';
+  canvas.style.height = Math.round(vp1.height * cadernoZoom) + 'px';
+
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  if (token !== cadernoRenderToken) return;
+
+  const lbl = $('pvCadPageLbl');
+  if (lbl) lbl.textContent = `Página ${cadernoPageNum} / ${cadernoNumPages}`;
+  cadernoPageTags = [];
+}
+
+function renderCadernoSelector() {
+  const sel = $('pvCadSelect');
+  if (!sel) return;
+  const list = getCadernosList();
+  sel.innerHTML = list.map(c => {
+    const suffix = (!c.customRenamed && c.area) ? ` — ${escHtml(c.area)}` : '';
+    return `<option value="${escHtml(c.id)}" ${c.id === activeCadernoId ? 'selected' : ''}>📑 [${escHtml(c.pavimento)}] ${escHtml(c.code)}${suffix} (${c.pages || '?'} pág.)</option>`;
+  }).join('');
+  const hasDoc = Boolean(activeCadernoId && list.some(c => c.id === activeCadernoId));
+  const renBtn = $('pvBtnRenameCad');
+  if (renBtn) renBtn.hidden = !hasDoc;
+  const prtPageBtn = $('pvBtnPrintCadPage');
+  if (prtPageBtn) prtPageBtn.hidden = !hasDoc;
+  const prtAllBtn = $('pvBtnPrintCadAll');
+  if (prtAllBtn) prtAllBtn.hidden = !hasDoc;
+  const dlBtn = $('pvBtnDownloadCad');
+  if (dlBtn) dlBtn.hidden = !hasDoc;
+  const appBtn = $('pvBtnAppendCad');
+  if (appBtn) appBtn.hidden = !hasDoc;
+  const delBtn = $('pvBtnDelCad');
+  if (delBtn) delBtn.hidden = !hasDoc;
+}
+
+function renderCadernoPageTagsBar() {
+  // Caderno é somente visualização/consulta; marcação de status fica nas Pranchas e na Lista de Spools.
+  const bar = $('pvCadTagsBar');
+  if (bar) bar.innerHTML = '';
+}
+
+function updateManagePdfsBadge() {
+  const allDocs = getAllManagedDocs();
+  const btn = $('pvManagePdfs');
+  if (btn) btn.textContent = `📂 Meus PDFs (${allDocs.length})`;
+  const supPrCount = getSuportesList().length;
+  const baseSupCad = getAllManifestDocs(activeDhId).filter(d => d.kind === 'caderno-suporte');
+  const baseSupCadCodes = new Set(baseSupCad.map(c => stripCopySuffix(c.code)));
+  const supCadCount = baseSupCad.length + customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId && !baseSupCadCodes.has(stripCopySuffix(d.code))).length;
+  const tabSup = document.querySelector('[data-pv-mode="suportes"]');
+  if (tabSup) tabSup.textContent = supPrCount ? `🔩 Pranchas Suportes (${supPrCount})` : '🔩 Pranchas Suportes';
+  const tabCadSup = document.querySelector('[data-pv-mode="cadernos-suporte"]');
+  if (tabCadSup) tabCadSup.textContent = supCadCount ? `📋 Cadernos Suportes (${supCadCount})` : '📋 Cadernos Suportes';
+}
+
+function openManagePdfsModal() {
+  let overlay = $('pvPdfsModal');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'pvPdfsModal';
+    overlay.className = 'pv-pdfs-modal';
+    $('pvShell')?.appendChild(overlay);
+  }
+  const kindLabels = {
+    prancha: '📐 Prancha Tubos',
+    caderno: '📑 Caderno Tubos',
+    suporte: '🔩 Prancha Suportes',
+    'caderno-suporte': '📋 Caderno Suportes'
+  };
+  const allDocs = getAllManagedDocs();
+  const renderRows = () => {
+    if (!allDocs.length) {
+      return `<p class="pv-empty-note" style="padding:24px 8px;">Nenhum PDF cadastrado ainda. Use <b>📤 Subir PDF</b> para adicionar pranchas ou cadernos de qualquer DH.</p>`;
+    }
+    return allDocs.map(d => {
+      const cloudBadge = d.isManifest
+        ? '📦 Projeto fixo'
+        : (d.storagePath ? '☁️ Na nuvem' : '📱 Só neste aparelho');
+      return `
         <div class="pv-pdf-row" data-pdf-id="${escHtml(d.id)}">
           <div class="pv-pdf-info">
             <strong>${escHtml(d.code)}</strong>
@@ -10972,10 +11574,10 @@
           <button type="button" class="pv-btn small" data-pdf-del="${escHtml(d.id)}" style="color:#b91c1c;border-color:#fca5a5;">🗑️ Excluir</button>
         </div>
       `;
-      }).join('');
-    };
+    }).join('');
+  };
 
-    overlay.innerHTML = `
+  overlay.innerHTML = `
       <div class="pv-pdfs-box">
         <div class="pv-card-head" style="margin-bottom:10px;">
           <div>
@@ -10991,229 +11593,173 @@
         <div class="pv-pdfs-list">${renderRows()}</div>
       </div>
     `;
-    overlay.hidden = false;
+  overlay.hidden = false;
 
-    const dlAllBtn = $('pvPdfsDownloadAll');
-    if (dlAllBtn) {
-      dlAllBtn.onclick = async () => {
-        dlAllBtn.disabled = true;
-        dlAllBtn.textContent = '⏳ Baixando…';
-        try {
-          await downloadAllProjectDocs(allDocs);
-        } finally {
-          if ($('pvPdfsDownloadAll')) {
-            $('pvPdfsDownloadAll').disabled = !allDocs.length;
-            $('pvPdfsDownloadAll').textContent = '⬇️ Baixar Todos';
-          }
+  const dlAllBtn = $('pvPdfsDownloadAll');
+  if (dlAllBtn) {
+    dlAllBtn.onclick = async () => {
+      dlAllBtn.disabled = true;
+      dlAllBtn.textContent = '⏳ Baixando…';
+      try {
+        await downloadAllProjectDocs(allDocs);
+      } finally {
+        if ($('pvPdfsDownloadAll')) {
+          $('pvPdfsDownloadAll').disabled = !allDocs.length;
+          $('pvPdfsDownloadAll').textContent = '⬇️ Baixar Todos';
         }
-      };
-    }
+      }
+    };
+  }
 
-    const syncModalBtn = $('pvPdfsSyncCloud');
-    if (syncModalBtn) {
-      syncModalBtn.onclick = async () => {
-        syncModalBtn.disabled = true;
-        syncModalBtn.textContent = '⏳ Sincronizando…';
-        try {
-          const res = await syncCustomDocsWithCloud({ silent: false });
-          if (typeof toast === 'function' && !res?.added && !res?.updated && !res?.uploaded) {
-            toast('☁️ Todos os PDFs já estão sincronizados com a nuvem!');
-          }
-          openManagePdfsModal();
-        } finally {
-          if ($('pvPdfsSyncCloud')) {
-            $('pvPdfsSyncCloud').disabled = false;
-            $('pvPdfsSyncCloud').textContent = '☁️ Sincronizar Nuvem';
-          }
+  const syncModalBtn = $('pvPdfsSyncCloud');
+  if (syncModalBtn) {
+    syncModalBtn.onclick = async () => {
+      syncModalBtn.disabled = true;
+      syncModalBtn.textContent = '⏳ Sincronizando…';
+      try {
+        const res = await syncCustomDocsWithCloud({ silent: false });
+        if (typeof toast === 'function' && !res?.added && !res?.updated && !res?.uploaded) {
+          toast('☁️ Todos os PDFs já estão sincronizados com a nuvem!');
         }
-      };
-    }
+        openManagePdfsModal();
+      } finally {
+        if ($('pvPdfsSyncCloud')) {
+          $('pvPdfsSyncCloud').disabled = false;
+          $('pvPdfsSyncCloud').textContent = '☁️ Sincronizar Nuvem';
+        }
+      }
+    };
+  }
 
-    $('pvPdfsClose').onclick = () => { overlay.hidden = true; };
-    overlay.onclick = ev => { if (ev.target === overlay) overlay.hidden = true; };
-    overlay.querySelectorAll('[data-pdf-kind]').forEach(sel => {
-      sel.onchange = async () => {
-        const doc = customDocs.find(x => x.id === sel.dataset.pdfKind);
-        if (doc) {
-          doc.kind = sel.value;
-          doc.area = (doc.kind === 'suporte' || doc.kind === 'caderno-suporte') ? 'Projeto de Suportes' : 'Enviado pelo usuário';
-          doc.updatedAt = new Date().toISOString();
-          await saveCustomDocToIdb(doc);
-          pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
-          updateManagePdfsBadge();
-          renderPranchaSidebarList();
-          renderCadernoSelector();
-          if (typeof toast === 'function') toast(`"${doc.code}" movido para ${kindLabels[doc.kind]}!`);
-          return;
-        }
-        const mDoc = getAllManifestDocs().find(x => x.id === sel.dataset.pdfKind);
-        if (!mDoc) return;
-        setDocKindOverride(mDoc.id, sel.value);
-        pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
+  $('pvPdfsClose').onclick = () => { overlay.hidden = true; };
+  overlay.onclick = ev => { if (ev.target === overlay) overlay.hidden = true; };
+  overlay.querySelectorAll('[data-pdf-kind]').forEach(sel => {
+    sel.onchange = async () => {
+      const doc = customDocs.find(x => x.id === sel.dataset.pdfKind);
+      if (doc) {
+        doc.kind = sel.value;
+        doc.area = (doc.kind === 'suporte' || doc.kind === 'caderno-suporte') ? 'Projeto de Suportes' : 'Enviado pelo usuário';
+        doc.updatedAt = new Date().toISOString();
+        await saveCustomDocToIdb(doc);
+        pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
         updateManagePdfsBadge();
         renderPranchaSidebarList();
         renderCadernoSelector();
-        if (typeof toast === 'function') toast(`"${mDoc.code}" movido para ${kindLabels[sel.value]}!`);
-      };
-    });
-    overlay.querySelectorAll('[data-pdf-open]').forEach(btn => {
-      btn.onclick = async () => {
-        const doc = getAllManagedDocs().find(x => x.id === btn.dataset.pdfOpen);
-        if (!doc) return;
-        overlay.hidden = true;
-        if (doc.dhId && doc.dhId !== activeDhId) {
-          activeDhId = doc.dhId;
-          safeLocalSet('obraflow_proj_dh_v1', activeDhId);
-          if ($('pvDhSelect')) $('pvDhSelect').value = activeDhId;
-        }
-        if (doc.kind === 'caderno' || doc.kind === 'caderno-suporte') {
-          activeMode = doc.kind === 'caderno-suporte' ? 'cadernos-suporte' : 'cadernos';
-          activeCadernoId = doc.id;
-          renderShellBody();
-          await loadCaderno(doc.id);
-        } else {
-          activeMode = doc.kind === 'suporte' ? 'suportes' : 'pranchas';
-          activePranchaId = doc.id;
-          renderShellBody();
-          await loadPrancha(doc.id);
-        }
-      };
-    });
-    overlay.querySelectorAll('[data-pdf-rename]').forEach(btn => {
-      btn.onclick = async () => {
-        const renamed = await renameProjectDoc(btn.dataset.pdfRename);
-        if (renamed) openManagePdfsModal();
-      };
-    });
-    overlay.querySelectorAll('[data-pdf-dl]').forEach(btn => {
-      btn.onclick = async () => {
-        await downloadProjectDocPdf(btn.dataset.pdfDl);
-      };
-    });
-    overlay.querySelectorAll('[data-pdf-del]').forEach(btn => {
-      btn.onclick = async () => {
-        await deleteCustomDoc(btn.dataset.pdfDel);
-        openManagePdfsModal();
-      };
-    });
-  }
-
-  /* ================= Upload, Categoria, Troca de Revisão e Exclusão de PDFs ================= */
-  const PDFLIB_CDN = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js';
-  let pdflibPromise = null;
-
-  function ensurePdfLib() {
-    if (window.PDFLib) return Promise.resolve(window.PDFLib);
-    if (pdflibPromise) return pdflibPromise;
-    pdflibPromise = new Promise((resolve, reject) => {
-      const sc = document.createElement('script');
-      sc.src = PDFLIB_CDN;
-      sc.async = true;
-      sc.onload = () => window.PDFLib ? resolve(window.PDFLib) : reject(new Error('PDFLib não inicializou.'));
-      sc.onerror = () => { pdflibPromise = null; reject(new Error('Não foi possível carregar pdf-lib (verifique a internet).')); };
-      document.head.appendChild(sc);
-    });
-    return pdflibPromise;
-  }
-
-  async function appendPdfsToCaderno(docId, files) {
-    if (!docId || !files || !files.length) return;
-    const pdfFiles = Array.from(files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
-    if (!pdfFiles.length) {
-      if (typeof toast === 'function') toast('Selecione ao menos um arquivo PDF válido.', true);
-      return;
-    }
-    const list = getCadernosList();
-    const cad = list.find(c => String(c.id) === String(docId))
-      || customDocs.find(c => String(c.id) === String(docId))
-      || getAllManifestDocs().find(c => String(c.id) === String(docId));
-    if (!cad) {
-      if (typeof toast === 'function') toast('Caderno não encontrado.', true);
-      return;
-    }
-
-    setBusy(`Juntando ${pdfFiles.length} PDF(s) em ${cad.code}…`);
-    try {
-      const PDFLib = await ensurePdfLib();
-      const baseBytes = await getDocPdfBytes(cad);
-      const mergedDoc = await PDFLib.PDFDocument.load(baseBytes, { ignoreEncryption: true });
-      const prevPages = mergedDoc.getPageCount();
-      let addedPages = 0;
-
-      for (const f of pdfFiles) {
-        const addBuf = await f.arrayBuffer();
-        const addDoc = await PDFLib.PDFDocument.load(addBuf, { ignoreEncryption: true });
-        const copied = await mergedDoc.copyPages(addDoc, addDoc.getPageIndices());
-        copied.forEach(pg => mergedDoc.addPage(pg));
-        addedPages += copied.length;
+        if (typeof toast === 'function') toast(`"${doc.code}" movido para ${kindLabels[doc.kind]}!`);
+        return;
       }
-
-      const finalBytes = await mergedDoc.save();
-      const finalBuf = finalBytes.buffer.slice(finalBytes.byteOffset, finalBytes.byteOffset + finalBytes.byteLength);
-      const totalPages = mergedDoc.getPageCount();
-      const now = new Date().toISOString();
-
-      const customDoc = customDocs.find(d => String(d.id) === String(docId));
-      if (customDoc) {
-        customDoc.arrayBuffer = finalBuf;
-        customDoc.pages = totalPages;
-        customDoc.updatedAt = now;
-        await saveCustomDocToIdb(customDoc);
-        uploadCustomPdfToCloud(customDoc).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
-      } else {
-        const ov = {
-          id: 'rev-override-' + docId,
-          isRevOverride: true,
-          targetId: String(docId),
-          arrayBuffer: finalBuf,
-          file: cad.file || (cad.code + '.pdf'),
-          pages: totalPages,
-          rev: 'Atualizado',
-          updatedAt: now
-        };
-        revOverrides.set(String(docId), ov);
-        await saveCustomDocToIdb(ov);
-        uploadCustomPdfToCloud(ov).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
-      }
-
-      // Limpa caches de indexação e miniaturas para reconhecer imediatamente os novos suportes/spools anexados
-      clearSpoolCadernoCaches();
-      supportInfoCache.clear();
-      supportCadernoIndexedKeys.clear();
-      supportLookupInFlight.clear();
-      cadernoTagIndexCache.clear();
-      tagPreviewImgCache.clear();
-      tagPreviewPdfCache.forEach(d => { try { if (d !== cadernoPdfDoc) d.destroy?.(); } catch (_) { } });
-      tagPreviewPdfCache.clear();
-
-      await loadCaderno(docId, null, prevPages + 1);
+      const mDoc = getAllManifestDocs().find(x => x.id === sel.dataset.pdfKind);
+      if (!mDoc) return;
+      setDocKindOverride(mDoc.id, sel.value);
+      pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
+      updateManagePdfsBadge();
+      renderPranchaSidebarList();
       renderCadernoSelector();
-      if (typeof toast === 'function') {
-        toast(`✅ ${addedPages} página(s) anexada(s) em "${cad.code}" (agora com ${totalPages} pág.) e sincronizada(s) na nuvem!`);
+      if (typeof toast === 'function') toast(`"${mDoc.code}" movido para ${kindLabels[sel.value]}!`);
+    };
+  });
+  overlay.querySelectorAll('[data-pdf-open]').forEach(btn => {
+    btn.onclick = async () => {
+      const doc = getAllManagedDocs().find(x => x.id === btn.dataset.pdfOpen);
+      if (!doc) return;
+      overlay.hidden = true;
+      if (doc.dhId && doc.dhId !== activeDhId) {
+        activeDhId = doc.dhId;
+        safeLocalSet('obraflow_proj_dh_v1', activeDhId);
+        if ($('pvDhSelect')) $('pvDhSelect').value = activeDhId;
       }
-    } catch (err) {
-      console.error('ProjetosVistas: erro ao anexar PDF no caderno:', err);
-      if (typeof toast === 'function') toast('Não foi possível anexar o PDF: ' + (err?.message || err), true);
-    } finally {
-      setBusy('');
-    }
+      if (doc.kind === 'caderno' || doc.kind === 'caderno-suporte') {
+        activeMode = doc.kind === 'caderno-suporte' ? 'cadernos-suporte' : 'cadernos';
+        activeCadernoId = doc.id;
+        renderShellBody();
+        await loadCaderno(doc.id);
+      } else {
+        activeMode = doc.kind === 'suporte' ? 'suportes' : 'pranchas';
+        activePranchaId = doc.id;
+        renderShellBody();
+        await loadPrancha(doc.id);
+      }
+    };
+  });
+  overlay.querySelectorAll('[data-pdf-rename]').forEach(btn => {
+    btn.onclick = async () => {
+      const renamed = await renameProjectDoc(btn.dataset.pdfRename);
+      if (renamed) openManagePdfsModal();
+    };
+  });
+  overlay.querySelectorAll('[data-pdf-dl]').forEach(btn => {
+    btn.onclick = async () => {
+      await downloadProjectDocPdf(btn.dataset.pdfDl);
+    };
+  });
+  overlay.querySelectorAll('[data-pdf-del]').forEach(btn => {
+    btn.onclick = async () => {
+      await deleteCustomDoc(btn.dataset.pdfDel);
+      openManagePdfsModal();
+    };
+  });
+}
+
+/* ================= Upload, Categoria, Troca de Revisão e Exclusão de PDFs ================= */
+const PDFLIB_CDN = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js';
+let pdflibPromise = null;
+
+function ensurePdfLib() {
+  if (window.PDFLib) return Promise.resolve(window.PDFLib);
+  if (pdflibPromise) return pdflibPromise;
+  pdflibPromise = new Promise((resolve, reject) => {
+    const sc = document.createElement('script');
+    sc.src = PDFLIB_CDN;
+    sc.async = true;
+    sc.onload = () => window.PDFLib ? resolve(window.PDFLib) : reject(new Error('PDFLib não inicializou.'));
+    sc.onerror = () => { pdflibPromise = null; reject(new Error('Não foi possível carregar pdf-lib (verifique a internet).')); };
+    document.head.appendChild(sc);
+  });
+  return pdflibPromise;
+}
+
+async function appendPdfsToCaderno(docId, files) {
+  if (!docId || !files || !files.length) return;
+  const pdfFiles = Array.from(files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
+  if (!pdfFiles.length) {
+    if (typeof toast === 'function') toast('Selecione ao menos um arquivo PDF válido.', true);
+    return;
+  }
+  const list = getCadernosList();
+  const cad = list.find(c => String(c.id) === String(docId))
+    || customDocs.find(c => String(c.id) === String(docId))
+    || getAllManifestDocs().find(c => String(c.id) === String(docId));
+  if (!cad) {
+    if (typeof toast === 'function') toast('Caderno não encontrado.', true);
+    return;
   }
 
-  async function replaceDocRevision(docId, file) {
-    if (!docId || !file) return;
-    if (!file.name.toLowerCase().endsWith('.pdf')) {
-      if (typeof toast === 'function') toast('Selecione um arquivo PDF válido.', true);
-      return;
+  setBusy(`Juntando ${pdfFiles.length} PDF(s) em ${cad.code}…`);
+  try {
+    const PDFLib = await ensurePdfLib();
+    const baseBytes = await getDocPdfBytes(cad);
+    const mergedDoc = await PDFLib.PDFDocument.load(baseBytes, { ignoreEncryption: true });
+    const prevPages = mergedDoc.getPageCount();
+    let addedPages = 0;
+
+    for (const f of pdfFiles) {
+      const addBuf = await f.arrayBuffer();
+      const addDoc = await PDFLib.PDFDocument.load(addBuf, { ignoreEncryption: true });
+      const copied = await mergedDoc.copyPages(addDoc, addDoc.getPageIndices());
+      copied.forEach(pg => mergedDoc.addPage(pg));
+      addedPages += copied.length;
     }
-    const buf = await file.arrayBuffer();
-    const revMatch = file.name.match(/\b(R\d{2})\b/i) || file.name.match(/rev[\s._-]*(\d+)/i);
-    const revLabel = revMatch ? (revMatch[1].toUpperCase().startsWith('R') ? revMatch[1].toUpperCase() : 'R' + revMatch[1].padStart(2, '0')) : 'Rev. Atualizada';
-    const customDoc = customDocs.find(d => d.id === docId);
+
+    const finalBytes = await mergedDoc.save();
+    const finalBuf = finalBytes.buffer.slice(finalBytes.byteOffset, finalBytes.byteOffset + finalBytes.byteLength);
+    const totalPages = mergedDoc.getPageCount();
+    const now = new Date().toISOString();
+
+    const customDoc = customDocs.find(d => String(d.id) === String(docId));
     if (customDoc) {
-      customDoc.arrayBuffer = buf;
-      customDoc.file = file.name;
-      customDoc.rev = revLabel;
-      customDoc.updatedAt = new Date().toISOString();
+      customDoc.arrayBuffer = finalBuf;
+      customDoc.pages = totalPages;
+      customDoc.updatedAt = now;
       await saveCustomDocToIdb(customDoc);
       uploadCustomPdfToCloud(customDoc).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
     } else {
@@ -11221,201 +11767,257 @@
         id: 'rev-override-' + docId,
         isRevOverride: true,
         targetId: String(docId),
-        arrayBuffer: buf,
-        file: file.name,
-        rev: revLabel,
-        updatedAt: new Date().toISOString()
+        arrayBuffer: finalBuf,
+        file: cad.file || (cad.code + '.pdf'),
+        pages: totalPages,
+        rev: 'Atualizado',
+        updatedAt: now
       };
       revOverrides.set(String(docId), ov);
       await saveCustomDocToIdb(ov);
       uploadCustomPdfToCloud(ov).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
     }
+
+    // Limpa caches de indexação e miniaturas para reconhecer imediatamente os novos suportes/spools anexados
     clearSpoolCadernoCaches();
-    await loadPrancha(docId);
-    if (typeof toast === 'function') {
-      toast(`✅ Revisão atualizada (${file.name})! Todas as suas marcações e status foram preservados.`);
-    }
-    const targetDoc = customDoc || getAllManifestDocs().find(d => String(d.id) === String(docId));
-    if (targetDoc && (targetDoc.kind === 'prancha' || targetDoc.kind === 'caderno')) {
-      importSpoolsFromDocs([targetDoc], msg => setStatusMsg(msg)).then(res => {
-        if (res && (res.added > 0 || res.updated > 0)) {
-          const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
-          setStatusMsg(`✅ Revisão lida: ${res.added} novo(s) spool(s) cadastrado(s) automaticamente${keptMsg}!`);
-          if (typeof toast === 'function') {
-            toast(`✅ ${res.added} novo(s) spool(s) da nova revisão cadastrado(s) automaticamente${keptMsg}!`);
-          }
-        }
-      }).catch(err => console.warn('Auto-cadastro de spools após troca de revisão:', err));
-    }
-  }
+    supportInfoCache.clear();
+    supportCadernoIndexedKeys.clear();
+    supportLookupInFlight.clear();
+    cadernoTagIndexCache.clear();
+    tagPreviewImgCache.clear();
+    tagPreviewPdfCache.forEach(d => { try { if (d !== cadernoPdfDoc) d.destroy?.(); } catch (_) { } });
+    tagPreviewPdfCache.clear();
 
-  async function toggleCustomDocCategory(docId) {
-    const customDoc = customDocs.find(d => d.id === docId);
-    const doc = customDoc || getAllManifestDocs().find(d => d.id === docId);
-    if (!doc) return;
-    const newKind = (doc.kind === 'suporte') ? 'prancha' : 'suporte';
-    if (customDoc) {
-      customDoc.kind = newKind;
-      customDoc.updatedAt = new Date().toISOString();
-      await saveCustomDocToIdb(customDoc);
-    } else {
-      setDocKindOverride(docId, newKind);
-    }
-    pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
-    updateManagePdfsBadge();
-    activeMode = newKind === 'suporte' ? 'suportes' : 'pranchas';
-    safeLocalSet('obraflow_proj_mode_v1', activeMode);
-    activePranchaId = doc.id;
-    renderShellBody();
-    if (typeof toast === 'function') {
-      toast(`"${doc.code}" movido para a aba ${newKind === 'suporte' ? '🔩 Pranchas Suportes' : '📐 Pranchas Tubos'}!`);
-    }
-  }
-
-  async function renameProjectDoc(docId) {
-    if (!docId) return false;
-    const customDoc = customDocs.find(d => String(d.id) === String(docId));
-    const mDoc = !customDoc ? getAllManifestDocs().find(d => String(d.id) === String(docId)) : null;
-    const doc = customDoc || mDoc;
-    if (!doc) return false;
-
-    const currentName = String(doc.code || doc.title || '').trim();
-    const rawNewName = prompt('Digite o novo nome do projeto:', currentName);
-    if (rawNewName === null) return false;
-    const newName = String(rawNewName).trim();
-    if (!newName) {
-      if (typeof toast === 'function') toast('O nome do projeto não pode ficar em branco.', true);
-      return false;
-    }
-    if (newName === currentName && doc.customRenamed) return false;
-
-    if (customDoc) {
-      customDoc.code = newName;
-      customDoc.title = newName;
-      customDoc.customRenamed = true;
-      customDoc.updatedAt = new Date().toISOString();
-      await saveCustomDocToIdb(customDoc);
-      pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
-    } else {
-      setDocNameOverride(doc.id, newName);
-      pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
-    }
-
-    updateManagePdfsBadge();
-    renderPranchaSidebarList();
+    await loadCaderno(docId, null, prevPages + 1);
     renderCadernoSelector();
-    if (typeof toast === 'function') toast(`✏️ Projeto renomeado para "${newName}"!`);
+    if (typeof toast === 'function') {
+      toast(`✅ ${addedPages} página(s) anexada(s) em "${cad.code}" (agora com ${totalPages} pág.) e sincronizada(s) na nuvem!`);
+    }
+  } catch (err) {
+    console.error('ProjetosVistas: erro ao anexar PDF no caderno:', err);
+    if (typeof toast === 'function') toast('Não foi possível anexar o PDF: ' + (err?.message || err), true);
+  } finally {
+    setBusy('');
+  }
+}
+
+async function replaceDocRevision(docId, file) {
+  if (!docId || !file) return;
+  if (!file.name.toLowerCase().endsWith('.pdf')) {
+    if (typeof toast === 'function') toast('Selecione um arquivo PDF válido.', true);
+    return;
+  }
+  const buf = await file.arrayBuffer();
+  const revMatch = file.name.match(/\b(R\d{2})\b/i) || file.name.match(/rev[\s._-]*(\d+)/i);
+  const revLabel = revMatch ? (revMatch[1].toUpperCase().startsWith('R') ? revMatch[1].toUpperCase() : 'R' + revMatch[1].padStart(2, '0')) : 'Rev. Atualizada';
+  const customDoc = customDocs.find(d => d.id === docId);
+  if (customDoc) {
+    customDoc.arrayBuffer = buf;
+    customDoc.file = file.name;
+    customDoc.rev = revLabel;
+    customDoc.updatedAt = new Date().toISOString();
+    await saveCustomDocToIdb(customDoc);
+    uploadCustomPdfToCloud(customDoc).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
+  } else {
+    const ov = {
+      id: 'rev-override-' + docId,
+      isRevOverride: true,
+      targetId: String(docId),
+      arrayBuffer: buf,
+      file: file.name,
+      rev: revLabel,
+      updatedAt: new Date().toISOString()
+    };
+    revOverrides.set(String(docId), ov);
+    await saveCustomDocToIdb(ov);
+    uploadCustomPdfToCloud(ov).then(() => pushCustomDocsIndexToCloud({ uploadPendingBinaries: false })).catch(() => { });
+  }
+  clearSpoolCadernoCaches();
+  await loadPrancha(docId);
+  if (typeof toast === 'function') {
+    toast(`✅ Revisão atualizada (${file.name})! Todas as suas marcações e status foram preservados.`);
+  }
+  const targetDoc = customDoc || getAllManifestDocs().find(d => String(d.id) === String(docId));
+  if (targetDoc && (targetDoc.kind === 'prancha' || targetDoc.kind === 'caderno')) {
+    importSpoolsFromDocs([targetDoc], msg => setStatusMsg(msg)).then(res => {
+      if (res && (res.added > 0 || res.updated > 0)) {
+        const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
+        setStatusMsg(`✅ Revisão lida: ${res.added} novo(s) spool(s) cadastrado(s) automaticamente${keptMsg}!`);
+        if (typeof toast === 'function') {
+          toast(`✅ ${res.added} novo(s) spool(s) da nova revisão cadastrado(s) automaticamente${keptMsg}!`);
+        }
+      }
+    }).catch(err => console.warn('Auto-cadastro de spools após troca de revisão:', err));
+  }
+}
+
+async function toggleCustomDocCategory(docId) {
+  const customDoc = customDocs.find(d => d.id === docId);
+  const doc = customDoc || getAllManifestDocs().find(d => d.id === docId);
+  if (!doc) return;
+  const newKind = (doc.kind === 'suporte') ? 'prancha' : 'suporte';
+  if (customDoc) {
+    customDoc.kind = newKind;
+    customDoc.updatedAt = new Date().toISOString();
+    await saveCustomDocToIdb(customDoc);
+  } else {
+    setDocKindOverride(docId, newKind);
+  }
+  pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
+  updateManagePdfsBadge();
+  activeMode = newKind === 'suporte' ? 'suportes' : 'pranchas';
+  safeLocalSet('obraflow_proj_mode_v1', activeMode);
+  activePranchaId = doc.id;
+  renderShellBody();
+  if (typeof toast === 'function') {
+    toast(`"${doc.code}" movido para a aba ${newKind === 'suporte' ? '🔩 Pranchas Suportes' : '📐 Pranchas Tubos'}!`);
+  }
+}
+
+async function renameProjectDoc(docId) {
+  if (!docId) return false;
+  const customDoc = customDocs.find(d => String(d.id) === String(docId));
+  const mDoc = !customDoc ? getAllManifestDocs().find(d => String(d.id) === String(docId)) : null;
+  const doc = customDoc || mDoc;
+  if (!doc) return false;
+
+  const currentName = String(doc.code || doc.title || '').trim();
+  const rawNewName = prompt('Digite o novo nome do projeto:', currentName);
+  if (rawNewName === null) return false;
+  const newName = String(rawNewName).trim();
+  if (!newName) {
+    if (typeof toast === 'function') toast('O nome do projeto não pode ficar em branco.', true);
+    return false;
+  }
+  if (newName === currentName && doc.customRenamed) return false;
+
+  if (customDoc) {
+    customDoc.code = newName;
+    customDoc.title = newName;
+    customDoc.customRenamed = true;
+    customDoc.updatedAt = new Date().toISOString();
+    await saveCustomDocToIdb(customDoc);
+    pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).catch(() => { });
+  } else {
+    setDocNameOverride(doc.id, newName);
+    pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
+  }
+
+  updateManagePdfsBadge();
+  renderPranchaSidebarList();
+  renderCadernoSelector();
+  if (typeof toast === 'function') toast(`✏️ Projeto renomeado para "${newName}"!`);
+  return true;
+}
+
+function sanitizePdfFilename(rawName) {
+  const clean = String(rawName || 'projeto')
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/\.pdf$/i, '')
+    .trim();
+  return `${clean || 'projeto'}.pdf`;
+}
+
+async function downloadProjectDocPdf(docId, { silent = false } = {}) {
+  const doc = getAllManagedDocs().find(d => String(d.id) === String(docId));
+  if (!doc) {
+    if (!silent && typeof toast === 'function') toast('Arquivo PDF não encontrado.', true);
+    return false;
+  }
+  if (!silent) setBusy(`Preparando download de ${doc.code || 'PDF'}…`);
+  try {
+    const bytes = await getDocPdfBytes(doc);
+    const blob = new Blob([bytes], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const filename = sanitizePdfFilename(doc.code || doc.title || doc.file || doc.id);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }, 1500);
+    if (!silent && typeof toast === 'function') toast(`⬇️ Baixando "${filename}"…`);
     return true;
-  }
-
-  function sanitizePdfFilename(rawName) {
-    const clean = String(rawName || 'projeto')
-      .trim()
-      .replace(/[\\/:*?"<>|]+/g, '-')
-      .replace(/\s+/g, ' ')
-      .replace(/\.pdf$/i, '')
-      .trim();
-    return `${clean || 'projeto'}.pdf`;
-  }
-
-  async function downloadProjectDocPdf(docId, { silent = false } = {}) {
-    const doc = getAllManagedDocs().find(d => String(d.id) === String(docId));
-    if (!doc) {
-      if (!silent && typeof toast === 'function') toast('Arquivo PDF não encontrado.', true);
-      return false;
+  } catch (err) {
+    console.error('ProjetosVistas: erro ao baixar PDF:', err);
+    if (!silent && typeof toast === 'function') {
+      toast(`Erro ao baixar PDF: ${err?.message || 'falha desconhecida'}`, true);
     }
-    if (!silent) setBusy(`Preparando download de ${doc.code || 'PDF'}…`);
-    try {
-      const bytes = await getDocPdfBytes(doc);
-      const blob = new Blob([bytes], { type: 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-      const filename = sanitizePdfFilename(doc.code || doc.title || doc.file || doc.id);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        a.remove();
-        URL.revokeObjectURL(url);
-      }, 1500);
-      if (!silent && typeof toast === 'function') toast(`⬇️ Baixando "${filename}"…`);
-      return true;
-    } catch (err) {
-      console.error('ProjetosVistas: erro ao baixar PDF:', err);
-      if (!silent && typeof toast === 'function') {
-        toast(`Erro ao baixar PDF: ${err?.message || 'falha desconhecida'}`, true);
-      }
-      return false;
-    } finally {
-      if (!silent) setBusy('');
-    }
+    return false;
+  } finally {
+    if (!silent) setBusy('');
   }
+}
 
-  let activePrintFrame = null;
-  let activePrintBlobUrls = [];
+let activePrintFrame = null;
+let activePrintBlobUrls = [];
 
-  function cleanupPrintResources() {
-    if (activePrintFrame) {
-      try { activePrintFrame.remove(); } catch { }
-      activePrintFrame = null;
-    }
-    while (activePrintBlobUrls.length) {
-      const u = activePrintBlobUrls.pop();
-      try { URL.revokeObjectURL(u); } catch { }
-    }
+function cleanupPrintResources() {
+  if (activePrintFrame) {
+    try { activePrintFrame.remove(); } catch { }
+    activePrintFrame = null;
   }
-
-  async function renderPdfDocPageToHighResCanvas(pdfDoc, pageNum, targetLongSide = 2600, maxSide = 3200) {
-    const safePage = Math.max(1, Math.min(parseInt(pageNum, 10) || 1, pdfDoc.numPages || 1));
-    const page = await pdfDoc.getPage(safePage);
-    const vp1 = page.getViewport({ scale: 1 });
-    const isLandscape = vp1.width > vp1.height;
-    const longest = Math.max(vp1.width, vp1.height, 1);
-    const scale = Math.min(3.5, Math.max(2, Math.min(targetLongSide / longest, maxSide / longest)));
-    const vp = page.getViewport({ scale });
-
-    const offCanvas = document.createElement('canvas');
-    offCanvas.width = Math.round(vp.width);
-    offCanvas.height = Math.round(vp.height);
-    const ctx = offCanvas.getContext('2d', { alpha: false });
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, offCanvas.width, offCanvas.height);
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
-    return { canvas: offCanvas, isLandscape, pageNum: safePage, numPages: pdfDoc.numPages || 1 };
+  while (activePrintBlobUrls.length) {
+    const u = activePrintBlobUrls.pop();
+    try { URL.revokeObjectURL(u); } catch { }
   }
+}
 
-  async function printPdfDocPage(pdfDoc, pageNum, docTitle = 'Página') {
-    if (!pdfDoc) {
-      if (typeof toast === 'function') toast('Nenhuma página aberta para imprimir.', true);
-      return false;
+async function renderPdfDocPageToHighResCanvas(pdfDoc, pageNum, targetLongSide = 2600, maxSide = 3200) {
+  const safePage = Math.max(1, Math.min(parseInt(pageNum, 10) || 1, pdfDoc.numPages || 1));
+  const page = await pdfDoc.getPage(safePage);
+  const vp1 = page.getViewport({ scale: 1 });
+  const isLandscape = vp1.width > vp1.height;
+  const longest = Math.max(vp1.width, vp1.height, 1);
+  const scale = Math.min(3.5, Math.max(2, Math.min(targetLongSide / longest, maxSide / longest)));
+  const vp = page.getViewport({ scale });
+
+  const offCanvas = document.createElement('canvas');
+  offCanvas.width = Math.round(vp.width);
+  offCanvas.height = Math.round(vp.height);
+  const ctx = offCanvas.getContext('2d', { alpha: false });
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, offCanvas.width, offCanvas.height);
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  return { canvas: offCanvas, isLandscape, pageNum: safePage, numPages: pdfDoc.numPages || 1 };
+}
+
+async function printPdfDocPage(pdfDoc, pageNum, docTitle = 'Página') {
+  if (!pdfDoc) {
+    if (typeof toast === 'function') toast('Nenhuma página aberta para imprimir.', true);
+    return false;
+  }
+  const safePage = Math.max(1, Math.min(parseInt(pageNum, 10) || 1, pdfDoc.numPages || 1));
+  setBusy(`Preparando página ${safePage} para impressão…`);
+  try {
+    const { canvas: offCanvas, isLandscape, numPages } = await renderPdfDocPageToHighResCanvas(pdfDoc, safePage);
+    const blob = await new Promise(resolve => offCanvas.toBlob(resolve, 'image/png'));
+    cleanupPrintResources();
+    let imgSrc = '';
+    if (blob) {
+      imgSrc = URL.createObjectURL(blob);
+      activePrintBlobUrls.push(imgSrc);
+    } else {
+      imgSrc = offCanvas.toDataURL('image/png');
     }
-    const safePage = Math.max(1, Math.min(parseInt(pageNum, 10) || 1, pdfDoc.numPages || 1));
-    setBusy(`Preparando página ${safePage} para impressão…`);
-    try {
-      const { canvas: offCanvas, isLandscape, numPages } = await renderPdfDocPageToHighResCanvas(pdfDoc, safePage);
-      const blob = await new Promise(resolve => offCanvas.toBlob(resolve, 'image/png'));
-      cleanupPrintResources();
-      let imgSrc = '';
-      if (blob) {
-        imgSrc = URL.createObjectURL(blob);
-        activePrintBlobUrls.push(imgSrc);
-      } else {
-        imgSrc = offCanvas.toDataURL('image/png');
-      }
-      offCanvas.width = 1;
-      offCanvas.height = 1;
+    offCanvas.width = 1;
+    offCanvas.height = 1;
 
-      const frame = document.createElement('iframe');
-      frame.setAttribute('aria-hidden', 'true');
-      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
-      document.body.appendChild(frame);
-      activePrintFrame = frame;
+    const frame = document.createElement('iframe');
+    frame.setAttribute('aria-hidden', 'true');
+    frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+    document.body.appendChild(frame);
+    activePrintFrame = frame;
 
-      const fdoc = frame.contentDocument || frame.contentWindow?.document;
-      if (!fdoc) throw new Error('Não foi possível preparar o quadro de impressão.');
-      fdoc.open();
-      fdoc.write(`<!doctype html>
+    const fdoc = frame.contentDocument || frame.contentWindow?.document;
+    if (!fdoc) throw new Error('Não foi possível preparar o quadro de impressão.');
+    fdoc.open();
+    fdoc.write(`<!doctype html>
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">
@@ -11451,876 +12053,1089 @@
   <img id="pvPrintPageImg" src="${imgSrc}" alt="">
 </body>
 </html>`);
-      fdoc.close();
+    fdoc.close();
 
-      await new Promise((resolve) => {
-        const img = fdoc.getElementById('pvPrintPageImg');
-        if (!img || img.complete) return resolve();
-        img.onload = () => resolve();
-        img.onerror = () => resolve();
-        setTimeout(resolve, 2500);
-      });
+    await new Promise((resolve) => {
+      const img = fdoc.getElementById('pvPrintPageImg');
+      if (!img || img.complete) return resolve();
+      img.onload = () => resolve();
+      img.onerror = () => resolve();
+      setTimeout(resolve, 2500);
+    });
 
-      setBusy('');
-      if (typeof toast === 'function') {
-        toast(`🖨️ Abrindo impressão da página ${safePage} de ${numPages || '?'}…`);
-      }
-      frame.contentWindow?.focus();
-      frame.contentWindow?.print();
-      return true;
-    } catch (err) {
-      console.error('ProjetosVistas: erro ao imprimir página:', err);
-      setBusy('');
-      if (typeof toast === 'function') {
-        toast(`Erro ao imprimir página: ${err?.message || 'falha desconhecida'}`, true);
-      }
-      return false;
-    }
-  }
-
-  async function printCadernoCurrentPage() {
-    if (!cadernoPdfDoc) {
-      if (typeof toast === 'function') toast('Nenhuma página aberta para imprimir.', true);
-      return false;
-    }
-    const cad = getCadernosList().find(c => c.id === activeCadernoId)
-      || getAllManagedDocs().find(d => String(d.id) === String(activeCadernoId));
-    const pageNum = Math.max(1, Math.min(cadernoPageNum || 1, cadernoNumPages || 1));
-    return printPdfDocPage(cadernoPdfDoc, pageNum, `${cad?.code || 'Caderno'} - Página ${pageNum}`);
-  }
-
-  async function printCadernoPageByDoc(cad, pageNum, docTitle = '') {
-    if (!cad) {
-      if (typeof toast === 'function') toast('Caderno não encontrado para impressão.', true);
-      return false;
-    }
-    setBusy(`Carregando página ${pageNum} de ${cad.code || 'caderno'}…`);
-    try {
-      const pdfDoc = await getPreviewPdfDoc(cad);
-      if (!pdfDoc) throw new Error('Arquivo PDF indisponível.');
-      return await printPdfDocPage(pdfDoc, pageNum, docTitle || `${cad.code || 'Caderno'} - Página ${pageNum}`);
-    } catch (err) {
-      console.error('ProjetosVistas: erro ao imprimir página do caderno:', err);
-      setBusy('');
-      if (typeof toast === 'function') {
-        toast(`Erro ao imprimir página: ${err?.message || 'falha desconhecida'}`, true);
-      }
-      return false;
-    }
-  }
-
-  async function downloadCadernoPagePdf(cad, pageNum, rawName = '') {
-    if (!cad) {
-      if (typeof toast === 'function') toast('Caderno não encontrado para download.', true);
-      return false;
-    }
-    const safePage = Math.max(1, parseInt(pageNum, 10) || 1);
-    setBusy(`Gerando PDF da página ${safePage}…`);
-    try {
-      const pdfDoc = await getPreviewPdfDoc(cad);
-      if (!pdfDoc) throw new Error('Arquivo PDF indisponível.');
-      const { canvas: offCanvas } = await renderPdfDocPageToHighResCanvas(pdfDoc, safePage);
-      const jpegBytes = await canvasToJpegBytes(offCanvas, 0.93);
-      const pdfBlob = buildSingleImagePdfBlob(jpegBytes, offCanvas.width, offCanvas.height);
-      offCanvas.width = 1;
-      offCanvas.height = 1;
-
-      const filename = sanitizePdfFilename(rawName || `${cad.code || 'Caderno'}_Pag_${safePage}`);
-      const url = URL.createObjectURL(pdfBlob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        a.remove();
-        URL.revokeObjectURL(url);
-      }, 2000);
-      if (typeof toast === 'function') toast(`⬇️ Baixando "${filename}"…`);
-      return true;
-    } catch (err) {
-      console.error('ProjetosVistas: erro ao baixar página em PDF:', err);
-      if (typeof toast === 'function') {
-        toast(`Erro ao baixar página: ${err?.message || 'falha desconhecida'}`, true);
-      }
-      return false;
-    } finally {
-      setBusy('');
-    }
-  }
-
-  async function printProjectDocPdf(docId) {
-    const doc = getAllManagedDocs().find(d => String(d.id) === String(docId));
-    if (!doc) {
-      if (typeof toast === 'function') toast('Arquivo PDF não encontrado.', true);
-      return false;
-    }
-    setBusy(`Preparando PDF completo de ${doc.code || 'arquivo'} para impressão…`);
-    try {
-      const bytes = await getDocPdfBytes(doc);
-      const blob = new Blob([bytes], { type: 'application/pdf' });
-      cleanupPrintResources();
-      const url = URL.createObjectURL(blob);
-      activePrintBlobUrls.push(url);
-
-      const frame = document.createElement('iframe');
-      frame.setAttribute('aria-hidden', 'true');
-      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
-      activePrintFrame = frame;
-
-      let triggered = false;
-      const triggerPrint = () => {
-        if (triggered) return;
-        triggered = true;
-        setBusy('');
-        if (typeof toast === 'function') {
-          toast(`🖨️ Abrindo impressão do arquivo completo (${doc.code || 'PDF'})…`);
-        }
-        setTimeout(() => {
-          try {
-            frame.contentWindow?.focus();
-            frame.contentWindow?.print();
-          } catch (e) {
-            console.warn('ProjetosVistas: fallback abrindo PDF em nova aba para impressão:', e);
-            window.open(url, '_blank', 'noopener');
-          }
-        }, 350);
-      };
-
-      frame.onload = triggerPrint;
-      frame.onerror = () => {
-        if (triggered) return;
-        triggered = true;
-        setBusy('');
-        window.open(url, '_blank', 'noopener');
-      };
-      frame.src = url;
-      document.body.appendChild(frame);
-
-      setTimeout(() => {
-        if (!triggered) {
-          triggered = true;
-          setBusy('');
-          try {
-            frame.contentWindow?.focus();
-            frame.contentWindow?.print();
-          } catch {
-            window.open(url, '_blank', 'noopener');
-          }
-        }
-      }, 4500);
-      return true;
-    } catch (err) {
-      console.error('ProjetosVistas: erro ao imprimir PDF:', err);
-      setBusy('');
-      if (typeof toast === 'function') {
-        toast(`Erro ao imprimir PDF: ${err?.message || 'falha desconhecida'}`, true);
-      }
-      return false;
-    }
-  }
-
-  async function downloadAllProjectDocs(docsList = null) {
-    const docs = Array.isArray(docsList) ? docsList : getAllManagedDocs();
-    if (!docs.length) {
-      if (typeof toast === 'function') toast('Nenhum arquivo PDF disponível para baixar.', true);
-      return;
-    }
-    if (docs.length > 3 && !confirm(`Deseja baixar todos os ${docs.length} arquivos PDF?`)) return;
-    let okCount = 0;
-    let failCount = 0;
-    for (let i = 0; i < docs.length; i++) {
-      const d = docs[i];
-      setBusy(`Baixando arquivo ${i + 1} de ${docs.length}: ${d.code || 'PDF'}…`);
-      const ok = await downloadProjectDocPdf(d.id, { silent: true });
-      if (ok) okCount++;
-      else failCount++;
-      if (i < docs.length - 1) {
-        await new Promise(r => setTimeout(r, 450));
-      }
-    }
     setBusy('');
     if (typeof toast === 'function') {
-      if (failCount === 0) toast(`⬇️ ${okCount} arquivo(s) PDF baixado(s) com sucesso!`);
-      else toast(`⬇️ ${okCount} baixado(s), ${failCount} falha(s). Verifique sua conexão.`, failCount > 0 && okCount === 0);
+      toast(`🖨️ Abrindo impressão da página ${safePage} de ${numPages || '?'}…`);
     }
+    frame.contentWindow?.focus();
+    frame.contentWindow?.print();
+    return true;
+  } catch (err) {
+    console.error('ProjetosVistas: erro ao imprimir página:', err);
+    setBusy('');
+    if (typeof toast === 'function') {
+      toast(`Erro ao imprimir página: ${err?.message || 'falha desconhecida'}`, true);
+    }
+    return false;
   }
+}
 
-  async function deleteCustomDoc(docId) {
-    const idx = customDocs.findIndex(d => d.id === docId);
-    const mDoc = idx < 0 ? getAllManifestDocs().find(d => d.id === docId) : null;
-    const doc = idx >= 0 ? customDocs[idx] : mDoc;
-    if (!doc) return;
-    if (!confirm(`Excluir o arquivo "${doc.code}" (${doc.dhCode || getActiveDhCode()})?`)) return;
-    if (idx >= 0) {
-      const removed = customDocs.splice(idx, 1)[0];
-      addDeletedCustomDocId(docId);
-      await deleteCustomDocFromIdb(docId);
-      removeCustomPdfFromCloud(removed).catch(() => { });
-    } else {
-      hideDocId(docId);
-    }
-    pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
-    clearSpoolCadernoCaches();
-    updateManagePdfsBadge();
-    if (doc.kind === 'caderno' || doc.kind === 'caderno-suporte') {
-      activeCadernoId = null;
-      const list = getCadernosList();
-      if (list.length) await loadCaderno(list[0].id);
-      else {
-        renderCadernoSelector();
-        renderEmptyCadernoState();
-      }
-    } else {
-      activePranchaId = null;
-      const list = getActiveSheetList();
-      if (list.length) await loadPrancha(list[0].id);
-      else {
-        renderPranchaSidebarList();
-        renderEmptyPranchaState();
-      }
-    }
-    if (typeof toast === 'function') toast(`Arquivo "${doc.code}" excluído.`);
+async function printCadernoCurrentPage() {
+  if (!cadernoPdfDoc) {
+    if (typeof toast === 'function') toast('Nenhuma página aberta para imprimir.', true);
+    return false;
   }
+  const cad = getCadernosList().find(c => c.id === activeCadernoId)
+    || getAllManagedDocs().find(d => String(d.id) === String(activeCadernoId));
+  const pageNum = Math.max(1, Math.min(cadernoPageNum || 1, cadernoNumPages || 1));
+  return printPdfDocPage(cadernoPdfDoc, pageNum, `${cad?.code || 'Caderno'} - Página ${pageNum}`);
+}
 
-  async function handleCustomPdfUpload(files) {
-    if (!files || !files.length) return;
-    const arr = Array.from(files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
-    if (!arr.length) return;
+async function printCadernoPageByDoc(cad, pageNum, docTitle = '') {
+  if (!cad) {
+    if (typeof toast === 'function') toast('Caderno não encontrado para impressão.', true);
+    return false;
+  }
+  setBusy(`Carregando página ${pageNum} de ${cad.code || 'caderno'}…`);
+  try {
+    const pdfDoc = await getPreviewPdfDoc(cad);
+    if (!pdfDoc) throw new Error('Arquivo PDF indisponível.');
+    return await printPdfDocPage(pdfDoc, pageNum, docTitle || `${cad.code || 'Caderno'} - Página ${pageNum}`);
+  } catch (err) {
+    console.error('ProjetosVistas: erro ao imprimir página do caderno:', err);
+    setBusy('');
+    if (typeof toast === 'function') {
+      toast(`Erro ao imprimir página: ${err?.message || 'falha desconhecida'}`, true);
+    }
+    return false;
+  }
+}
 
-    // Detecta o DH automaticamente pelo nome do arquivo (ex.: DH04, -1.04, -3.05, DH 07) e permite confirmar/trocar
-    const detected = detectDhFromFilename(arr[0].name);
-    const chosenRaw = prompt(
-      `Para qual DH deseja vincular ${arr.length} PDF(s)?\n(Detectado pelo nome "${arr[0].name}": ${detected.dhCode})\nDigite ex: DH 01, DH 04, DH 05, DH 07...`,
-      detected.dhCode
-    );
-    if (chosenRaw === null) return;
-    const targetDh = parseUserDhInput(chosenRaw) || detected;
-    ensureDhInCatalog(targetDh.id, targetDh.dhCode);
-    activeDhId = targetDh.id;
-    safeLocalSet('obraflow_proj_dh_v1', activeDhId);
-    if ($('pvDhSelect')) $('pvDhSelect').value = activeDhId;
+async function downloadCadernoPagePdf(cad, pageNum, rawName = '') {
+  if (!cad) {
+    if (typeof toast === 'function') toast('Caderno não encontrado para download.', true);
+    return false;
+  }
+  const safePage = Math.max(1, parseInt(pageNum, 10) || 1);
+  setBusy(`Gerando PDF da página ${safePage}…`);
+  try {
+    const pdfDoc = await getPreviewPdfDoc(cad);
+    if (!pdfDoc) throw new Error('Arquivo PDF indisponível.');
+    const { canvas: offCanvas } = await renderPdfDocPageToHighResCanvas(pdfDoc, safePage);
+    const jpegBytes = await canvasToJpegBytes(offCanvas, 0.93);
+    const pdfBlob = buildSingleImagePdfBlob(jpegBytes, offCanvas.width, offCanvas.height);
+    offCanvas.width = 1;
+    offCanvas.height = 1;
 
-    let lastAdded = null;
-    const uploadedSpoolDocs = [];
-    const uploadedSupportDocs = [];
-    const pdfjs = await ensurePdfJs().catch(() => null);
-    for (const file of arr) {
-      const buf = await file.arrayBuffer();
-      const baseName = file.name.replace(/\.pdf$/i, '');
-      // Lê número real de páginas do PDF (> 1 página = Caderno de Fabricação!)
-      let numPages = 1;
-      if (pdfjs) {
+    const filename = sanitizePdfFilename(rawName || `${cad.code || 'Caderno'}_Pag_${safePage}`);
+    const url = URL.createObjectURL(pdfBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }, 2000);
+    if (typeof toast === 'function') toast(`⬇️ Baixando "${filename}"…`);
+    return true;
+  } catch (err) {
+    console.error('ProjetosVistas: erro ao baixar página em PDF:', err);
+    if (typeof toast === 'function') {
+      toast(`Erro ao baixar página: ${err?.message || 'falha desconhecida'}`, true);
+    }
+    return false;
+  } finally {
+    setBusy('');
+  }
+}
+
+async function printProjectDocPdf(docId) {
+  const doc = getAllManagedDocs().find(d => String(d.id) === String(docId));
+  if (!doc) {
+    if (typeof toast === 'function') toast('Arquivo PDF não encontrado.', true);
+    return false;
+  }
+  setBusy(`Preparando PDF completo de ${doc.code || 'arquivo'} para impressão…`);
+  try {
+    const bytes = await getDocPdfBytes(doc);
+    const blob = new Blob([bytes], { type: 'application/pdf' });
+    cleanupPrintResources();
+    const url = URL.createObjectURL(blob);
+    activePrintBlobUrls.push(url);
+
+    const frame = document.createElement('iframe');
+    frame.setAttribute('aria-hidden', 'true');
+    frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+    activePrintFrame = frame;
+
+    let triggered = false;
+    const triggerPrint = () => {
+      if (triggered) return;
+      triggered = true;
+      setBusy('');
+      if (typeof toast === 'function') {
+        toast(`🖨️ Abrindo impressão do arquivo completo (${doc.code || 'PDF'})…`);
+      }
+      setTimeout(() => {
         try {
-          const tmpDoc = await pdfjs.getDocument({ data: buf.slice(0) }).promise;
-          numPages = tmpDoc.numPages || 1;
-          try { await tmpDoc.destroy(); } catch (_) { }
-        } catch (_) { }
-      }
-      const nameHasSup = /suport|sup[-_ ]|fixa[cç]|hanger|apoio/i.test(baseName);
-      const isDfSup = /^DF-SUP/i.test(baseName);
-      const isDeSup = /^DE-SUP/i.test(baseName);
-      const isMultiPage = numPages > 1;
-      let kind = 'prancha';
-      if (isDfSup || (nameHasSup && isMultiPage) || (isSupportCadernoMode() && !isDeSup)) {
-        kind = 'caderno-suporte';
-      } else if (isDeSup || isSupportMode() || nameHasSup) {
-        kind = 'suporte';
-      } else if (isMultiPage || /(?:^|[-_\s])021[1-46](?:[-_.\s]|$)|caderno/i.test(baseName) || (activeMode === 'cadernos' && !/0215/i.test(baseName))) {
-        kind = 'caderno';
-      }
-      const docObj = {
-        id: 'custom-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
-        dhId: targetDh.id,
-        dhCode: targetDh.dhCode,
-        kind,
-        code: baseName,
-        rev: 'Upload',
-        pages: numPages,
-        pavimento: /3\.0|cobert/i.test(baseName) ? 'Cobertura' : 'Térreo',
-        area: kind === 'caderno-suporte' ? 'Caderno de Suportes' : (kind === 'suporte' ? 'Prancha de Suportes' : 'Enviado pelo usuário'),
-        title: baseName,
-        arrayBuffer: buf,
-        file: file.name,
-        tagRanges: null,
-        vistas: [{ id: 'geral', label: 'Prancha Completa', box: [0, 0, 1, 1] }]
-      };
-      customDocs.push(docObj);
-      await saveCustomDocToIdb(docObj);
-      clearSpoolCadernoCaches();
-      if (kind === 'caderno-suporte' || kind === 'suporte') uploadedSupportDocs.push(docObj);
-      else uploadedSpoolDocs.push(docObj);
-      lastAdded = docObj;
-    }
-    // Sincroniza os PDFs recém-enviados com o Supabase para ficarem disponíveis no tablet e outros aparelhos
-    if (navigator.onLine !== false) {
-      pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).then(ok => {
-        if (ok && typeof setStatusMsg === 'function') {
-          setStatusMsg('☁️ PDF(s) sincronizado(s) na nuvem! Já disponíveis no tablet e em outros aparelhos.');
+          frame.contentWindow?.focus();
+          frame.contentWindow?.print();
+        } catch (e) {
+          console.warn('ProjetosVistas: fallback abrindo PDF em nova aba para impressão:', e);
+          window.open(url, '_blank', 'noopener');
         }
-      }).catch(() => { });
-    }
-    updateManagePdfsBadge();
-    if (!lastAdded) return;
-    if (lastAdded.kind === 'caderno' || lastAdded.kind === 'caderno-suporte') {
-      activeMode = lastAdded.kind === 'caderno-suporte' ? 'cadernos-suporte' : 'cadernos';
-      activeCadernoId = lastAdded.id;
-      renderShellBody();
-      await loadCaderno(lastAdded.id);
-    } else if (lastAdded.kind === 'suporte') {
-      activeMode = 'suportes';
-      activePranchaId = lastAdded.id;
-      renderShellBody();
-      await loadPrancha(lastAdded.id);
-    } else {
-      activeMode = 'pranchas';
-      activePranchaId = lastAdded.id;
-      renderShellBody();
-      await loadPrancha(lastAdded.id);
-    }
-    const destLabels = { prancha: '📐 Pranchas Tubos', caderno: '📑 Cadernos Tubos', suporte: '🔩 Pranchas Suportes', 'caderno-suporte': '📋 Cadernos Suportes' };
-    if (typeof toast === 'function') toast(`${arr.length} PDF(s) salvo(s) em ${targetDh.dhCode} → ${destLabels[lastAdded.kind]}!`);
-
-    // Se subiu caderno ou prancha de suportes, cadastra automaticamente todos os suportes no controle
-    if (uploadedSupportDocs.length > 0) {
-      importAllProjectSupports(msg => setStatusMsg(msg)).then(res => {
-        if (res && res.added > 0) {
-          setStatusMsg(`✅ ${res.added} suportes (${res.totalTypes} tipos) cadastrados automaticamente no Controle de Suportes!`);
-          if (typeof toast === 'function') {
-            toast(`✅ ${res.added} suportes (${res.totalTypes} tipos) cadastrados automaticamente! Agora é só alterar o status.`);
-          }
-        }
-      }).catch(err => console.warn('Auto-cadastro de suportes após upload:', err));
-    }
-
-    // Se subiu caderno ou prancha de spools, lê e cadastra automaticamente os spools sem apagar status já existentes
-    if (uploadedSpoolDocs.length > 0) {
-      importSpoolsFromDocs(uploadedSpoolDocs, msg => setStatusMsg(msg)).then(res => {
-        const syncedSet = loadSyncedSpoolDocIds();
-        uploadedSpoolDocs.forEach(d => syncedSet.add(d.id));
-        saveSyncedSpoolDocIds(syncedSet);
-        if (res && (res.added > 0 || res.updated > 0)) {
-          const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
-          setStatusMsg(`✅ ${res.added} spool(s) cadastrado(s) automaticamente do projeto${keptMsg}!`);
-          if (typeof toast === 'function') {
-            toast(`✅ ${res.added} spool(s) cadastrado(s) automaticamente do projeto${keptMsg}!`);
-          }
-        } else if (res && res.preserved > 0) {
-          setStatusMsg(`✅ Projeto lido: todos os ${res.preserved} spools já estavam cadastrados (status preservados).`);
-        }
-      }).catch(err => console.warn('Auto-cadastro de spools após upload:', err));
-    }
-  }
-
-  /* ================= Exportar Planta Pintada (PNG) & Relatório Executivo (PDF / Excel) ================= */
-  function collectPranchaReportRows() {
-    const isSup = isSupportMode();
-    const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all';
-    const term = pranchaTagSearch.trim().toLowerCase();
-    const uniqueMap = new Map();
-    for (const t of pranchaTags) {
-      if (!uniqueMap.has(t.tag)) uniqueMap.set(t.tag, t.tag);
-    }
-    const allRows = [];
-    const visibleRows = [];
-    const kpis = {
-      total: 0, 'installed-today': 0, installed: 0, received: 0,
-      'not-started': 0, rejected: 0, returned: 0, unregistered: 0
+      }, 350);
     };
 
-    for (const tag of uniqueMap.keys()) {
-      const sp = findSpoolByTag(tag);
+    frame.onload = triggerPrint;
+    frame.onerror = () => {
+      if (triggered) return;
+      triggered = true;
+      setBusy('');
+      window.open(url, '_blank', 'noopener');
+    };
+    frame.src = url;
+    document.body.appendChild(frame);
+
+    setTimeout(() => {
+      if (!triggered) {
+        triggered = true;
+        setBusy('');
+        try {
+          frame.contentWindow?.focus();
+          frame.contentWindow?.print();
+        } catch {
+          window.open(url, '_blank', 'noopener');
+        }
+      }
+    }, 4500);
+    return true;
+  } catch (err) {
+    console.error('ProjetosVistas: erro ao imprimir PDF:', err);
+    setBusy('');
+    if (typeof toast === 'function') {
+      toast(`Erro ao imprimir PDF: ${err?.message || 'falha desconhecida'}`, true);
+    }
+    return false;
+  }
+}
+
+async function downloadAllProjectDocs(docsList = null) {
+  const docs = Array.isArray(docsList) ? docsList : getAllManagedDocs();
+  if (!docs.length) {
+    if (typeof toast === 'function') toast('Nenhum arquivo PDF disponível para baixar.', true);
+    return;
+  }
+  if (docs.length > 3 && !confirm(`Deseja baixar todos os ${docs.length} arquivos PDF?`)) return;
+  let okCount = 0;
+  let failCount = 0;
+  for (let i = 0; i < docs.length; i++) {
+    const d = docs[i];
+    setBusy(`Baixando arquivo ${i + 1} de ${docs.length}: ${d.code || 'PDF'}…`);
+    const ok = await downloadProjectDocPdf(d.id, { silent: true });
+    if (ok) okCount++;
+    else failCount++;
+    if (i < docs.length - 1) {
+      await new Promise(r => setTimeout(r, 450));
+    }
+  }
+  setBusy('');
+  if (typeof toast === 'function') {
+    if (failCount === 0) toast(`⬇️ ${okCount} arquivo(s) PDF baixado(s) com sucesso!`);
+    else toast(`⬇️ ${okCount} baixado(s), ${failCount} falha(s). Verifique sua conexão.`, failCount > 0 && okCount === 0);
+  }
+}
+
+async function deleteCustomDoc(docId) {
+  const idx = customDocs.findIndex(d => d.id === docId);
+  const mDoc = idx < 0 ? getAllManifestDocs().find(d => d.id === docId) : null;
+  const doc = idx >= 0 ? customDocs[idx] : mDoc;
+  if (!doc) return;
+  if (!confirm(`Excluir o arquivo "${doc.code}" (${doc.dhCode || getActiveDhCode()})?`)) return;
+  if (idx >= 0) {
+    const removed = customDocs.splice(idx, 1)[0];
+    addDeletedCustomDocId(docId);
+    await deleteCustomDocFromIdb(docId);
+    removeCustomPdfFromCloud(removed).catch(() => { });
+  } else {
+    hideDocId(docId);
+  }
+  pushCustomDocsIndexToCloud({ uploadPendingBinaries: false }).catch(() => { });
+  clearSpoolCadernoCaches();
+  updateManagePdfsBadge();
+  if (doc.kind === 'caderno' || doc.kind === 'caderno-suporte') {
+    activeCadernoId = null;
+    const list = getCadernosList();
+    if (list.length) await loadCaderno(list[0].id);
+    else {
+      renderCadernoSelector();
+      renderEmptyCadernoState();
+    }
+  } else {
+    activePranchaId = null;
+    const list = getActiveSheetList();
+    if (list.length) await loadPrancha(list[0].id);
+    else {
+      renderPranchaSidebarList();
+      renderEmptyPranchaState();
+    }
+  }
+  if (typeof toast === 'function') toast(`Arquivo "${doc.code}" excluído.`);
+}
+
+async function handleCustomPdfUpload(files) {
+  if (!files || !files.length) return;
+  const arr = Array.from(files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
+  if (!arr.length) return;
+
+  // Detecta o DH automaticamente pelo nome do arquivo (ex.: DH04, -1.04, -3.05, DH 07) e permite confirmar/trocar
+  const detected = detectDhFromFilename(arr[0].name);
+  const chosenRaw = prompt(
+    `Para qual DH deseja vincular ${arr.length} PDF(s)?\n(Detectado pelo nome "${arr[0].name}": ${detected.dhCode})\nDigite ex: DH 01, DH 04, DH 05, DH 07...`,
+    detected.dhCode
+  );
+  if (chosenRaw === null) return;
+  const targetDh = parseUserDhInput(chosenRaw) || detected;
+  ensureDhInCatalog(targetDh.id, targetDh.dhCode);
+  activeDhId = targetDh.id;
+  safeLocalSet('obraflow_proj_dh_v1', activeDhId);
+  if ($('pvDhSelect')) $('pvDhSelect').value = activeDhId;
+
+  let lastAdded = null;
+  const uploadedSpoolDocs = [];
+  const uploadedSupportDocs = [];
+  const pdfjs = await ensurePdfJs().catch(() => null);
+  for (const file of arr) {
+    const buf = await file.arrayBuffer();
+    const baseName = file.name.replace(/\.pdf$/i, '');
+    // Lê número real de páginas do PDF (> 1 página = Caderno de Fabricação!)
+    let numPages = 1;
+    if (pdfjs) {
+      try {
+        const tmpDoc = await pdfjs.getDocument({ data: buf.slice(0) }).promise;
+        numPages = tmpDoc.numPages || 1;
+        try { await tmpDoc.destroy(); } catch (_) { }
+      } catch (_) { }
+    }
+    const nameHasSup = /suport|sup[-_ ]|fixa[cç]|hanger|apoio/i.test(baseName);
+    const isDfSup = /^DF-SUP/i.test(baseName);
+    const isDeSup = /^DE-SUP/i.test(baseName);
+    const isMultiPage = numPages > 1;
+    let kind = 'prancha';
+    if (isDfSup || (nameHasSup && isMultiPage) || (isSupportCadernoMode() && !isDeSup)) {
+      kind = 'caderno-suporte';
+    } else if (isDeSup || isSupportMode() || nameHasSup) {
+      kind = 'suporte';
+    } else if (isMultiPage || /(?:^|[-_\s])021[1-46](?:[-_.\s]|$)|caderno/i.test(baseName) || (activeMode === 'cadernos' && !/0215/i.test(baseName))) {
+      kind = 'caderno';
+    }
+    const docObj = {
+      id: 'custom-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+      dhId: targetDh.id,
+      dhCode: targetDh.dhCode,
+      kind,
+      code: baseName,
+      rev: 'Upload',
+      pages: numPages,
+      pavimento: /3\.0|cobert/i.test(baseName) ? 'Cobertura' : 'Térreo',
+      area: kind === 'caderno-suporte' ? 'Caderno de Suportes' : (kind === 'suporte' ? 'Prancha de Suportes' : 'Enviado pelo usuário'),
+      title: baseName,
+      arrayBuffer: buf,
+      file: file.name,
+      tagRanges: null,
+      vistas: [{ id: 'geral', label: 'Prancha Completa', box: [0, 0, 1, 1] }]
+    };
+    customDocs.push(docObj);
+    await saveCustomDocToIdb(docObj);
+    clearSpoolCadernoCaches();
+    if (kind === 'caderno-suporte' || kind === 'suporte') uploadedSupportDocs.push(docObj);
+    else uploadedSpoolDocs.push(docObj);
+    lastAdded = docObj;
+  }
+  // Sincroniza os PDFs recém-enviados com o Supabase para ficarem disponíveis no tablet e outros aparelhos
+  if (navigator.onLine !== false) {
+    pushCustomDocsIndexToCloud({ uploadPendingBinaries: true }).then(ok => {
+      if (ok && typeof setStatusMsg === 'function') {
+        setStatusMsg('☁️ PDF(s) sincronizado(s) na nuvem! Já disponíveis no tablet e em outros aparelhos.');
+      }
+    }).catch(() => { });
+  }
+  updateManagePdfsBadge();
+  if (!lastAdded) return;
+  if (lastAdded.kind === 'caderno' || lastAdded.kind === 'caderno-suporte') {
+    activeMode = lastAdded.kind === 'caderno-suporte' ? 'cadernos-suporte' : 'cadernos';
+    activeCadernoId = lastAdded.id;
+    renderShellBody();
+    await loadCaderno(lastAdded.id);
+  } else if (lastAdded.kind === 'suporte') {
+    activeMode = 'suportes';
+    activePranchaId = lastAdded.id;
+    renderShellBody();
+    await loadPrancha(lastAdded.id);
+  } else {
+    activeMode = 'pranchas';
+    activePranchaId = lastAdded.id;
+    renderShellBody();
+    await loadPrancha(lastAdded.id);
+  }
+  const destLabels = { prancha: '📐 Pranchas Tubos', caderno: '📑 Cadernos Tubos', suporte: '🔩 Pranchas Suportes', 'caderno-suporte': '📋 Cadernos Suportes' };
+  if (typeof toast === 'function') toast(`${arr.length} PDF(s) salvo(s) em ${targetDh.dhCode} → ${destLabels[lastAdded.kind]}!`);
+
+  // Se subiu caderno ou prancha de suportes, cadastra automaticamente todos os suportes no controle
+  if (uploadedSupportDocs.length > 0) {
+    importAllProjectSupports(msg => setStatusMsg(msg)).then(res => {
+      if (res && res.added > 0) {
+        setStatusMsg(`✅ ${res.added} suportes (${res.totalTypes} tipos) cadastrados automaticamente no Controle de Suportes!`);
+        if (typeof toast === 'function') {
+          toast(`✅ ${res.added} suportes (${res.totalTypes} tipos) cadastrados automaticamente! Agora é só alterar o status.`);
+        }
+      }
+    }).catch(err => console.warn('Auto-cadastro de suportes após upload:', err));
+  }
+
+  // Se subiu caderno ou prancha de spools, lê e cadastra automaticamente os spools sem apagar status já existentes
+  if (uploadedSpoolDocs.length > 0) {
+    importSpoolsFromDocs(uploadedSpoolDocs, msg => setStatusMsg(msg)).then(res => {
+      const syncedSet = loadSyncedSpoolDocIds();
+      uploadedSpoolDocs.forEach(d => syncedSet.add(d.id));
+      saveSyncedSpoolDocIds(syncedSet);
+      if (res && (res.added > 0 || res.updated > 0)) {
+        const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
+        setStatusMsg(`✅ ${res.added} spool(s) cadastrado(s) automaticamente do projeto${keptMsg}!`);
+        if (typeof toast === 'function') {
+          toast(`✅ ${res.added} spool(s) cadastrado(s) automaticamente do projeto${keptMsg}!`);
+        }
+      } else if (res && res.preserved > 0) {
+        setStatusMsg(`✅ Projeto lido: todos os ${res.preserved} spools já estavam cadastrados (status preservados).`);
+      }
+    }).catch(err => console.warn('Auto-cadastro de spools após upload:', err));
+  }
+}
+
+/* ================= Exportar Planta Pintada (PNG) & Relatório Executivo (PDF / Excel) ================= */
+function collectPranchaReportRows() {
+  const isSup = isSupportMode();
+  const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all';
+  const term = pranchaTagSearch.trim().toLowerCase();
+  const uniqueMap = new Map();
+  for (const t of pranchaTags) {
+    if (!uniqueMap.has(t.tag)) uniqueMap.set(t.tag, t.tag);
+  }
+  const allRows = [];
+  const visibleRows = [];
+  const kpis = {
+    total: 0, 'installed-today': 0, installed: 0, received: 0,
+    'not-started': 0, rejected: 0, returned: 0, unregistered: 0
+  };
+
+  for (const tag of uniqueMap.keys()) {
+    const sp = findSpoolByTag(tag);
+    const stKey = getVisualStatusKey(sp);
+    const visible = (!hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(tag)))
+      && (!term || tag.toLowerCase().includes(term));
+    const geom = isSup
+      ? (sp?.supportType === 'movable' ? 'Móvel' : 'Fixo')
+      : (isValveTagCode(tag) ? 'Válvula' : (getSpoolGeomKind(tag) === 'derivation' ? 'Derivação' : 'Reto'));
+    const row = {
+      tag,
+      sp,
+      stKey,
+      stMeta: STATUS_META[stKey] || STATUS_META['not-started'],
+      typeLabel: geom,
+      diameter: sp?.diameter || '—',
+      sector: sp?.sectorName || sp?.area || '—',
+      date: extractDateYmd(sp?.installedDate || sp?.statusDate || sp?.updatedAt) || '—',
+      by: sp?.statusBy || sp?.installedBy || '—',
+      notes: getTagObservationText(tag, sp) || sp?.statusReason || sp?.notes || '—'
+    };
+    allRows.push(row);
+    if (visible) {
+      visibleRows.push(row);
+      kpis.total++;
+      if (kpis[stKey] !== undefined) kpis[stKey]++;
+    }
+  }
+  visibleRows.sort((a, b) => a.tag.localeCompare(b.tag, 'pt-BR', { numeric: true }));
+  const totalInstalled = kpis.installed + kpis['installed-today'];
+  const pctInstalled = kpis.total ? Math.round((totalInstalled / kpis.total) * 100) : 0;
+  return { allRows, visibleRows, kpis, totalInstalled, pctInstalled };
+}
+
+function getActivePranchaFilterSummary() {
+  const parts = [];
+  if (pranchaKindFilter === 'straight') parts.push('Só Retos');
+  else if (pranchaKindFilter === 'derivation') parts.push('Só Derivações / Curvas');
+  else if (pranchaKindFilter === 'spools') parts.push('Só Tubos / Spools');
+  else if (pranchaKindFilter === 'cavalete') parts.push('Só Cavaletes / Regiões');
+  if (pranchaStatusFilter !== 'all') {
+    const meta = STATUS_META[pranchaStatusFilter];
+    parts.push(meta ? meta.label : pranchaStatusFilter);
+  }
+  if (pranchaTagSearch.trim()) parts.push(`Busca: "${pranchaTagSearch.trim()}"`);
+  return parts.length ? parts.join(' · ') : 'Todos os itens da prancha';
+}
+
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+async function renderPaintedPranchaCanvas(options = {}) {
+  const maxWidth = options.maxWidth || 3200;
+  const includeHeaderFooter = options.includeHeaderFooter !== false;
+  const curPrancha = getCurrentPranchaObj();
+  const copy = getActiveCopy();
+  const dhCode = copy?.sourceType === 'upload' ? 'PDF Avulso' : getActiveDhCode();
+  const baseCanvas = $('pvCanvas');
+  if (!pranchaPdfPage && (!baseCanvas || !baseCanvas.width)) return null;
+
+  let sheetW = baseCanvas?.width || pranchaBaseW || 1600;
+  let sheetH = baseCanvas?.height || pranchaBaseH || 1100;
+  const sheetCanvas = document.createElement('canvas');
+
+  if (pranchaPdfPage) {
+    const isTouch = isTouchOrTabletDevice();
+    const vp1 = pranchaPdfPage.getViewport({ scale: 1 });
+    const baseArea = Math.max(1, vp1.width * vp1.height);
+    const maxPixels = options.maxPixels || (isTouch ? 14000000 : 32000000);
+    const maxScaleByPixels = Math.sqrt(maxPixels / baseArea);
+    const maxScaleByWidth = maxWidth / Math.max(1, vp1.width);
+    const scale = Math.max(1.5, Math.min(6, maxScaleByWidth, maxScaleByPixels));
+    const vp = pranchaPdfPage.getViewport({ scale });
+    sheetW = Math.round(vp.width);
+    sheetH = Math.round(vp.height);
+    sheetCanvas.width = sheetW;
+    sheetCanvas.height = sheetH;
+    const sctx = sheetCanvas.getContext('2d', { alpha: false });
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.fillStyle = '#ffffff';
+    sctx.fillRect(0, 0, sheetW, sheetH);
+    await pranchaPdfPage.render({ canvasContext: sctx, viewport: vp }).promise;
+  } else {
+    sheetCanvas.width = sheetW;
+    sheetCanvas.height = sheetH;
+    const sctx = sheetCanvas.getContext('2d', { alpha: false });
+    sctx.drawImage(baseCanvas, 0, 0);
+  }
+
+  const ctx = sheetCanvas.getContext('2d');
+  const scaleFactor = sheetW / Math.max(1, pranchaBaseW || sheetW);
+  const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all';
+
+  // 1) Desenha marcações pintadas (tubos & regiões/cavaletes) respeitando filtros ativos
+  const markups = getActivePranchaMarkups();
+  const textMarkupsToDraw = [];
+  for (const m of markups) {
+    if (m.kind === 'text' && String(m.text || '').trim()) {
+      textMarkupsToDraw.push(m);
+      continue;
+    }
+    const stKey = getMarkupVisualStatusKey(m);
+    if (!matchesStatusFilter(stKey) || !matchesKindFilter(m)) continue;
+    const st = STATUS_META[stKey] || STATUS_META['not-started'];
+    const strokeW = Math.max(0.8, Math.min(10, (m.thickness || 1.4))) * scaleFactor;
+    if (m.kind === 'pipe' && Array.isArray(m.points) && m.points.length >= 2) {
+      ctx.save();
+      ctx.globalAlpha = 0.72;
+      ctx.strokeStyle = st.stroke;
+      ctx.lineWidth = strokeW;
+      ctx.lineCap = 'butt';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      m.points.forEach(([xp, yp], idx) => {
+        const px = xp * sheetW;
+        const py = yp * sheetH;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.restore();
+    } else if (m.kind === 'region' && Array.isArray(m.rect) && m.rect.length === 4) {
+      const [rx, ry, rw, rh] = m.rect;
+      const x = rx * sheetW, y = ry * sheetH, w = rw * sheetW, h = rh * sheetH;
+      const borderW = Math.max(1, Math.min(3.5, Math.min(w, h) * 0.035));
+      ctx.save();
+      ctx.fillStyle = st.stroke;
+      ctx.globalAlpha = 0.24;
+      drawRoundedRect(ctx, x, y, w, h, Math.max(2, borderW * 1.5));
+      ctx.fill();
+      ctx.globalAlpha = 0.95;
+      ctx.strokeStyle = st.stroke;
+      ctx.lineWidth = borderW;
+      ctx.setLineDash([borderW * 2.5, borderW * 1.4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (m.label) {
+        const fontSz = Math.max(10, Math.min(24, Math.min(w, h) * 0.22));
+        ctx.font = `700 ${fontSz.toFixed(1)}px system-ui, -apple-system, sans-serif`;
+        ctx.fillStyle = st.css;
+        ctx.fillText(`${st.icon} ${m.label}`, x + 6, y + fontSz + 4);
+      }
+      ctx.restore();
+    }
+  }
+
+  // Coleta observações manuais dos itens visíveis para numerar selos na planta e listar no rodapé
+  const obsMap = new Map(); // tag -> { num, tag, text }
+  const obsEntries = [];
+  if (pranchaShowHotspots && pranchaTags.length) {
+    const seenObsTags = new Set();
+    const sortedTagsForObs = [...pranchaTags].sort((a, b) => a.tag.localeCompare(b.tag, 'pt-BR', { numeric: true }));
+    for (const t of sortedTagsForObs) {
+      if (seenObsTags.has(t.tag)) continue;
+      const sp = findSpoolByTag(t.tag);
       const stKey = getVisualStatusKey(sp);
-      const visible = (!hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(tag)))
-        && (!term || tag.toLowerCase().includes(term));
-      const geom = isSup
-        ? (sp?.supportType === 'movable' ? 'Móvel' : 'Fixo')
-        : (getSpoolGeomKind(tag) === 'derivation' ? 'Derivação' : 'Reto');
-      const row = {
-        tag,
-        sp,
-        stKey,
-        stMeta: STATUS_META[stKey] || STATUS_META['not-started'],
-        typeLabel: geom,
-        diameter: sp?.diameter || '—',
-        sector: sp?.sectorName || sp?.area || '—',
-        date: extractDateYmd(sp?.installedDate || sp?.statusDate || sp?.updatedAt) || '—',
-        by: sp?.statusBy || sp?.installedBy || '—',
-        notes: sp?.statusReason || sp?.notes || '—'
-      };
-      allRows.push(row);
-      if (visible) {
-        visibleRows.push(row);
-        kpis.total++;
-        if (kpis[stKey] !== undefined) kpis[stKey]++;
+      const visible = !hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(t.tag));
+      if (!visible) continue;
+      if (isManualTagObservation(t.tag, sp)) {
+        const txt = getTagObservationText(t.tag, sp);
+        if (txt) {
+          seenObsTags.add(t.tag);
+          const entry = { num: obsEntries.length + 1, tag: t.tag, text: txt };
+          obsMap.set(t.tag, entry);
+          obsEntries.push(entry);
+        }
       }
     }
-    visibleRows.sort((a, b) => a.tag.localeCompare(b.tag, 'pt-BR', { numeric: true }));
-    const totalInstalled = kpis.installed + kpis['installed-today'];
-    const pctInstalled = kpis.total ? Math.round((totalInstalled / kpis.total) * 100) : 0;
-    return { allRows, visibleRows, kpis, totalInstalled, pctInstalled };
   }
-
-  function getActivePranchaFilterSummary() {
-    const parts = [];
-    if (pranchaKindFilter === 'straight') parts.push('Só Retos');
-    else if (pranchaKindFilter === 'derivation') parts.push('Só Derivações / Curvas');
-    else if (pranchaKindFilter === 'spools') parts.push('Só Tubos / Spools');
-    else if (pranchaKindFilter === 'cavalete') parts.push('Só Cavaletes / Regiões');
-    if (pranchaStatusFilter !== 'all') {
-      const meta = STATUS_META[pranchaStatusFilter];
-      parts.push(meta ? meta.label : pranchaStatusFilter);
-    }
-    if (pranchaTagSearch.trim()) parts.push(`Busca: "${pranchaTagSearch.trim()}"`);
-    return parts.length ? parts.join(' · ') : 'Todos os itens da prancha';
-  }
-
-  function drawRoundedRect(ctx, x, y, w, h, r) {
-    const rad = Math.min(r, w / 2, h / 2);
-    ctx.beginPath();
-    ctx.moveTo(x + rad, y);
-    ctx.lineTo(x + w - rad, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
-    ctx.lineTo(x + w, y + h - rad);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-    ctx.lineTo(x + rad, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
-    ctx.lineTo(x, y + rad);
-    ctx.quadraticCurveTo(x, y, x + rad, y);
-    ctx.closePath();
-  }
-
-  async function renderPaintedPranchaCanvas(options = {}) {
-    const maxWidth = options.maxWidth || 3200;
-    const includeHeaderFooter = options.includeHeaderFooter !== false;
-    const curPrancha = getCurrentPranchaObj();
-    const copy = getActiveCopy();
-    const dhCode = copy?.sourceType === 'upload' ? 'PDF Avulso' : getActiveDhCode();
-    const baseCanvas = $('pvCanvas');
-    if (!pranchaPdfPage && (!baseCanvas || !baseCanvas.width)) return null;
-
-    let sheetW = baseCanvas?.width || pranchaBaseW || 1600;
-    let sheetH = baseCanvas?.height || pranchaBaseH || 1100;
-    const sheetCanvas = document.createElement('canvas');
-
-    if (pranchaPdfPage) {
-      const vp1 = pranchaPdfPage.getViewport({ scale: 1 });
-      const scale = Math.min(3.5, Math.max(1.5, maxWidth / Math.max(1, vp1.width)));
-      const vp = pranchaPdfPage.getViewport({ scale });
-      sheetW = Math.round(vp.width);
-      sheetH = Math.round(vp.height);
-      sheetCanvas.width = sheetW;
-      sheetCanvas.height = sheetH;
-      const sctx = sheetCanvas.getContext('2d', { alpha: false });
-      sctx.fillStyle = '#ffffff';
-      sctx.fillRect(0, 0, sheetW, sheetH);
-      await pranchaPdfPage.render({ canvasContext: sctx, viewport: vp }).promise;
-    } else {
-      sheetCanvas.width = sheetW;
-      sheetCanvas.height = sheetH;
-      const sctx = sheetCanvas.getContext('2d', { alpha: false });
-      sctx.drawImage(baseCanvas, 0, 0);
-    }
-
-    const ctx = sheetCanvas.getContext('2d');
-    const scaleFactor = sheetW / Math.max(1, pranchaBaseW || sheetW);
-    const hasFilter = pranchaStatusFilter !== 'all' || pranchaKindFilter !== 'all';
-
-    // 1) Desenha marcações pintadas (tubos & regiões/cavaletes) respeitando filtros ativos
-    const markups = getActivePranchaMarkups();
-    for (const m of markups) {
+  // Inclui observações manuais de marcações de tubo/cavalete visíveis
+  for (const m of markups) {
+    if ((m.kind === 'pipe' || m.kind === 'region') && String(m.notes || '').trim()) {
       const stKey = getMarkupVisualStatusKey(m);
       if (!matchesStatusFilter(stKey) || !matchesKindFilter(m)) continue;
+      obsEntries.push({
+        num: obsEntries.length + 1,
+        tag: m.label || (m.kind === 'region' ? 'Cavalete' : 'Tubo'),
+        text: String(m.notes).trim()
+      });
+    }
+  }
+
+  // 2) Desenha TAGs (ou máscara branca nos itens filtrados fora)
+  if (pranchaShowHotspots && pranchaTags.length) {
+    for (const t of pranchaTags) {
+      const sp = findSpoolByTag(t.tag);
+      const stKey = getVisualStatusKey(sp);
+      const visible = !hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(t.tag));
+      const cx = t.xPct * sheetW;
+      const cy = t.yPct * sheetH;
+      const bw = (t.wPct || 0.012) * sheetW;
+      const bh = (t.hPct || 0.009) * sheetH;
+
+      if (!visible) {
+        const mw = Math.min(0.11, (t.wPct || 0.012) * 1.45) * sheetW;
+        const mh = Math.min(0.11, (t.hPct || 0.009) * 1.80) * sheetH;
+        ctx.save();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(cx - mw / 2, cy - mh / 2, mw, mh);
+        ctx.restore();
+        continue;
+      }
+
       const st = STATUS_META[stKey] || STATUS_META['not-started'];
-      const strokeW = Math.max(0.8, Math.min(10, (m.thickness || 1.4))) * scaleFactor;
-      if (m.kind === 'pipe' && Array.isArray(m.points) && m.points.length >= 2) {
-        ctx.save();
-        ctx.globalAlpha = 0.72;
-        ctx.strokeStyle = st.stroke;
-        ctx.lineWidth = strokeW;
-        ctx.lineCap = 'butt';
-        ctx.lineJoin = 'round';
-        ctx.beginPath();
-        m.points.forEach(([xp, yp], idx) => {
-          const px = xp * sheetW;
-          const py = yp * sheetH;
-          if (idx === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        });
-        ctx.stroke();
-        ctx.restore();
-      } else if (m.kind === 'region' && Array.isArray(m.rect) && m.rect.length === 4) {
-        const [rx, ry, rw, rh] = m.rect;
-        const x = rx * sheetW, y = ry * sheetH, w = rw * sheetW, h = rh * sheetH;
-        const borderW = Math.max(1, Math.min(3.5, Math.min(w, h) * 0.035));
-        ctx.save();
-        ctx.fillStyle = st.stroke;
-        ctx.globalAlpha = 0.24;
-        drawRoundedRect(ctx, x, y, w, h, Math.max(2, borderW * 1.5));
+      let tagBoxRight = cx + bw / 2;
+      let tagBoxTop = cy - bh / 2;
+      ctx.save();
+      if (pranchaTagStyle === 'clean') {
+        const padX = Math.max(2, bw * 0.14);
+        const padY = Math.max(1.5, bh * 0.18);
+        const rx = cx - bw / 2 - padX;
+        const ry = cy - bh / 2 - padY;
+        const rw = bw + padX * 2;
+        const rh = bh + padY * 2;
+        tagBoxRight = rx + rw;
+        tagBoxTop = ry;
+        ctx.globalAlpha = 0.52;
+        ctx.fillStyle = st.bg;
+        drawRoundedRect(ctx, rx, ry, rw, rh, Math.max(2, rh * 0.25));
         ctx.fill();
-        ctx.globalAlpha = 0.95;
-        ctx.strokeStyle = st.stroke;
-        ctx.lineWidth = borderW;
-        ctx.setLineDash([borderW * 2.5, borderW * 1.4]);
+        ctx.globalAlpha = 0.92;
+        ctx.strokeStyle = st.border;
+        ctx.lineWidth = Math.max(1.2, 1.4 * scaleFactor);
         ctx.stroke();
-        ctx.setLineDash([]);
-        if (m.label) {
-          const fontSz = Math.max(10, Math.min(24, Math.min(w, h) * 0.22));
-          ctx.font = `700 ${fontSz.toFixed(1)}px system-ui, -apple-system, sans-serif`;
-          ctx.fillStyle = st.css;
-          ctx.fillText(`${st.icon} ${m.label}`, x + 6, y + fontSz + 4);
-        }
-        ctx.restore();
+      } else {
+        const fontSz = Math.max(10, Math.min(22, bh * 1.05));
+        ctx.font = `800 ${fontSz.toFixed(1)}px ui-monospace, Consolas, monospace`;
+        const txtW = ctx.measureText(t.tag).width;
+        const rw = Math.max(bw, txtW + fontSz * 0.85);
+        const rh = Math.max(bh, fontSz * 1.45);
+        const rx = cx - rw / 2;
+        const ry = cy - rh / 2;
+        tagBoxRight = rx + rw;
+        tagBoxTop = ry;
+        ctx.fillStyle = st.bg;
+        ctx.strokeStyle = st.border;
+        ctx.lineWidth = Math.max(1.4, 1.5 * scaleFactor);
+        drawRoundedRect(ctx, rx, ry, rw, rh, rh * 0.45);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = st.css;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(t.tag, cx, cy + 0.5);
       }
+
+      // Selo numerado discreto no canto superior direito da TAG quando há observação
+      const obsEntry = obsMap.get(t.tag);
+      if (obsEntry) {
+        const badgeR = Math.max(7.5, Math.min(14, Math.max(bh * 0.42, 7.5 * scaleFactor * 0.45)));
+        const bx = tagBoxRight + badgeR * 0.25;
+        const by = tagBoxTop - badgeR * 0.15;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = '#d97706';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = Math.max(1.5, badgeR * 0.22);
+        ctx.beginPath();
+        ctx.arc(bx, by, badgeR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `800 ${Math.round(badgeR * 1.18)}px system-ui, -apple-system, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(obsEntry.num), bx, by + 0.5);
+      }
+      ctx.restore();
     }
+  }
 
-    // 2) Desenha TAGs (ou máscara branca nos itens filtrados fora)
-    if (pranchaShowHotspots && pranchaTags.length) {
-      for (const t of pranchaTags) {
-        const sp = findSpoolByTag(t.tag);
-        const stKey = getVisualStatusKey(sp);
-        const visible = !hasFilter || (matchesStatusFilter(stKey) && tagMatchesKindFilter(t.tag));
-        const cx = t.xPct * sheetW;
-        const cy = t.yPct * sheetH;
-        const bw = (t.wPct || 0.012) * sheetW;
-        const bh = (t.hPct || 0.009) * sheetH;
+  // 2.5) Desenha anotações de texto livre em alta resolução por cima da planta
+  for (const m of textMarkupsToDraw) {
+    const lines = String(m.text).split(/\r?\n/).filter((l, idx, arr) => l.length > 0 || (idx > 0 && idx < arr.length - 1));
+    if (!lines.length) continue;
+    const fontSz = Math.max(10, Math.min(72, (Number(m.fontSize) || 11) * scaleFactor));
+    const lineH = fontSz * 1.28;
+    const padX = fontSz * 0.48;
+    const padY = fontSz * 0.34;
+    const col = m.color || '#dc2626';
+    ctx.save();
+    ctx.font = `700 ${fontSz.toFixed(1)}px system-ui, -apple-system, Segoe UI, sans-serif`;
+    const maxLineW = Math.max(...lines.map(l => ctx.measureText(l).width), fontSz * 1.5);
+    const boxW = maxLineW + padX * 2;
+    const boxH = lines.length * lineH + padY * 2;
+    const x = (Number(m.xPct) || 0) * sheetW;
+    const y = (Number(m.yPct) || 0) * sheetH;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+    ctx.strokeStyle = col;
+    ctx.lineWidth = Math.max(1.5, fontSz * 0.11);
+    drawRoundedRect(ctx, x, y, boxW, boxH, Math.max(4, fontSz * 0.28));
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = col;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    lines.forEach((ln, idx) => {
+      ctx.fillText(ln, x + padX, y + padY + idx * lineH);
+    });
+    ctx.restore();
+  }
 
-        if (!visible) {
-          const mw = Math.min(0.11, (t.wPct || 0.012) * 1.45) * sheetW;
-          const mh = Math.min(0.11, (t.hPct || 0.009) * 1.80) * sheetH;
-          ctx.save();
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(cx - mw / 2, cy - mh / 2, mw, mh);
-          ctx.restore();
-          continue;
-        }
+  if (!includeHeaderFooter) return sheetCanvas;
 
-        const st = STATUS_META[stKey] || STATUS_META['not-started'];
-        ctx.save();
-        if (pranchaTagStyle === 'clean') {
-          const padX = Math.max(2, bw * 0.14);
-          const padY = Math.max(1.5, bh * 0.18);
-          const rx = cx - bw / 2 - padX;
-          const ry = cy - bh / 2 - padY;
-          const rw = bw + padX * 2;
-          const rh = bh + padY * 2;
-          ctx.globalAlpha = 0.52;
-          ctx.fillStyle = st.bg;
-          drawRoundedRect(ctx, rx, ry, rw, rh, Math.max(2, rh * 0.25));
-          ctx.fill();
-          ctx.globalAlpha = 0.92;
-          ctx.strokeStyle = st.border;
-          ctx.lineWidth = Math.max(1.2, 1.4 * scaleFactor);
-          ctx.stroke();
+  // 3) Compõe moldura executiva com cabeçalho + legenda de cores + quadro de observações no rodapé
+  const headH = Math.max(64, Math.round(sheetW * 0.032));
+  const footH = Math.max(58, Math.round(sheetW * 0.028));
+  const pad = Math.max(18, Math.round(sheetW * 0.012));
+
+  // Pré-calcula layout do quadro de observações (se houver observações manuais)
+  const obsFontSz = Math.max(13, Math.round(footH * 0.27));
+  const obsLineH = Math.round(obsFontSz * 1.42);
+  const obsCols = sheetW >= 2200 ? 3 : (sheetW >= 1300 ? 2 : 1);
+  const obsColGap = Math.max(22, Math.round(sheetW * 0.014));
+  const obsColW = (sheetW - pad * 2 - obsColGap * (obsCols - 1)) / obsCols;
+  const obsWrappedItems = [];
+  let obsPanelH = 0;
+
+  if (obsEntries.length) {
+    const mCanvas = document.createElement('canvas');
+    const mctx = mCanvas.getContext('2d');
+    mctx.font = `600 ${obsFontSz}px system-ui, -apple-system, sans-serif`;
+    const badgeSpace = Math.round(obsFontSz * 2.1);
+    const maxTxtW = Math.max(140, obsColW - badgeSpace);
+
+    for (const item of obsEntries) {
+      const fullText = `${item.tag}: ${item.text.replace(/\s*\r?\n\s*/g, ' · ')}`;
+      const words = fullText.split(/\s+/);
+      const wrapped = [];
+      let cur = '';
+      for (const w of words) {
+        const test = cur ? `${cur} ${w}` : w;
+        if (mctx.measureText(test).width > maxTxtW && cur) {
+          wrapped.push(cur);
+          cur = w;
         } else {
-          const fontSz = Math.max(10, Math.min(22, bh * 1.05));
-          ctx.font = `800 ${fontSz.toFixed(1)}px ui-monospace, Consolas, monospace`;
-          const txtW = ctx.measureText(t.tag).width;
-          const rw = Math.max(bw, txtW + fontSz * 0.85);
-          const rh = Math.max(bh, fontSz * 1.45);
-          const rx = cx - rw / 2;
-          const ry = cy - rh / 2;
-          ctx.fillStyle = st.bg;
-          ctx.strokeStyle = st.border;
-          ctx.lineWidth = Math.max(1.4, 1.5 * scaleFactor);
-          drawRoundedRect(ctx, rx, ry, rw, rh, rh * 0.45);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = st.css;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(t.tag, cx, cy + 0.5);
+          cur = test;
         }
-        ctx.restore();
       }
+      if (cur) wrapped.push(cur);
+      obsWrappedItems.push({ num: item.num, tag: item.tag, lines: wrapped });
     }
 
-    if (!includeHeaderFooter) return sheetCanvas;
+    const perCol = Math.ceil(obsWrappedItems.length / obsCols);
+    let maxColH = 0;
+    for (let c = 0; c < obsCols; c++) {
+      const slice = obsWrappedItems.slice(c * perCol, (c + 1) * perCol);
+      const colH = slice.reduce((acc, it) => acc + it.lines.length * obsLineH + Math.round(obsFontSz * 0.45), 0);
+      if (colH > maxColH) maxColH = colH;
+    }
+    const obsTitleH = Math.round(obsFontSz * 1.9);
+    obsPanelH = obsTitleH + maxColH + Math.round(obsFontSz * 1.1);
+  }
 
-    // 3) Compõe moldura executiva com cabeçalho + legenda de cores no rodapé
-    const headH = Math.max(64, Math.round(sheetW * 0.032));
-    const footH = Math.max(58, Math.round(sheetW * 0.028));
-    const out = document.createElement('canvas');
-    out.width = sheetW;
-    out.height = sheetH + headH + footH;
-    const octx = out.getContext('2d', { alpha: false });
-    octx.fillStyle = '#ffffff';
-    octx.fillRect(0, 0, out.width, out.height);
+  const out = document.createElement('canvas');
+  out.width = sheetW;
+  out.height = sheetH + headH + footH + obsPanelH;
+  const octx = out.getContext('2d', { alpha: false });
+  octx.fillStyle = '#ffffff';
+  octx.fillRect(0, 0, out.width, out.height);
 
-    // Cabeçalho escuro
+  // Cabeçalho escuro
+  octx.fillStyle = '#0f172a';
+  octx.fillRect(0, 0, out.width, headH);
+  const titleSz = Math.max(18, Math.round(headH * 0.34));
+  const subSz = Math.max(13, Math.round(headH * 0.23));
+  octx.fillStyle = '#ffffff';
+  octx.font = `800 ${titleSz}px system-ui, -apple-system, sans-serif`;
+  const prTitle = copy
+    ? `CÓPIA: ${copy.name} · ${dhCode} · ${curPrancha?.code || 'Prancha 2D'}`
+    : `${dhCode} · ${curPrancha?.code || 'Prancha 2D'}${(!curPrancha?.customRenamed && curPrancha?.area) ? ` — ${curPrancha.area}` : ''}`;
+  octx.fillText(prTitle, pad, Math.round(headH * 0.46));
+
+  octx.fillStyle = '#cbd5e1';
+  octx.font = `600 ${subSz}px system-ui, -apple-system, sans-serif`;
+  const nowStr = new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+  const filterLbl = getActivePranchaFilterSummary();
+  octx.fillText(`Filtro: ${filterLbl} · Gerado em ${nowStr}`, pad, Math.round(headH * 0.80));
+
+  // KPI rápido à direita do cabeçalho
+  const { kpis, totalInstalled, pctInstalled } = collectPranchaReportRows();
+  const kpiTxt = `Total: ${kpis.total}  |  Instalados: ${totalInstalled} (${pctInstalled}%)  |  Hoje: ${kpis['installed-today']}  |  Recebidos: ${kpis.received}  |  Pendentes: ${kpis['not-started']}`;
+  octx.textAlign = 'right';
+  octx.fillStyle = '#34d399';
+  octx.font = `800 ${subSz}px system-ui, -apple-system, sans-serif`;
+  octx.fillText(kpiTxt, out.width - pad, Math.round(headH * 0.62));
+  octx.textAlign = 'left';
+
+  // Planta pintada no meio
+  octx.drawImage(sheetCanvas, 0, headH);
+
+  // Rodapé com legenda de cores
+  const fy = headH + sheetH;
+  octx.fillStyle = '#f8fafc';
+  octx.fillRect(0, fy, out.width, footH);
+  octx.strokeStyle = '#cbd5e1';
+  octx.lineWidth = 2;
+  octx.beginPath();
+  octx.moveTo(0, fy);
+  octx.lineTo(out.width, fy);
+  octx.stroke();
+
+  const legendItems = [
+    { key: 'installed-today', label: `Instalado Hoje (${kpis['installed-today']})` },
+    { key: 'installed', label: `Instalado Anterior (${kpis.installed})` },
+    { key: 'received', label: `Recebido (${kpis.received})` },
+    { key: 'not-started', label: `Pendente (${kpis['not-started']})` },
+    { key: 'rejected', label: `Reprovado (${kpis.rejected})` },
+    { key: 'returned', label: `Devolvido (${kpis.returned})` }
+  ];
+  const legSz = Math.max(13, Math.round(footH * 0.28));
+  octx.font = `700 ${legSz}px system-ui, -apple-system, sans-serif`;
+  let lx = pad;
+  const ly = fy + Math.round(footH * 0.54);
+  const dotR = Math.max(6, Math.round(legSz * 0.42));
+  for (const item of legendItems) {
+    const meta = STATUS_META[item.key];
+    octx.fillStyle = meta.stroke;
+    octx.beginPath();
+    octx.arc(lx + dotR, ly - Math.round(legSz * 0.1), dotR, 0, Math.PI * 2);
+    octx.fill();
     octx.fillStyle = '#0f172a';
-    octx.fillRect(0, 0, out.width, headH);
-    const titleSz = Math.max(18, Math.round(headH * 0.34));
-    const subSz = Math.max(13, Math.round(headH * 0.23));
-    const pad = Math.max(18, Math.round(sheetW * 0.012));
-    octx.fillStyle = '#ffffff';
-    octx.font = `800 ${titleSz}px system-ui, -apple-system, sans-serif`;
-    const prTitle = copy
-      ? `CÓPIA: ${copy.name} · ${dhCode} · ${curPrancha?.code || 'Prancha 2D'}`
-      : `${dhCode} · ${curPrancha?.code || 'Prancha 2D'}${(!curPrancha?.customRenamed && curPrancha?.area) ? ` — ${curPrancha.area}` : ''}`;
-    octx.fillText(prTitle, pad, Math.round(headH * 0.46));
+    octx.fillText(item.label, lx + dotR * 2 + 8, ly + Math.round(legSz * 0.22));
+    lx += dotR * 2 + 8 + octx.measureText(item.label).width + Math.max(20, Math.round(sheetW * 0.015));
+  }
 
-    octx.fillStyle = '#cbd5e1';
-    octx.font = `600 ${subSz}px system-ui, -apple-system, sans-serif`;
-    const nowStr = new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
-    const filterLbl = getActivePranchaFilterSummary();
-    octx.fillText(`Filtro: ${filterLbl} · Gerado em ${nowStr}`, pad, Math.round(headH * 0.80));
-
-    // KPI rápido à direita do cabeçalho
-    const { kpis, totalInstalled, pctInstalled } = collectPranchaReportRows();
-    const kpiTxt = `Total: ${kpis.total}  |  Instalados: ${totalInstalled} (${pctInstalled}%)  |  Hoje: ${kpis['installed-today']}  |  Recebidos: ${kpis.received}  |  Pendentes: ${kpis['not-started']}`;
-    octx.textAlign = 'right';
-    octx.fillStyle = '#34d399';
-    octx.font = `800 ${subSz}px system-ui, -apple-system, sans-serif`;
-    octx.fillText(kpiTxt, out.width - pad, Math.round(headH * 0.62));
-    octx.textAlign = 'left';
-
-    // Planta pintada no meio
-    octx.drawImage(sheetCanvas, 0, headH);
-
-    // Rodapé com legenda de cores
-    const fy = headH + sheetH;
-    octx.fillStyle = '#f8fafc';
-    octx.fillRect(0, fy, out.width, footH);
-    octx.strokeStyle = '#cbd5e1';
+  // Quadro de Observações da Prancha (logo abaixo da legenda, quando houver)
+  if (obsPanelH > 0 && obsWrappedItems.length) {
+    const oy = fy + footH;
+    octx.fillStyle = '#fffbeb';
+    octx.fillRect(0, oy, out.width, obsPanelH);
+    octx.strokeStyle = '#fcd34d';
     octx.lineWidth = 2;
     octx.beginPath();
-    octx.moveTo(0, fy);
-    octx.lineTo(out.width, fy);
+    octx.moveTo(0, oy);
+    octx.lineTo(out.width, oy);
     octx.stroke();
 
-    const legendItems = [
-      { key: 'installed-today', label: `Instalado Hoje (${kpis['installed-today']})` },
-      { key: 'installed', label: `Instalado Anterior (${kpis.installed})` },
-      { key: 'received', label: `Recebido (${kpis.received})` },
-      { key: 'not-started', label: `Pendente (${kpis['not-started']})` },
-      { key: 'rejected', label: `Reprovado (${kpis.rejected})` },
-      { key: 'returned', label: `Devolvido (${kpis.returned})` }
-    ];
-    const legSz = Math.max(13, Math.round(footH * 0.28));
-    octx.font = `700 ${legSz}px system-ui, -apple-system, sans-serif`;
-    let lx = pad;
-    const ly = fy + Math.round(footH * 0.54);
-    const dotR = Math.max(6, Math.round(legSz * 0.42));
-    for (const item of legendItems) {
-      const meta = STATUS_META[item.key];
-      octx.fillStyle = meta.stroke;
-      octx.beginPath();
-      octx.arc(lx + dotR, ly - Math.round(legSz * 0.1), dotR, 0, Math.PI * 2);
-      octx.fill();
-      octx.fillStyle = '#0f172a';
-      octx.fillText(item.label, lx + dotR * 2 + 8, ly + Math.round(legSz * 0.22));
-      lx += dotR * 2 + 8 + octx.measureText(item.label).width + Math.max(20, Math.round(sheetW * 0.015));
-    }
+    const obsTitleSz = Math.round(obsFontSz * 1.05);
+    octx.fillStyle = '#92400e';
+    octx.font = `800 ${obsTitleSz}px system-ui, -apple-system, sans-serif`;
+    octx.textAlign = 'left';
+    octx.textBaseline = 'top';
+    octx.fillText(`💬 OBSERVAÇÕES DA PRANCHA (${obsWrappedItems.length})`, pad, oy + Math.round(obsFontSz * 0.55));
 
-    return out;
-  }
+    const perCol = Math.ceil(obsWrappedItems.length / obsCols);
+    const badgeR = Math.round(obsFontSz * 0.62);
+    const badgeSpace = Math.round(obsFontSz * 2.1);
+    const listStartY = oy + Math.round(obsFontSz * 2.05);
 
-  async function downloadPaintedPranchaPng() {
-    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
-    const dhCode = getActiveDhCode().replace(/\s+/g, '_');
-    const chUnit = getActiveChillerUnit();
-    const chSlug = chUnit ? `_${chUnit.id}` : '';
-    const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_') + chSlug;
-    setBusy('Gerando imagem da planta pintada em alta resolução…');
-    try {
-      const canvas = await renderPaintedPranchaCanvas({ maxWidth: 3400, includeHeaderFooter: true });
-      if (!canvas) {
-        if (typeof toast === 'function') toast('Nenhuma prancha carregada para baixar.', true);
-        return;
+    for (let c = 0; c < obsCols; c++) {
+      const slice = obsWrappedItems.slice(c * perCol, (c + 1) * perCol);
+      const colX = pad + c * (obsColW + obsColGap);
+      let curY = listStartY;
+      for (const it of slice) {
+        // Bolinha numerada combinando com o selo na planta
+        octx.fillStyle = '#d97706';
+        octx.beginPath();
+        octx.arc(colX + badgeR, curY + Math.round(obsFontSz * 0.52), badgeR, 0, Math.PI * 2);
+        octx.fill();
+        octx.fillStyle = '#ffffff';
+        octx.font = `800 ${Math.round(obsFontSz * 0.82)}px system-ui, -apple-system, sans-serif`;
+        octx.textAlign = 'center';
+        octx.textBaseline = 'middle';
+        octx.fillText(String(it.num), colX + badgeR, curY + Math.round(obsFontSz * 0.54));
+
+        octx.textAlign = 'left';
+        octx.textBaseline = 'top';
+        octx.fillStyle = '#0f172a';
+        octx.font = `600 ${obsFontSz}px system-ui, -apple-system, sans-serif`;
+        it.lines.forEach((ln, idx) => {
+          octx.fillText(ln, colX + badgeSpace, curY + idx * obsLineH);
+        });
+        curY += it.lines.length * obsLineH + Math.round(obsFontSz * 0.45);
       }
-      const url = canvas.toDataURL('image/png');
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Planta_Pintada_${dhCode}_${codeSlug}_${todayLocalStr()}.png`;
-      a.click();
-      setStatusMsg(`🖼️ Planta pintada baixada (${canvas.width}×${canvas.height}px)!`);
-      if (typeof toast === 'function') toast('🖼️ Planta pintada baixada em alta resolução (PNG)!');
-    } catch (err) {
-      console.error('Erro ao baixar planta pintada:', err);
-      if (typeof toast === 'function') toast('Não foi possível gerar a imagem da planta.', true);
-    } finally {
-      setBusy('');
     }
   }
 
-  async function canvasToJpegBytes(canvas, quality = 0.92) {
-    const blob = await new Promise(resolve => {
-      if (typeof canvas.toBlob === 'function') {
-        canvas.toBlob(b => resolve(b), 'image/jpeg', quality);
-      } else {
-        resolve(null);
-      }
-    });
-    if (blob) {
-      return new Uint8Array(await blob.arrayBuffer());
-    }
-    const dataUrl = canvas.toDataURL('image/jpeg', quality);
-    const base64 = dataUrl.split(',')[1] || '';
-    const bin = atob(base64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  }
+  return out;
+}
 
-  function buildSingleImagePdfBlob(jpegBytes, imgW, imgH) {
-    // Define página proporcional à imagem com lado maior em tamanho A3 (420mm = 1190.55pt)
-    const maxDimPt = 1190.55;
-    let pageW;
-    let pageH;
-    if (imgW >= imgH) {
-      pageW = maxDimPt;
-      pageH = Number((maxDimPt * (imgH / imgW)).toFixed(2));
+async function downloadPaintedPranchaPng() {
+  const curPrancha = getCurrentPranchaObj();
+  const copy = getActiveCopy();
+  const dhCode = (copy?.sourceType === 'upload' ? 'PDF_Avulso' : getActiveDhCode()).replace(/\s+/g, '_');
+  const chUnit = getActiveChillerUnit();
+  const chSlug = chUnit ? `_${chUnit.id}` : '';
+  const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_') + chSlug;
+  setBusy('Gerando imagem da planta pintada em alta resolução…');
+  try {
+    const targetW = isTouchOrTabletDevice() ? 4200 : 5400;
+    const canvas = await renderPaintedPranchaCanvas({ maxWidth: targetW, includeHeaderFooter: true });
+    if (!canvas) {
+      if (typeof toast === 'function') toast('Nenhuma prancha carregada para baixar.', true);
+      return;
+    }
+    const url = canvas.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Planta_Pintada_${dhCode}_${codeSlug}_${todayLocalStr()}.png`;
+    a.click();
+    setStatusMsg(`🖼️ Planta pintada baixada (${canvas.width}×${canvas.height}px)!`);
+    if (typeof toast === 'function') toast('🖼️ Planta pintada baixada em alta resolução (PNG)!');
+  } catch (err) {
+    console.error('Erro ao baixar planta pintada:', err);
+    if (typeof toast === 'function') toast('Não foi possível gerar a imagem da planta.', true);
+  } finally {
+    setBusy('');
+  }
+}
+
+async function canvasToJpegBytes(canvas, quality = 0.92) {
+  const blob = await new Promise(resolve => {
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob(b => resolve(b), 'image/jpeg', quality);
     } else {
-      pageH = maxDimPt;
-      pageW = Number((maxDimPt * (imgW / imgH)).toFixed(2));
+      resolve(null);
     }
+  });
+  if (blob) {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  const base64 = dataUrl.split(',')[1] || '';
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
 
-    const enc = new TextEncoder();
-    const parts = [];
-    let offset = 0;
-    const pushStr = (s) => {
-      const b = enc.encode(s);
-      parts.push(b);
-      offset += b.length;
-    };
-    const pushBytes = (b) => {
-      parts.push(b);
-      offset += b.length;
-    };
-
-    // Cabeçalho PDF 1.4 + marcador binário
-    pushStr('%PDF-1.4\n');
-    pushBytes(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
-
-    const offsets = [0]; // objeto 0 (livre)
-
-    // 1: Catalog
-    offsets.push(offset);
-    pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
-
-    // 2: Pages
-    offsets.push(offset);
-    pushStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
-
-    // 3: Page
-    offsets.push(offset);
-    pushStr(
-      `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] ` +
-      `/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`
-    );
-
-    // 4: Image XObject (JPEG embutido via DCTDecode)
-    offsets.push(offset);
-    pushStr(
-      `4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${imgW} /Height ${imgH} ` +
-      `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`
-    );
-    pushBytes(jpegBytes);
-    pushStr('\nendstream\nendobj\n');
-
-    // 5: Page Content Stream
-    const contentStream = `q\n${pageW} 0 0 ${pageH} 0 0 cm\n/Im0 Do\nQ\n`;
-    const contentBytes = enc.encode(contentStream);
-    offsets.push(offset);
-    pushStr(`5 0 obj\n<< /Length ${contentBytes.length} >>\nstream\n`);
-    pushBytes(contentBytes);
-    pushStr('endstream\nendobj\n');
-
-    // Tabela xref
-    const xrefOffset = offset;
-    pushStr(`xref\n0 ${offsets.length}\n`);
-    pushStr('0000000000 65535 f \n');
-    for (let i = 1; i < offsets.length; i++) {
-      pushStr(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
-    }
-    pushStr(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
-
-    return new Blob(parts, { type: 'application/pdf' });
+function buildSingleImagePdfBlob(jpegBytes, imgW, imgH) {
+  // Define página proporcional à imagem com lado maior em tamanho A3 (420mm = 1190.55pt)
+  const maxDimPt = 1190.55;
+  let pageW;
+  let pageH;
+  if (imgW >= imgH) {
+    pageW = maxDimPt;
+    pageH = Number((maxDimPt * (imgH / imgW)).toFixed(2));
+  } else {
+    pageH = maxDimPt;
+    pageW = Number((maxDimPt * (imgW / imgH)).toFixed(2));
   }
 
-  async function downloadPaintedPranchaPdf() {
-    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
-    const dhCode = getActiveDhCode().replace(/\s+/g, '_');
-    const chUnit = getActiveChillerUnit();
-    const chSlug = chUnit ? `_${chUnit.id}` : '';
-    const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_') + chSlug;
-    setBusy('Gerando PDF da planta pintada em alta resolução…');
-    try {
-      const canvas = await renderPaintedPranchaCanvas({ maxWidth: 3400, includeHeaderFooter: true });
-      if (!canvas) {
-        if (typeof toast === 'function') toast('Nenhuma prancha carregada para baixar.', true);
-        return;
-      }
-      const jpegBytes = await canvasToJpegBytes(canvas, 0.92);
-      const pdfBlob = buildSingleImagePdfBlob(jpegBytes, canvas.width, canvas.height);
-      const url = URL.createObjectURL(pdfBlob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Planta_Pintada_${dhCode}_${codeSlug}_${todayLocalStr()}.pdf`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
-      setStatusMsg(`📕 Planta pintada baixada em PDF (${canvas.width}×${canvas.height}px)!`);
-      if (typeof toast === 'function') toast('📕 Planta pintada baixada em alta resolução (PDF)!');
-    } catch (err) {
-      console.error('Erro ao baixar planta pintada em PDF:', err);
-      if (typeof toast === 'function') toast('Não foi possível gerar o PDF da planta.', true);
-    } finally {
-      setBusy('');
-    }
+  const enc = new TextEncoder();
+  const parts = [];
+  let offset = 0;
+  const pushStr = (s) => {
+    const b = enc.encode(s);
+    parts.push(b);
+    offset += b.length;
+  };
+  const pushBytes = (b) => {
+    parts.push(b);
+    offset += b.length;
+  };
+
+  // Cabeçalho PDF 1.4 + marcador binário
+  pushStr('%PDF-1.4\n');
+  pushBytes(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
+
+  const offsets = [0]; // objeto 0 (livre)
+
+  // 1: Catalog
+  offsets.push(offset);
+  pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+  // 2: Pages
+  offsets.push(offset);
+  pushStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+
+  // 3: Page
+  offsets.push(offset);
+  pushStr(
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] ` +
+    `/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`
+  );
+
+  // 4: Image XObject (JPEG embutido via DCTDecode)
+  offsets.push(offset);
+  pushStr(
+    `4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${imgW} /Height ${imgH} ` +
+    `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`
+  );
+  pushBytes(jpegBytes);
+  pushStr('\nendstream\nendobj\n');
+
+  // 5: Page Content Stream
+  const contentStream = `q\n${pageW} 0 0 ${pageH} 0 0 cm\n/Im0 Do\nQ\n`;
+  const contentBytes = enc.encode(contentStream);
+  offsets.push(offset);
+  pushStr(`5 0 obj\n<< /Length ${contentBytes.length} >>\nstream\n`);
+  pushBytes(contentBytes);
+  pushStr('endstream\nendobj\n');
+
+  // Tabela xref
+  const xrefOffset = offset;
+  pushStr(`xref\n0 ${offsets.length}\n`);
+  pushStr('0000000000 65535 f \n');
+  for (let i = 1; i < offsets.length; i++) {
+    pushStr(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
   }
+  pushStr(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
 
-  function exportPranchaTableExcel() {
-    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
-    const dhCode = getActiveDhCode();
-    const codeSlug = String(curPrancha?.code || 'Prancha').replace(/[^A-Za-z0-9._-]+/g, '_');
-    const { visibleRows } = collectPranchaReportRows();
-    const isSup = isSupportMode();
-    const header = ['TAG', isSup ? 'Classificação' : 'Tipo', 'Diâmetro', 'Setor', 'Status', 'Data', 'Responsável', 'Observação'];
-    const rows = [header, ...visibleRows.map(r => [r.tag, r.typeLabel, r.diameter, r.sector, r.stMeta.label, r.date, r.by, r.notes])];
+  return new Blob(parts, { type: 'application/pdf' });
+}
 
-    if (typeof XLSX !== 'undefined') {
-      const wb = XLSX.utils.book_new();
-      const ws = XLSX.utils.aoa_to_sheet(rows);
-      XLSX.utils.book_append_sheet(wb, ws, isSup ? 'Suportes_Prancha' : 'Spools_Prancha');
-      XLSX.writeFile(wb, `Relatorio_${dhCode.replace(/\s+/g, '_')}_${codeSlug}_${todayLocalStr()}.xlsx`);
-      if (typeof toast === 'function') toast(`📥 Planilha exportada com ${visibleRows.length} itens da prancha!`);
-    } else {
-      const csv = rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';')).join('\n');
-      const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Relatorio_${dhCode.replace(/\s+/g, '_')}_${codeSlug}_${todayLocalStr()}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
-      if (typeof toast === 'function') toast(`📥 CSV exportado com ${visibleRows.length} itens da prancha!`);
+async function downloadPaintedPranchaPdf() {
+  const curPrancha = getCurrentPranchaObj();
+  const copy = getActiveCopy();
+  const dhCode = (copy?.sourceType === 'upload' ? 'PDF_Avulso' : getActiveDhCode()).replace(/\s+/g, '_');
+  const chUnit = getActiveChillerUnit();
+  const chSlug = chUnit ? `_${chUnit.id}` : '';
+  const codeSlug = String(curPrancha?.code || 'Prancha_2D').replace(/[^A-Za-z0-9._-]+/g, '_') + chSlug;
+  setBusy('Gerando PDF da planta pintada em alta resolução…');
+  try {
+    const targetW = isTouchOrTabletDevice() ? 4200 : 5400;
+    const canvas = await renderPaintedPranchaCanvas({ maxWidth: targetW, includeHeaderFooter: true });
+    if (!canvas) {
+      if (typeof toast === 'function') toast('Nenhuma prancha carregada para baixar.', true);
+      return;
     }
+    const jpegBytes = await canvasToJpegBytes(canvas, 0.95);
+    const pdfBlob = buildSingleImagePdfBlob(jpegBytes, canvas.width, canvas.height);
+    const url = URL.createObjectURL(pdfBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Planta_Pintada_${dhCode}_${codeSlug}_${todayLocalStr()}.pdf`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setStatusMsg(`📕 Planta pintada baixada em PDF (${canvas.width}×${canvas.height}px)!`);
+    if (typeof toast === 'function') toast('📕 Planta pintada baixada em alta resolução (PDF)!');
+  } catch (err) {
+    console.error('Erro ao baixar planta pintada em PDF:', err);
+    if (typeof toast === 'function') toast('Não foi possível gerar o PDF da planta.', true);
+  } finally {
+    setBusy('');
   }
+}
 
-  async function openPaintedPranchaReport() {
-    const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
-    const dhCode = getActiveDhCode();
-    const isSup = isSupportMode();
-    const filterLbl = getActivePranchaFilterSummary();
-    const { visibleRows, kpis, totalInstalled, pctInstalled } = collectPranchaReportRows();
-    setBusy('Montando relatório com planta pintada em alta resolução…');
-    try {
-      const canvas = await renderPaintedPranchaCanvas({ maxWidth: 2600, includeHeaderFooter: false });
-      if (!canvas) {
-        if (typeof toast === 'function') toast('Nenhuma prancha carregada para gerar relatório.', true);
-        return;
-      }
-      const imgData = canvas.toDataURL('image/png');
-      const nowStr = new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
-      const userName = window.currentUser?.name || 'Operador';
-      const baseOrigin = window.location.origin + window.location.pathname.replace(/[^/]*$/, '');
-      const win = window.open('', '_blank', 'width=1280,height=900');
-      if (!win) {
-        if (typeof toast === 'function') toast('Permita pop-ups no navegador para abrir o relatório PDF.', true);
-        return;
-      }
-      const rowsHtml = visibleRows.length ? visibleRows.map(r => `
+function exportPranchaTableExcel() {
+  const curPrancha = getCurrentPranchaObj();
+  const copy = getActiveCopy();
+  const dhCode = copy?.sourceType === 'upload' ? 'PDF Avulso' : getActiveDhCode();
+  const codeSlug = String(curPrancha?.code || 'Prancha').replace(/[^A-Za-z0-9._-]+/g, '_');
+  const { visibleRows } = collectPranchaReportRows();
+  const isSup = isSupportMode();
+  const header = ['TAG', isSup ? 'Classificação' : 'Tipo', 'Diâmetro', 'Setor', 'Status', 'Data', 'Responsável', 'Observação'];
+  const rows = [header, ...visibleRows.map(r => [r.tag, r.typeLabel, r.diameter, r.sector, r.stMeta.label, r.date, r.by, r.notes])];
+
+  if (typeof XLSX !== 'undefined') {
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    XLSX.utils.book_append_sheet(wb, ws, isSup ? 'Suportes_Prancha' : 'Spools_Prancha');
+    XLSX.writeFile(wb, `Relatorio_${dhCode.replace(/\s+/g, '_')}_${codeSlug}_${todayLocalStr()}.xlsx`);
+    if (typeof toast === 'function') toast(`📥 Planilha exportada com ${visibleRows.length} itens da prancha!`);
+  } else {
+    const csv = rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';')).join('\n');
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Relatorio_${dhCode.replace(/\s+/g, '_')}_${codeSlug}_${todayLocalStr()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    if (typeof toast === 'function') toast(`📥 CSV exportado com ${visibleRows.length} itens da prancha!`);
+  }
+}
+
+async function openPaintedPranchaReport() {
+  const curPrancha = getCurrentPranchaObj();
+  const copy = getActiveCopy();
+  const dhCode = copy?.sourceType === 'upload' ? 'PDF Avulso' : getActiveDhCode();
+  const isSup = isSupportMode();
+  const filterLbl = getActivePranchaFilterSummary();
+  const { visibleRows, kpis, totalInstalled, pctInstalled } = collectPranchaReportRows();
+  setBusy('Montando relatório com planta pintada em ultra resolução…');
+  try {
+    const targetW = isTouchOrTabletDevice() ? 4200 : 6000;
+    const canvas = await renderPaintedPranchaCanvas({ maxWidth: targetW, includeHeaderFooter: false });
+    if (!canvas) {
+      if (typeof toast === 'function') toast('Nenhuma prancha carregada para gerar relatório.', true);
+      return;
+    }
+    const imgData = canvas.toDataURL('image/png');
+    const imgW = canvas.width;
+    const imgH = canvas.height;
+    const nowStr = new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+    const userName = window.currentUser?.name || 'Operador';
+    const baseOrigin = window.location.origin + window.location.pathname.replace(/[^/]*$/, '');
+    const win = window.open('', '_blank', 'width=1280,height=900');
+    if (!win) {
+      if (typeof toast === 'function') toast('Permita pop-ups no navegador para abrir o relatório PDF.', true);
+      return;
+    }
+    const titlePrefix = copy ? `CÓPIA (${copy.name}) — ` : '';
+    const rowsHtml = visibleRows.length ? visibleRows.map(r => `
         <tr>
           <td><strong>${escHtml(r.tag)}</strong></td>
           <td>${escHtml(r.typeLabel)}</td>
@@ -12333,16 +13148,16 @@
         </tr>
       `).join('') : `<tr><td colspan="8" style="text-align:center;color:#64748b;padding:18px;">Nenhum item visível com o filtro atual.</td></tr>`;
 
-      win.document.write(`<!doctype html>
+    win.document.write(`<!doctype html>
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8" />
-  <title>Relatório Planta Pintada — ${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</title>
+  <title>Relatório Planta Pintada — ${escHtml(titlePrefix)}${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</title>
   <style>
     @page { size: A4 landscape; margin: 8mm; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0f172a; background: #f1f5f9; }
-    .no-print { position: sticky; top: 0; z-index: 10; display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 18px; background: #0f172a; color: #fff; }
+    .no-print { position: sticky; top: 0; z-index: 10; display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 18px; background: #0f172a; color: #fff; flex-wrap: wrap; }
     .no-print .btns { display: flex; gap: 8px; flex-wrap: wrap; }
     .no-print button { border: 0; border-radius: 7px; padding: 8px 14px; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
     .btn-pdf { background: #10b981; color: #064e3b; }
@@ -12359,7 +13174,15 @@
     .kpi span { display: block; font-size: 10.5px; font-weight: 700; color: #475569; }
     .kpi strong { font-size: 16px; color: #0f172a; }
     .plant-box { border: 1.5px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; margin-bottom: 8px; break-inside: avoid; page-break-inside: avoid; }
-    .plant-box img { display: block; width: auto; max-width: 100%; height: auto; margin: 0 auto; }
+    .plant-zoom-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; background: #f1f5f9; border-bottom: 1px solid #e2e8f0; font-size: 11.5px; color: #334155; }
+    .plant-zoom-bar .z-btns { display: flex; align-items: center; gap: 5px; }
+    .plant-zoom-bar button { border: 1px solid #cbd5e1; background: #fff; color: #0f172a; border-radius: 5px; padding: 3px 9px; font-size: 12px; font-weight: 700; cursor: pointer; }
+    .plant-zoom-bar button:hover { background: #e2e8f0; }
+    .plant-stage-wrap { overflow: auto; max-height: 76vh; background: #e2e8f0; text-align: center; cursor: zoom-in; }
+    .plant-stage-wrap.is-zoomed { cursor: grab; text-align: left; }
+    .plant-stage-wrap.is-grabbing { cursor: grabbing; }
+    .plant-stage-wrap img { display: block; width: 100%; max-width: 100%; height: auto; margin: 0 auto; background: #fff; image-rendering: auto; }
+    .plant-stage-wrap.is-zoomed img { max-width: none; margin: 0; }
     .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 6px 12px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 11.5px; font-weight: 700; }
     .legend span { display: inline-flex; align-items: center; gap: 5px; }
     .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
@@ -12373,19 +13196,20 @@
     .st-pill { display: inline-block; padding: 2px 7px; border-radius: 999px; border: 1px solid; font-weight: 700; font-size: 10.5px; white-space: nowrap; }
     @media print {
       body { background: #fff; }
-      .no-print { display: none !important; }
+      .no-print, .plant-zoom-bar { display: none !important; }
       .sheet { max-width: none; margin: 0; padding: 0; box-shadow: none; border-radius: 0; }
       .hdr { padding-bottom: 6px; margin-bottom: 7px; }
       .kpis { margin-bottom: 7px; }
       .plant-box { margin-bottom: 0; }
-      .plant-box img { max-height: 138mm; width: auto; max-width: 100%; object-fit: contain; }
+      .plant-stage-wrap { overflow: visible !important; max-height: none !important; background: #fff !important; }
+      .plant-stage-wrap img { width: auto !important; max-height: 142mm !important; max-width: 100% !important; height: auto !important; margin: 0 auto !important; object-fit: contain; }
       .tbl-title { margin-top: 0; }
     }
   </style>
 </head>
 <body>
   <div class="no-print">
-    <strong>📄 Relatório da Planta Pintada — ${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</strong>
+    <strong>📄 Relatório da Planta Pintada — ${escHtml(titlePrefix)}${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')} (${imgW}×${imgH}px)</strong>
     <div class="btns">
       <button type="button" class="btn-pdf" onclick="window.print()">🖨️ Salvar em PDF / Imprimir</button>
       <button type="button" class="btn-png" onclick="window.opener?.ProjetosVistas?.downloadPaintedPranchaPdf?.()">📕 Baixar Planta (PDF)</button>
@@ -12397,7 +13221,7 @@
     <div class="hdr">
       <img src="${baseOrigin}assets/heating-cooling-logo.png" alt="Heating Cooling" onerror="this.style.display='none'" />
       <div class="hdr-mid">
-        <h1>Relatório de Avanço em Planta — ${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</h1>
+        <h1>Relatório de Avanço em Planta — ${escHtml(titlePrefix)}${escHtml(dhCode)} · ${escHtml(curPrancha?.code || 'Prancha 2D')}</h1>
         <p>${escHtml((!curPrancha?.customRenamed && curPrancha?.area) ? curPrancha.area : (curPrancha?.pavimento || ''))} · Filtro: <strong>${escHtml(filterLbl)}</strong> · Emitido em ${escHtml(nowStr)} por ${escHtml(userName)}</p>
       </div>
       <img src="${baseOrigin}assets/afonso-franca-logo.png" alt="Afonso França" onerror="this.style.display='none'" />
@@ -12413,7 +13237,18 @@
     </div>
 
     <div class="plant-box">
-      <img src="${imgData}" alt="Planta Pintada" />
+      <div class="plant-zoom-bar">
+        <span>🔍 Planta em Ultra Resolução (${imgW}×${imgH}px) — clique na planta ou use os botões para dar zoom nos spools</span>
+        <div class="z-btns">
+          <button type="button" id="rpZoomOut" title="Diminuir zoom">−</button>
+          <span id="rpZoomLbl" style="min-width:52px;text-align:center;font-weight:800;">Ajustar</span>
+          <button type="button" id="rpZoomIn" title="Aumentar zoom">+</button>
+          <button type="button" id="rpZoomFit" title="Ajustar à largura">⊞ Ajustar</button>
+        </div>
+      </div>
+      <div class="plant-stage-wrap" id="rpPlantWrap">
+        <img id="rpPlantImg" src="${imgData}" alt="Planta Pintada" draggable="false" />
+      </div>
       <div class="legend">
         <span><i class="dot" style="background:#2563eb;"></i> Instalado Hoje (${kpis['installed-today']})</span>
         <span><i class="dot" style="background:#22c55e;"></i> Instalado Anterior (${kpis.installed})</span>
@@ -12441,26 +13276,102 @@
       <tbody>${rowsHtml}</tbody>
     </table>
   </div>
+  <script>
+    (function () {
+      const wrap = document.getElementById('rpPlantWrap');
+      const img = document.getElementById('rpPlantImg');
+      const lbl = document.getElementById('rpZoomLbl');
+      const btnIn = document.getElementById('rpZoomIn');
+      const btnOut = document.getElementById('rpZoomOut');
+      const btnFit = document.getElementById('rpZoomFit');
+      const natW = ${imgW};
+      let zoomPct = 0; // 0 = ajustar à largura
+      function applyZoom(nextPct, clientX, clientY) {
+        const prevW = img.getBoundingClientRect().width || wrap.clientWidth;
+        const prevH = img.getBoundingClientRect().height || wrap.clientHeight;
+        const rect = wrap.getBoundingClientRect();
+        const relX = clientX != null ? (wrap.scrollLeft + clientX - rect.left) / Math.max(1, prevW) : 0.5;
+        const relY = clientY != null ? (wrap.scrollTop + clientY - rect.top) / Math.max(1, prevH) : 0.5;
+        zoomPct = nextPct <= 0 ? 0 : Math.max(25, Math.min(250, Math.round(nextPct)));
+        if (zoomPct === 0) {
+          wrap.classList.remove('is-zoomed');
+          img.style.width = '';
+          lbl.textContent = 'Ajustar';
+          wrap.scrollLeft = 0;
+          wrap.scrollTop = 0;
+        } else {
+          wrap.classList.add('is-zoomed');
+          const targetW = Math.max(wrap.clientWidth, Math.round(natW * (zoomPct / 100)));
+          img.style.width = targetW + 'px';
+          lbl.textContent = zoomPct + '%';
+          requestAnimationFrame(() => {
+            const newW = img.getBoundingClientRect().width;
+            const newH = img.getBoundingClientRect().height;
+            const anchorX = clientX != null ? (clientX - rect.left) : (wrap.clientWidth / 2);
+            const anchorY = clientY != null ? (clientY - rect.top) : (wrap.clientHeight / 2);
+            wrap.scrollLeft = Math.max(0, relX * newW - anchorX);
+            wrap.scrollTop = Math.max(0, relY * newH - anchorY);
+          });
+        }
+      }
+      const getCurrentBasePct = () => Math.max(25, Math.round(((img.getBoundingClientRect().width || wrap.clientWidth) / Math.max(1, natW)) * 100));
+      btnIn.onclick = () => applyZoom((zoomPct === 0 ? getCurrentBasePct() : zoomPct) * 1.35);
+      btnOut.onclick = () => {
+        const cur = zoomPct === 0 ? getCurrentBasePct() : zoomPct;
+        const next = cur / 1.35;
+        applyZoom(next <= getCurrentBasePct() * 1.05 && zoomPct !== 0 ? 0 : next);
+      };
+      btnFit.onclick = () => applyZoom(0);
+      wrap.addEventListener('wheel', e => {
+        if (!e.ctrlKey && zoomPct === 0) return;
+        e.preventDefault();
+        const cur = zoomPct === 0 ? getCurrentBasePct() : zoomPct;
+        const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
+        const next = cur * factor;
+        applyZoom(next < 26 ? 0 : next, e.clientX, e.clientY);
+      }, { passive: false });
+      let drag = null;
+      wrap.addEventListener('mousedown', e => {
+        if (e.button !== 0) return;
+        if (zoomPct === 0) {
+          applyZoom(Math.max(70, getCurrentBasePct() * 2.2), e.clientX, e.clientY);
+          return;
+        }
+        drag = { x: e.clientX, y: e.clientY, sl: wrap.scrollLeft, st: wrap.scrollTop };
+        wrap.classList.add('is-grabbing');
+      });
+      window.addEventListener('mousemove', e => {
+        if (!drag) return;
+        wrap.scrollLeft = drag.sl - (e.clientX - drag.x);
+        wrap.scrollTop = drag.st - (e.clientY - drag.y);
+      });
+      window.addEventListener('mouseup', () => {
+        if (!drag) return;
+        drag = null;
+        wrap.classList.remove('is-grabbing');
+      });
+    })();
+  <\/script>
 </body>
 </html>`);
-      win.document.close();
-      setStatusMsg('📄 Relatório da planta pintada aberto! Use "Salvar em PDF / Imprimir" ou baixe em PNG/Excel.');
-    } catch (err) {
-      console.error('Erro ao gerar relatório da planta:', err);
-      if (typeof toast === 'function') toast('Não foi possível gerar o relatório da planta.', true);
-    } finally {
-      setBusy('');
-    }
+    win.document.close();
+    setStatusMsg(`📄 Relatório da planta pintada aberto em alta resolução (${imgW}×${imgH}px)! Use "Salvar em PDF / Imprimir" ou baixe em PNG/Excel.`);
+  } catch (err) {
+    console.error('Erro ao gerar relatório da planta:', err);
+    if (typeof toast === 'function') toast('Não foi possível gerar o relatório da planta.', true);
+  } finally {
+    setBusy('');
   }
+}
 
-  /* ================= Renderização da Interface ================= */
-  function renderEmptyPranchaState() {
-    const vp = $('pvViewport');
-    if (!vp) return;
-    if (isSupportMode()) {
-      const supCadCount = getAllManifestDocs(activeDhId).filter(d => d.kind === 'caderno-suporte').length
-        + customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId).length;
-      vp.innerHTML = `
+/* ================= Renderização da Interface ================= */
+function renderEmptyPranchaState() {
+  const vp = $('pvViewport');
+  if (!vp) return;
+  if (isSupportMode()) {
+    const supCadCount = getAllManifestDocs(activeDhId).filter(d => d.kind === 'caderno-suporte').length
+      + customDocs.filter(d => d.kind === 'caderno-suporte' && d.dhId === activeDhId).length;
+    vp.innerHTML = `
         <div class="pv-empty-stage">
           <h3>🔩 Nenhuma Prancha de Suportes cadastrada para ${escHtml(getActiveDhCode())}</h3>
           <p>Clique em <b>📤 Subir Projeto de Suporte</b> para carregar a prancha de suportes (<code>DE-SUP-...</code>) deste DH — ela será salva na nuvem e sincronizada automaticamente com o tablet e outros aparelhos.</p>
@@ -12472,35 +13383,35 @@
           </div>
         </div>
       `;
-      const upBtn = $('pvUploadSupBtn');
-      if (upBtn) upBtn.onclick = () => $('pvPdfInput')?.click();
-      const cadBtn = $('pvGoCadSupBtn');
-      if (cadBtn) cadBtn.onclick = () => switchMode('cadernos-suporte');
-      const syncBtn = $('pvSyncCloudSupBtn');
-      if (syncBtn) syncBtn.onclick = async () => {
-        syncBtn.disabled = true;
-        syncBtn.textContent = '⏳ Sincronizando…';
-        try {
-          const res = await syncCustomDocsWithCloud({ silent: false });
-          const list = getSuportesList();
-          if (list.length) {
-            renderShellBody();
-            await loadPrancha(list[0].id);
-          } else if (typeof toast === 'function') {
-            toast(res?.added ? 'Sincronizado!' : 'Nenhuma prancha de suportes encontrada na nuvem para este DH.', true);
-          }
-        } finally {
-          if ($('pvSyncCloudSupBtn')) {
-            $('pvSyncCloudSupBtn').disabled = false;
-            $('pvSyncCloudSupBtn').textContent = '🔄 Sincronizar da Nuvem';
-          }
+    const upBtn = $('pvUploadSupBtn');
+    if (upBtn) upBtn.onclick = () => $('pvPdfInput')?.click();
+    const cadBtn = $('pvGoCadSupBtn');
+    if (cadBtn) cadBtn.onclick = () => switchMode('cadernos-suporte');
+    const syncBtn = $('pvSyncCloudSupBtn');
+    if (syncBtn) syncBtn.onclick = async () => {
+      syncBtn.disabled = true;
+      syncBtn.textContent = '⏳ Sincronizando…';
+      try {
+        const res = await syncCustomDocsWithCloud({ silent: false });
+        const list = getSuportesList();
+        if (list.length) {
+          renderShellBody();
+          await loadPrancha(list[0].id);
+        } else if (typeof toast === 'function') {
+          toast(res?.added ? 'Sincronizado!' : 'Nenhuma prancha de suportes encontrada na nuvem para este DH.', true);
         }
-      };
-      const myBtn = $('pvOpenMyPdfsFromSup');
-      if (myBtn) myBtn.onclick = openManagePdfsModal;
-      return;
-    }
-    vp.innerHTML = `
+      } finally {
+        if ($('pvSyncCloudSupBtn')) {
+          $('pvSyncCloudSupBtn').disabled = false;
+          $('pvSyncCloudSupBtn').textContent = '🔄 Sincronizar da Nuvem';
+        }
+      }
+    };
+    const myBtn = $('pvOpenMyPdfsFromSup');
+    if (myBtn) myBtn.onclick = openManagePdfsModal;
+    return;
+  }
+  vp.innerHTML = `
       <div class="pv-empty-stage">
         <h3>📐 Nenhuma prancha cadastrada para ${escHtml(getActiveDhCode())}</h3>
         <p>Clique em <b>📤 Subir PDF</b> para carregar uma prancha deste DH com detecção automática de TAGs, ou abra <b>📂 Meus PDFs</b> para gerenciar os arquivos já enviados.</p>
@@ -12511,20 +13422,20 @@
         </div>
       </div>
     `;
-    const upPrBtn = $('pvUploadPranchaBtn');
-    if (upPrBtn) upPrBtn.onclick = () => $('pvPdfInput')?.click();
-    const cpPrBtn = $('pvOpenCopyFromEmpty');
-    if (cpPrBtn) cpPrBtn.onclick = openCopyModeModal;
-    const myPrBtn = $('pvOpenMyPdfsFromPrancha');
-    if (myPrBtn) myPrBtn.onclick = openManagePdfsModal;
-    updateCopyBtnBadge();
-  }
+  const upPrBtn = $('pvUploadPranchaBtn');
+  if (upPrBtn) upPrBtn.onclick = () => $('pvPdfInput')?.click();
+  const cpPrBtn = $('pvOpenCopyFromEmpty');
+  if (cpPrBtn) cpPrBtn.onclick = openCopyModeModal;
+  const myPrBtn = $('pvOpenMyPdfsFromPrancha');
+  if (myPrBtn) myPrBtn.onclick = openManagePdfsModal;
+  updateCopyBtnBadge();
+}
 
-  function renderEmptyCadernoState() {
-    const wrap = $('pvCadWrap');
-    if (!wrap) return;
-    if (isSupportCadernoMode()) {
-      wrap.innerHTML = `
+function renderEmptyCadernoState() {
+  const wrap = $('pvCadWrap');
+  if (!wrap) return;
+  if (isSupportCadernoMode()) {
+    wrap.innerHTML = `
         <div class="pv-empty-stage">
           <h3>📋 Nenhum caderno de Suportes cadastrado para ${escHtml(getActiveDhCode())}</h3>
           <p>Clique em <b>📤 Subir Caderno de Suportes</b> para carregar o caderno de fabricação de suportes (<code>DF-SUP-...</code>) ou clique em <b>📂 Meus PDFs</b> para mover um arquivo já enviado.</p>
@@ -12534,13 +13445,13 @@
           </div>
         </div>
       `;
-      const btn = $('pvUploadCadSupBtn');
-      if (btn) btn.onclick = () => $('pvPdfInput')?.click();
-      const myBtn = $('pvOpenMyPdfsFromEmpty');
-      if (myBtn) myBtn.onclick = openManagePdfsModal;
-      return;
-    }
-    wrap.innerHTML = `
+    const btn = $('pvUploadCadSupBtn');
+    if (btn) btn.onclick = () => $('pvPdfInput')?.click();
+    const myBtn = $('pvOpenMyPdfsFromEmpty');
+    if (myBtn) myBtn.onclick = openManagePdfsModal;
+    return;
+  }
+  wrap.innerHTML = `
       <div class="pv-empty-stage">
         <h3>📑 Nenhum caderno de spools cadastrado para ${escHtml(getActiveDhCode())}</h3>
         <p>Clique em <b>📤 Subir PDF</b> para carregar um caderno de fabricação e buscar qualquer TAG por página.</p>
@@ -12550,35 +13461,35 @@
         </div>
       </div>
     `;
-    const upCadBtn = $('pvUploadCadBtn');
-    if (upCadBtn) upCadBtn.onclick = () => $('pvPdfInput')?.click();
-    const myCadBtn = $('pvOpenMyPdfsFromCad');
-    if (myCadBtn) myCadBtn.onclick = openManagePdfsModal;
+  const upCadBtn = $('pvUploadCadBtn');
+  if (upCadBtn) upCadBtn.onclick = () => $('pvPdfInput')?.click();
+  const myCadBtn = $('pvOpenMyPdfsFromCad');
+  if (myCadBtn) myCadBtn.onclick = openManagePdfsModal;
+}
+
+function renderShellBody(skipInitialLoad = false) {
+  const body = $('pvBody');
+  if (!body) return;
+
+  // Desmonta 3D se estivermos saindo do modo 3D
+  if (activeMode !== '3d' && window.Planta3D && typeof window.Planta3D.unmount === 'function') {
+    window.Planta3D.unmount();
   }
 
-  function renderShellBody(skipInitialLoad = false) {
-    const body = $('pvBody');
-    if (!body) return;
+  document.querySelectorAll('[data-pv-mode]').forEach(b => {
+    b.classList.toggle('active', b.dataset.pvMode === activeMode);
+  });
 
-    // Desmonta 3D se estivermos saindo do modo 3D
-    if (activeMode !== '3d' && window.Planta3D && typeof window.Planta3D.unmount === 'function') {
-      window.Planta3D.unmount();
+  if (activeMode === '3d') {
+    body.innerHTML = `<div id="pvPlanta3dHost" class="pv-3d-host"></div>`;
+    if (window.Planta3D && typeof window.Planta3D.mount === 'function') {
+      window.Planta3D.mount($('pvPlanta3dHost'));
     }
+    return;
+  }
 
-    document.querySelectorAll('[data-pv-mode]').forEach(b => {
-      b.classList.toggle('active', b.dataset.pvMode === activeMode);
-    });
-
-    if (activeMode === '3d') {
-      body.innerHTML = `<div id="pvPlanta3dHost" class="pv-3d-host"></div>`;
-      if (window.Planta3D && typeof window.Planta3D.mount === 'function') {
-        window.Planta3D.mount($('pvPlanta3dHost'));
-      }
-      return;
-    }
-
-    if (isCadernoMode()) {
-      body.innerHTML = `
+  if (isCadernoMode()) {
+    body.innerHTML = `
         <div class="pv-cad-shell">
           <div class="pv-cad-toolbar">
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
@@ -12595,8 +13506,8 @@
               <input type="search" id="pvCadTagInput" placeholder="${isSupportCadernoMode() ? 'Ir para TAG de suporte (ex: ST-0012)...' : 'Ir para TAG (ex: 1205, 1602, 1828)...'}" />
               <button type="button" class="pv-btn primary" id="pvCadTagGo">🔎 Buscar TAG</button>
               ${isSupportCadernoMode()
-          ? `<button type="button" class="pv-btn primary" id="pvCadImportSup" title="Ler todos os suportes e quantidades deste caderno e cadastrar na Lista de Suportes">📥 Cadastrar Suportes na Lista</button>`
-          : `<button type="button" class="pv-btn primary" id="pvCadImportSpools" title="Ler todos os spools deste caderno e cadastrar na Lista de Spools (sem alterar status existentes)">📥 Cadastrar Spools na Lista</button>`}
+        ? `<button type="button" class="pv-btn primary" id="pvCadImportSup" title="Ler todos os suportes e quantidades deste caderno e cadastrar na Lista de Suportes">📥 Cadastrar Suportes na Lista</button>`
+        : `<button type="button" class="pv-btn primary" id="pvCadImportSpools" title="Ler todos os spools deste caderno e cadastrar na Lista de Spools (sem alterar status existentes)">📥 Cadastrar Spools na Lista</button>`}
             </div>
             <div class="pv-cad-nav">
               <button type="button" class="pv-btn" id="pvCadPrev">◀</button>
@@ -12611,22 +13522,22 @@
           </div>
         </div>
       `;
-      bindCadernoEvents();
-      const cads = getCadernosList();
-      if (!skipInitialLoad) {
-        if (cads.length) loadCaderno(cads.some(c => c.id === activeCadernoId) ? activeCadernoId : cads[0].id);
-        else {
-          renderCadernoSelector();
-          renderEmptyCadernoState();
-        }
-      } else {
+    bindCadernoEvents();
+    const cads = getCadernosList();
+    if (!skipInitialLoad) {
+      if (cads.length) loadCaderno(cads.some(c => c.id === activeCadernoId) ? activeCadernoId : cads[0].id);
+      else {
         renderCadernoSelector();
+        renderEmptyCadernoState();
       }
-      return;
+    } else {
+      renderCadernoSelector();
     }
+    return;
+  }
 
-    // Modo padrão: Pranchas & Cortes Interativos
-    body.innerHTML = `
+  // Modo padrão: Pranchas & Cortes Interativos
+  body.innerHTML = `
       <div class="pv-prancha-layout ${sideCollapsed ? 'side-collapsed' : ''}" id="pvPranchaLayout">
         <div class="pv-prancha-main">
           <div class="pv-subbar">
@@ -12646,6 +13557,7 @@
               <button type="button" class="pv-btn ${pranchaTool === 'mark' ? 'on' : ''}" id="pvBtnMark" title="Clique nas TAGs ou marcações para pintar status">🎨 Pintar TAG</button>
               <button type="button" class="pv-btn ${pranchaTool === 'pipe' ? 'on' : ''}" id="pvBtnPipe" title="Arraste reto ou clique ponto-a-ponto fazendo curvas (duplo clique / botão direito conclui)">${isSupportMode() ? '🖍️ Marcar Suporte' : '🖍️ Marcar Tubo'}</button>
               <button type="button" class="pv-btn ${pranchaTool === 'region' ? 'on' : ''}" id="pvBtnRegion" title="Arraste um retângulo para marcar uma região/cavalete inteiro">${isSupportMode() ? '⬜ Região Suporte' : '⬜ Cavalete'}</button>
+              <button type="button" class="pv-btn ${pranchaTool === 'text' ? 'on' : ''}" id="pvBtnText" title="Clique em qualquer ponto da planta para escrever uma anotação livre (funciona no projeto oficial e na cópia)">📝 Texto</button>
               <button type="button" class="pv-btn" id="pvBtnUndo" title="Desfazer última marcação (Ctrl+Z)">↩️ Desfazer</button>
               <button type="button" class="pv-btn" id="pvBtnClearMk" title="Limpar todas as marcações de tubos desta prancha">🧹</button>
               <button type="button" class="pv-btn ${pranchaShowHotspots ? 'on' : ''}" id="pvBtnTags" title="Alternar: Realce limpo no texto → Etiquetas → Ocultar">${!pranchaShowHotspots ? '🏷️ TAGs: Off' : (pranchaTagStyle === 'clean' ? '🏷️ Realce Limpo' : '🏷️ Etiquetas')}</button>
@@ -12666,17 +13578,26 @@
 
           <div id="pvMarkBar" class="pv-mark-bar" ${pranchaTool !== 'pan' ? '' : 'hidden'}>
             <span id="pvMarkBarHint">Cor do pincel:</span>
-            <button type="button" data-pv-mst="installed-today" class="${pranchaMarkStatus === 'installed-today' ? 'on' : ''}">🔵 Inst. Hoje</button>
-            <button type="button" data-pv-mst="installed-prev" class="${pranchaMarkStatus === 'installed-prev' ? 'on' : ''}">🟢 Instalado</button>
-            <button type="button" data-pv-mst="received-today" class="${pranchaMarkStatus === 'received-today' ? 'on' : ''}">🟠 Rec. Hoje</button>
-            <button type="button" data-pv-mst="received" class="${pranchaMarkStatus === 'received' ? 'on' : ''}">🟡 Recebido</button>
-            <button type="button" data-pv-mst="rejected" class="${pranchaMarkStatus === 'rejected' ? 'on' : ''}">🔴 Reprovar</button>
-            <button type="button" data-pv-mst="returned" class="${pranchaMarkStatus === 'returned' ? 'on' : ''}">↩️ Devolver</button>
-            <button type="button" data-pv-mst="not-started" class="${pranchaMarkStatus === 'not-started' ? 'on' : ''}">⚪ Pendente</button>
-            <span style="margin-left:8px;opacity:0.7;">| Espessura:</span>
-            <button type="button" data-pv-thick="1.4" class="${pranchaPipeThickness === 1.4 ? 'on' : ''}" title="Ideal para tubos de 2&quot; e peças do cavalete">Fino (2")</button>
-            <button type="button" data-pv-thick="2.8" class="${pranchaPipeThickness === 2.8 ? 'on' : ''}" title="Ideal para ramais de 4&quot; a 6&quot;">Médio (4–6")</button>
-            <button type="button" data-pv-thick="4.8" class="${pranchaPipeThickness === 4.8 ? 'on' : ''}" title="Ideal para tronco principal 8&quot; a 14&quot;">Grosso (8–14")</button>
+            <span id="pvMarkBarStatusGrp" class="pv-mark-bar-grp" ${pranchaTool === 'text' ? 'hidden' : ''}>
+              <button type="button" data-pv-mst="installed-today" class="${pranchaMarkStatus === 'installed-today' ? 'on' : ''}">🔵 Inst. Hoje</button>
+              <button type="button" data-pv-mst="installed-prev" class="${pranchaMarkStatus === 'installed-prev' ? 'on' : ''}">🟢 Instalado</button>
+              <button type="button" data-pv-mst="received-today" class="${pranchaMarkStatus === 'received-today' ? 'on' : ''}">🟠 Rec. Hoje</button>
+              <button type="button" data-pv-mst="received" class="${pranchaMarkStatus === 'received' ? 'on' : ''}">🟡 Recebido</button>
+              <button type="button" data-pv-mst="rejected" class="${pranchaMarkStatus === 'rejected' ? 'on' : ''}">🔴 Reprovar</button>
+              <button type="button" data-pv-mst="returned" class="${pranchaMarkStatus === 'returned' ? 'on' : ''}">↩️ Devolver</button>
+              <button type="button" data-pv-mst="not-started" class="${pranchaMarkStatus === 'not-started' ? 'on' : ''}">⚪ Pendente</button>
+              <span style="margin-left:8px;opacity:0.7;">| Espessura:</span>
+              <button type="button" data-pv-thick="1.4" class="${pranchaPipeThickness === 1.4 ? 'on' : ''}" title="Ideal para tubos de 2&quot; e peças do cavalete">Fino (2")</button>
+              <button type="button" data-pv-thick="2.8" class="${pranchaPipeThickness === 2.8 ? 'on' : ''}" title="Ideal para ramais de 4&quot; a 6&quot;">Médio (4–6")</button>
+              <button type="button" data-pv-thick="4.8" class="${pranchaPipeThickness === 4.8 ? 'on' : ''}" title="Ideal para tronco principal 8&quot; a 14&quot;">Grosso (8–14")</button>
+            </span>
+            <span id="pvMarkBarTextGrp" class="pv-mark-bar-grp" ${pranchaTool === 'text' ? '' : 'hidden'}>
+              ${TEXT_NOTE_COLORS.map(c => `<button type="button" class="pv-color-dot ${c.hex === pranchaTextColor ? 'on' : ''}" data-pv-tcolor="${c.hex}" style="background:${c.hex};" title="Cor: ${c.label}"></button>`).join('')}
+              <span style="margin-left:8px;opacity:0.7;">| Tamanho:</span>
+              <button type="button" data-pv-tsize="8" class="${pranchaTextSize <= 9 ? 'on' : ''}" title="Texto pequeno">Pequeno</button>
+              <button type="button" data-pv-tsize="11" class="${pranchaTextSize > 9 && pranchaTextSize <= 13 ? 'on' : ''}" title="Texto médio">Médio</button>
+              <button type="button" data-pv-tsize="16" class="${pranchaTextSize > 13 ? 'on' : ''}" title="Texto grande">Grande</button>
+            </span>
           </div>
 
           <div id="pvViewport" class="pv-viewport ${pranchaTool !== 'pan' ? 'is-mark' : ''}">
@@ -12699,6 +13620,7 @@
               <button type="button" id="pvTouchFit" title="Enquadrar prancha">⊞</button>
             </div>
             <div id="pvMarkupPopover" class="pv-mk-popover" hidden></div>
+            <div id="pvTextEditorPop" class="pv-text-editor-pop" hidden></div>
             <div id="pvMsg" class="pv-msg">Carregando prancha…</div>
           </div>
           <div id="pvTagCard" class="pv-tag-card" hidden></div>
@@ -12739,467 +13661,507 @@
       </div>
     `;
 
-    bindPranchaEvents();
-    renderCopyBanner();
-    const list = getActiveSheetList();
-    if (!skipInitialLoad) {
-      if (list.length) loadPrancha(list.some(p => p.id === activePranchaId) ? activePranchaId : list[0].id);
-      else {
-        renderPranchaSidebarList();
-        renderEmptyPranchaState();
-      }
-    } else {
+  bindPranchaEvents();
+  renderCopyBanner();
+  const list = getActiveSheetList();
+  if (!skipInitialLoad) {
+    if (list.length) loadPrancha(list.some(p => p.id === activePranchaId) ? activePranchaId : list[0].id);
+    else {
       renderPranchaSidebarList();
+      renderEmptyPranchaState();
     }
+  } else {
+    renderPranchaSidebarList();
   }
+}
 
-  function bindPranchaEvents() {
-    bindViewportPanZoom();
-    if ($('pvPranchaSelect')) {
-      $('pvPranchaSelect').onchange = e => {
-        if (isCopyMode()) {
-          exitCopyMode({ silent: false, skipReload: true });
-        }
-        loadPrancha(e.target.value);
-      };
-    }
-    if ($('pvBtnCopyMode')) {
-      $('pvBtnCopyMode').onclick = () => openCopyModeModal();
-    }
-    if ($('pvBtnRenamePrancha')) {
-      $('pvBtnRenamePrancha').onclick = () => renameProjectDoc(activePranchaId);
-    }
-    if ($('pvBtnPrintPrancha')) {
-      $('pvBtnPrintPrancha').onclick = () => printProjectDocPdf(activePranchaId);
-    }
-    if ($('pvBtnDownloadPrancha')) {
-      $('pvBtnDownloadPrancha').onclick = () => downloadProjectDocPdf(activePranchaId);
-    }
-    if ($('pvBtnReplaceRev')) {
-      $('pvBtnReplaceRev').onclick = () => $('pvReplaceRevInput')?.click();
-    }
-    if ($('pvReplaceRevInput')) {
-      $('pvReplaceRevInput').onchange = e => {
-        const f = e.target.files?.[0];
-        if (f && activePranchaId) replaceDocRevision(activePranchaId, f);
-        e.target.value = '';
-      };
-    }
-    if ($('pvBtnMoveCat')) {
-      $('pvBtnMoveCat').onclick = () => toggleCustomDocCategory(activePranchaId);
-    }
-    if ($('pvBtnChillers')) {
-      $('pvBtnChillers').onclick = () => openChillerConfigModal();
-    }
-    if ($('pvBtnDelPrancha')) {
-      $('pvBtnDelPrancha').onclick = () => deleteCustomDoc(activePranchaId);
-    }
-    if ($('pvBtnFit')) {
-      $('pvBtnFit').onclick = () => {
-        pranchaActiveVistaId = 'geral';
-        document.querySelectorAll('[data-pv-vista]').forEach(b => b.classList.toggle('on', b.dataset.pvVista === 'geral'));
-        fitPranchaToViewport();
-      };
-    }
-    if ($('pvBtnZIn')) $('pvBtnZIn').onclick = () => zoomPranchaAt(pranchaZoom * 1.4);
-    if ($('pvBtnZOut')) $('pvBtnZOut').onclick = () => zoomPranchaAt(pranchaZoom / 1.4);
-    if ($('pvTouchZIn')) $('pvTouchZIn').onclick = () => zoomPranchaAt(pranchaZoom * 1.45);
-    if ($('pvTouchZOut')) $('pvTouchZOut').onclick = () => zoomPranchaAt(pranchaZoom / 1.45);
-    if ($('pvTouchFit')) {
-      $('pvTouchFit').onclick = () => {
-        pranchaActiveVistaId = 'geral';
-        document.querySelectorAll('[data-pv-vista]').forEach(b => b.classList.toggle('on', b.dataset.pvVista === 'geral'));
-        fitPranchaToViewport();
-      };
-    }
-    if ($('pvBtnTags')) {
-      $('pvBtnTags').onclick = () => {
-        // Cicla entre: Realce Limpo -> Etiquetas -> Oculto
-        if (pranchaShowHotspots && pranchaTagStyle === 'clean') {
-          pranchaTagStyle = 'pill';
-        } else if (pranchaShowHotspots && pranchaTagStyle === 'pill') {
-          pranchaShowHotspots = false;
-        } else {
-          pranchaShowHotspots = true;
-          pranchaTagStyle = 'clean';
-        }
-        $('pvBtnTags').classList.toggle('on', pranchaShowHotspots);
-        $('pvBtnTags').textContent = !pranchaShowHotspots
-          ? '🏷️ TAGs: Off'
-          : (pranchaTagStyle === 'clean' ? '🏷️ Realce Limpo' : '🏷️ Etiquetas');
-        renderPranchaHotspots();
-      };
-    }
-    const setPranchaTool = (tool) => {
-      draftShape = null;
-      pranchaTool = (pranchaTool === tool) ? 'pan' : tool;
-      pranchaMarkMode = pranchaTool === 'mark';
-      $('pvBtnMark')?.classList.toggle('on', pranchaTool === 'mark');
-      $('pvBtnPipe')?.classList.toggle('on', pranchaTool === 'pipe');
-      $('pvBtnRegion')?.classList.toggle('on', pranchaTool === 'region');
-      if ($('pvMarkBar')) $('pvMarkBar').hidden = pranchaTool === 'pan';
-      if ($('pvViewport')) $('pvViewport').classList.toggle('is-mark', pranchaTool !== 'pan');
-      const hint = $('pvMarkBarHint');
-      if (hint) {
-        if (pranchaTool === 'pipe') hint.textContent = '🖍️ Arraste reto ou clique nas curvas (duplo clique conclui):';
-        else if (pranchaTool === 'region') hint.textContent = '⬜ Arraste um retângulo sobre o cavalete inteiro:';
-        else hint.textContent = '🎨 Clique em qualquer TAG ou tubo pintado:';
+function bindPranchaEvents() {
+  bindViewportPanZoom();
+  if ($('pvPranchaSelect')) {
+    $('pvPranchaSelect').onchange = e => {
+      if (isCopyMode()) {
+        exitCopyMode({ silent: false, skipReload: true });
       }
-      if (pranchaTool === 'pipe') setStatusMsg('Modo Marcar Tubo: arraste de ponto a ponto (reto) OU clique em cada curva e dê duplo clique / botão direito / Enter para concluir.');
-      else if (pranchaTool === 'region') setStatusMsg('Modo Cavalete inteiro: arraste um retângulo sobre o cavalete do equipamento (ex.: CRAH, Fan Wall).');
-      else if (pranchaTool === 'mark') setStatusMsg('Modo Pintar TAG ativo: clique em qualquer TAG ou marcação para aplicar status.');
-      else setStatusMsg('Modo Navegação (arraste para mover, bolinha do mouse para zoom).');
-      renderPranchaMarkups();
+      loadPrancha(e.target.value);
     };
-    if ($('pvBtnMark')) $('pvBtnMark').onclick = () => setPranchaTool('mark');
-    if ($('pvBtnPipe')) $('pvBtnPipe').onclick = () => setPranchaTool('pipe');
-    if ($('pvBtnRegion')) $('pvBtnRegion').onclick = () => setPranchaTool('region');
-    if ($('pvBtnUndo')) $('pvBtnUndo').onclick = undoLastMarkup;
-    if ($('pvBtnClearMk')) $('pvBtnClearMk').onclick = clearAllPranchaMarkups;
-    document.querySelectorAll('[data-pv-mst]').forEach(btn => {
-      btn.onclick = () => {
-        pranchaMarkStatus = btn.dataset.pvMst;
-        document.querySelectorAll('[data-pv-mst]').forEach(b => b.classList.toggle('on', b.dataset.pvMst === pranchaMarkStatus));
-        // Se já houver uma marcação desenhada (tubo/cavalete) selecionada na prancha, aplica o novo status nela!
-        if (pranchaSelectedMarkupId && getActiveMarkupsStore()[pranchaSelectedMarkupId]) {
-          updateMarkupStatus(pranchaSelectedMarkupId, pranchaMarkStatus);
-          return;
-        }
-        // Sempre garante o modo Pintar TAG ativo ao escolher uma cor de pincel na barra superior
-        // (evita ficar em modo navegação e não pintar ao clicar na TAG desejada)
-        if (pranchaTool === 'pan') {
-          setPranchaTool('mark');
-        }
-        const metaKey = pranchaMarkStatus === 'installed-prev' ? 'installed' : pranchaMarkStatus;
-        const meta = STATUS_META[metaKey] || STATUS_META['installed-today'];
-        setStatusMsg(`Pincel: ${meta.icon} ${pranchaMarkStatus === 'installed-prev' ? 'Instalado (Anterior)' : meta.label} · Clique nas TAGs para aplicar.`);
-      };
-    });
-    document.querySelectorAll('[data-pv-thick]').forEach(btn => {
-      btn.onclick = () => {
-        pranchaPipeThickness = parseFloat(btn.dataset.pvThick) || 2.2;
-        document.querySelectorAll('[data-pv-thick]').forEach(b => b.classList.toggle('on', parseFloat(b.dataset.pvThick) === pranchaPipeThickness));
-        setStatusMsg(`Espessura do marca-texto ajustada para ${btn.textContent}.`);
-      };
-    });
-    const refreshEdgeToggles = () => {
-      const leftBtn = $('pvEdgeLeft');
-      const rightBtn = $('pvEdgeRight');
-      const topBtn = $('pvEdgeTop');
-      const sideBtn = $('pvBtnSide');
-      const leftCollapsed = document.body.classList.contains('sidebar-collapsed');
-      if (leftBtn) {
-        leftBtn.textContent = leftCollapsed ? '▶ Menu' : '◀';
-        leftBtn.title = leftCollapsed ? 'Expandir menu lateral esquerdo' : 'Recolher menu lateral esquerdo';
-      }
-      if (rightBtn) {
-        rightBtn.textContent = sideCollapsed ? '◀ TAGs' : '▶';
-        rightBtn.title = sideCollapsed ? 'Expandir painel de TAGs' : 'Recolher painel de TAGs';
-      }
-      if (sideBtn) {
-        sideBtn.textContent = sideCollapsed ? '◀ TAGs' : 'Ocultar ▶';
-      }
-      if (topBtn) {
-        topBtn.textContent = barsCollapsed ? '▼ Mostrar barras' : '▲';
-        topBtn.title = barsCollapsed ? 'Mostrar barras de ferramentas e vistas' : 'Recolher barras superiores para limpar visualização';
-      }
-    };
-    const adjustViewportAfterLayout = () => {
-      setTimeout(() => {
-        if (pranchaActiveVistaId === 'geral') fitPranchaToViewport();
-        else scheduleHiResViewportRender();
-      }, 70);
-    };
-    const toggleRightSide = (forceState = null) => {
-      sideCollapsed = typeof forceState === 'boolean' ? forceState : !sideCollapsed;
-      safeLocalSet('obraflow_proj_side_collapsed_v1', String(sideCollapsed));
-      $('pvPranchaLayout')?.classList.toggle('side-collapsed', sideCollapsed);
-      refreshEdgeToggles();
-      adjustViewportAfterLayout();
-    };
-    const toggleLeftSidebar = (forceState = null) => {
-      const next = typeof forceState === 'boolean' ? forceState : !document.body.classList.contains('sidebar-collapsed');
-      document.body.classList.toggle('sidebar-collapsed', next);
-      if (typeof updateAppShellAccess === 'function') updateAppShellAccess();
-      refreshEdgeToggles();
-      adjustViewportAfterLayout();
-    };
-    const toggleTopBars = (forceState = null) => {
-      barsCollapsed = typeof forceState === 'boolean' ? forceState : !barsCollapsed;
-      $('pvShell')?.classList.toggle('bars-collapsed', barsCollapsed);
-      const cleanBtn = $('pvCleanView');
-      if (cleanBtn) cleanBtn.textContent = barsCollapsed ? '👁️ Mostrar barras' : '✨ Limpar tela';
-      refreshEdgeToggles();
-      adjustViewportAfterLayout();
-    };
-    if ($('pvBtnSide')) $('pvBtnSide').onclick = () => toggleRightSide();
-    if ($('pvBtnExportPng')) $('pvBtnExportPng').onclick = () => downloadPaintedPranchaPng();
-    if ($('pvBtnExportPdf')) $('pvBtnExportPdf').onclick = () => downloadPaintedPranchaPdf();
-    if ($('pvBtnExportReport')) $('pvBtnExportReport').onclick = () => openPaintedPranchaReport();
-    if ($('pvEdgeRight')) $('pvEdgeRight').onclick = () => toggleRightSide();
-    if ($('pvEdgeLeft')) $('pvEdgeLeft').onclick = () => toggleLeftSidebar();
-    if ($('pvEdgeTop')) $('pvEdgeTop').onclick = () => toggleTopBars();
-    if ($('pvCleanView')) {
-      $('pvCleanView').onclick = () => {
-        const cleanOn = !barsCollapsed;
-        toggleTopBars(cleanOn);
-        toggleRightSide(cleanOn);
-        if (!isFullscreen && window.innerWidth > 1024) toggleLeftSidebar(cleanOn);
-      };
-    }
-    refreshEdgeToggles();
-    if ($('pvTagSearch')) {
-      $('pvTagSearch').oninput = e => {
-        pranchaTagSearch = e.target.value;
-        renderPranchaTagsPanel();
-      };
-      $('pvTagSearch').addEventListener('keydown', e => {
-        if (e.key === 'Enter' && pranchaTagSearch.trim()) {
-          focusTagOnPrancha(pranchaTagSearch.trim());
-        }
-      });
-    }
-    if ($('pvStatusFilter')) {
-      $('pvStatusFilter').onchange = e => {
-        pranchaStatusFilter = e.target.value;
-        renderPranchaHotspots();
-        renderPranchaMarkups();
-        renderPranchaTagsPanel();
-      };
-    }
-    if ($('pvKindFilter')) {
-      $('pvKindFilter').onchange = e => {
-        pranchaKindFilter = e.target.value;
-        renderPranchaHotspots();
-        renderPranchaMarkups();
-        renderPranchaTagsPanel();
-        // Ao filtrar Retos ou Derivações em Tubos, lê o BOM de todos os Cadernos de Fabricação vinculados à prancha (com cache local!)
-        ensurePranchaCadernosScanned();
-      };
-    }
-    if ($('pvBtnImportAll')) {
-      $('pvBtnImportAll').onclick = importAllPranchaTagsToSpools;
-    }
-    if ($('pvBtnExportStatus')) {
-      $('pvBtnExportStatus').onclick = exportPranchaStatusExcel;
-    }
   }
-
-  function bindCadernoEvents() {
-    if ($('pvCadSelect')) {
-      $('pvCadSelect').onchange = e => loadCaderno(e.target.value);
-    }
-    if ($('pvBtnRenameCad')) {
-      $('pvBtnRenameCad').onclick = () => renameProjectDoc(activeCadernoId);
-    }
-    if ($('pvBtnPrintCadPage')) {
-      $('pvBtnPrintCadPage').onclick = () => printCadernoCurrentPage();
-    }
-    if ($('pvBtnPrintCadAll')) {
-      $('pvBtnPrintCadAll').onclick = () => printProjectDocPdf(activeCadernoId);
-    }
-    if ($('pvBtnDownloadCad')) {
-      $('pvBtnDownloadCad').onclick = () => downloadProjectDocPdf(activeCadernoId);
-    }
-    if ($('pvBtnAppendCad')) {
-      $('pvBtnAppendCad').onclick = () => $('pvAppendCadInput')?.click();
-    }
-    if ($('pvAppendCadInput')) {
-      $('pvAppendCadInput').onchange = e => {
-        if (e.target.files?.length && activeCadernoId) {
-          appendPdfsToCaderno(activeCadernoId, e.target.files);
-        }
-        e.target.value = '';
-      };
-    }
-    if ($('pvBtnDelCad')) {
-      $('pvBtnDelCad').onclick = () => deleteCustomDoc(activeCadernoId);
-    }
-    if ($('pvCadImportSup')) {
-      $('pvCadImportSup').onclick = importAllCadernoSupports;
-    }
-    if ($('pvCadImportSpools')) {
-      $('pvCadImportSpools').onclick = async () => {
-        const cad = getCadernosList().find(c => c.id === activeCadernoId);
-        if (!cad) return;
-        const res = await importSpoolsFromDocs([cad], msg => setStatusMsg(msg));
-        if (res && (res.added > 0 || res.updated > 0)) {
-          const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
-          setStatusMsg(`✅ ${res.added} spool(s) cadastrado(s) do caderno ${cad.code}${keptMsg}!`);
-          if (typeof toast === 'function') toast(`✅ ${res.added} spool(s) cadastrado(s) do caderno${keptMsg}!`);
-        } else if (res && res.preserved > 0) {
-          setStatusMsg(`✅ Caderno lido: todos os ${res.preserved} spools já estavam cadastrados.`);
-          if (typeof toast === 'function') toast(`Todos os ${res.preserved} spools deste caderno já estão cadastrados.`);
-        } else if (typeof toast === 'function') {
-          toast('Nenhum spool encontrado neste caderno.', true);
-        }
-      };
-    }
-    if ($('pvCadPrev')) {
-      $('pvCadPrev').onclick = () => {
-        if (cadernoPageNum > 1) {
-          cadernoPageNum--;
-          renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
-        }
-      };
-    }
-    if ($('pvCadNext')) {
-      $('pvCadNext').onclick = () => {
-        if (cadernoPageNum < cadernoNumPages) {
-          cadernoPageNum++;
-          renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
-        }
-      };
-    }
-    if ($('pvCadZIn')) {
-      $('pvCadZIn').onclick = () => {
-        cadernoZoom = Math.min(5.0, +(cadernoZoom * 1.28).toFixed(2));
-        renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
-      };
-    }
-    if ($('pvCadZOut')) {
-      $('pvCadZOut').onclick = () => {
-        cadernoZoom = Math.max(0.5, +(cadernoZoom / 1.28).toFixed(2));
-        renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
-      };
-    }
-    const doSearch = async () => {
-      const val = String($('pvCadTagInput')?.value || '').trim();
-      if (!val || !cadernoPdfDoc) return;
-      const cad = getCadernosList().find(c => c.id === activeCadernoId);
-      if (!cad) return;
-      const pg = await findTagPageInCaderno(cad, cadernoPdfDoc, val);
-      setBusy('');
-      if (pg) {
-        cadernoPageNum = pg;
-        await renderCadernoPage(cad);
-        if (typeof toast === 'function') toast(`TAG ${val} encontrada na página ${pg}!`);
+  if ($('pvBtnCopyMode')) {
+    $('pvBtnCopyMode').onclick = () => openCopyModeModal();
+  }
+  if ($('pvBtnRenamePrancha')) {
+    $('pvBtnRenamePrancha').onclick = () => renameProjectDoc(activePranchaId);
+  }
+  if ($('pvBtnPrintPrancha')) {
+    $('pvBtnPrintPrancha').onclick = () => printProjectDocPdf(activePranchaId);
+  }
+  if ($('pvBtnDownloadPrancha')) {
+    $('pvBtnDownloadPrancha').onclick = () => downloadProjectDocPdf(activePranchaId);
+  }
+  if ($('pvBtnReplaceRev')) {
+    $('pvBtnReplaceRev').onclick = () => $('pvReplaceRevInput')?.click();
+  }
+  if ($('pvReplaceRevInput')) {
+    $('pvReplaceRevInput').onchange = e => {
+      const f = e.target.files?.[0];
+      if (f && activePranchaId) replaceDocRevision(activePranchaId, f);
+      e.target.value = '';
+    };
+  }
+  if ($('pvBtnMoveCat')) {
+    $('pvBtnMoveCat').onclick = () => toggleCustomDocCategory(activePranchaId);
+  }
+  if ($('pvBtnChillers')) {
+    $('pvBtnChillers').onclick = () => openChillerConfigModal();
+  }
+  if ($('pvBtnDelPrancha')) {
+    $('pvBtnDelPrancha').onclick = () => deleteCustomDoc(activePranchaId);
+  }
+  if ($('pvBtnFit')) {
+    $('pvBtnFit').onclick = () => {
+      pranchaActiveVistaId = 'geral';
+      document.querySelectorAll('[data-pv-vista]').forEach(b => b.classList.toggle('on', b.dataset.pvVista === 'geral'));
+      fitPranchaToViewport();
+    };
+  }
+  if ($('pvBtnZIn')) $('pvBtnZIn').onclick = () => zoomPranchaAt(pranchaZoom * 1.4);
+  if ($('pvBtnZOut')) $('pvBtnZOut').onclick = () => zoomPranchaAt(pranchaZoom / 1.4);
+  if ($('pvTouchZIn')) $('pvTouchZIn').onclick = () => zoomPranchaAt(pranchaZoom * 1.45);
+  if ($('pvTouchZOut')) $('pvTouchZOut').onclick = () => zoomPranchaAt(pranchaZoom / 1.45);
+  if ($('pvTouchFit')) {
+    $('pvTouchFit').onclick = () => {
+      pranchaActiveVistaId = 'geral';
+      document.querySelectorAll('[data-pv-vista]').forEach(b => b.classList.toggle('on', b.dataset.pvVista === 'geral'));
+      fitPranchaToViewport();
+    };
+  }
+  if ($('pvBtnTags')) {
+    $('pvBtnTags').onclick = () => {
+      // Cicla entre: Realce Limpo -> Etiquetas -> Oculto
+      if (pranchaShowHotspots && pranchaTagStyle === 'clean') {
+        pranchaTagStyle = 'pill';
+      } else if (pranchaShowHotspots && pranchaTagStyle === 'pill') {
+        pranchaShowHotspots = false;
       } else {
-        // Tenta achar em outro caderno do mesmo DH
-        const otherCad = findCadernoForTag(val);
-        if (otherCad && otherCad.id !== cad.id) {
-          await loadCaderno(otherCad.id, val);
-        } else if (typeof toast === 'function') {
-          toast(`TAG ${val} não encontrada neste caderno.`, true);
+        pranchaShowHotspots = true;
+        pranchaTagStyle = 'clean';
+      }
+      $('pvBtnTags').classList.toggle('on', pranchaShowHotspots);
+      $('pvBtnTags').textContent = !pranchaShowHotspots
+        ? '🏷️ TAGs: Off'
+        : (pranchaTagStyle === 'clean' ? '🏷️ Realce Limpo' : '🏷️ Etiquetas');
+      renderPranchaHotspots();
+    };
+  }
+  const setPranchaTool = (tool) => {
+    draftShape = null;
+    closeInlineTextNoteEditor();
+    pranchaTool = (pranchaTool === tool) ? 'pan' : tool;
+    pranchaMarkMode = pranchaTool === 'mark';
+    $('pvBtnMark')?.classList.toggle('on', pranchaTool === 'mark');
+    $('pvBtnPipe')?.classList.toggle('on', pranchaTool === 'pipe');
+    $('pvBtnRegion')?.classList.toggle('on', pranchaTool === 'region');
+    $('pvBtnText')?.classList.toggle('on', pranchaTool === 'text');
+    if ($('pvMarkBar')) $('pvMarkBar').hidden = pranchaTool === 'pan';
+    if ($('pvMarkBarStatusGrp')) $('pvMarkBarStatusGrp').hidden = pranchaTool === 'text';
+    if ($('pvMarkBarTextGrp')) $('pvMarkBarTextGrp').hidden = pranchaTool !== 'text';
+    if ($('pvViewport')) {
+      $('pvViewport').classList.toggle('is-mark', pranchaTool !== 'pan');
+      $('pvViewport').classList.toggle('is-text-tool', pranchaTool === 'text');
+    }
+    const hint = $('pvMarkBarHint');
+    if (hint) {
+      if (pranchaTool === 'pipe') hint.textContent = '🖍️ Arraste reto ou clique nas curvas (duplo clique conclui):';
+      else if (pranchaTool === 'region') hint.textContent = '⬜ Arraste um retângulo sobre o cavalete inteiro:';
+      else if (pranchaTool === 'text') hint.textContent = '📝 Clique em qualquer ponto da planta para escrever:';
+      else hint.textContent = '🎨 Clique em qualquer TAG ou tubo pintado:';
+    }
+    if (pranchaTool === 'pipe') setStatusMsg('Modo Marcar Tubo: arraste de ponto a ponto (reto) OU clique em cada curva e dê duplo clique / botão direito / Enter para concluir.');
+    else if (pranchaTool === 'region') setStatusMsg('Modo Cavalete inteiro: arraste um retângulo sobre o cavalete do equipamento (ex.: CRAH, Fan Wall).');
+    else if (pranchaTool === 'text') setStatusMsg('Modo Texto ativo: clique em qualquer lugar da planta para escrever. Arraste textos existentes para mover.');
+    else if (pranchaTool === 'mark') setStatusMsg('Modo Pintar TAG ativo: clique em qualquer TAG ou marcação para aplicar status.');
+    else setStatusMsg('Modo Navegação (arraste para mover, bolinha do mouse para zoom).');
+    renderPranchaMarkups();
+  };
+  if ($('pvBtnMark')) $('pvBtnMark').onclick = () => setPranchaTool('mark');
+  if ($('pvBtnPipe')) $('pvBtnPipe').onclick = () => setPranchaTool('pipe');
+  if ($('pvBtnRegion')) $('pvBtnRegion').onclick = () => setPranchaTool('region');
+  if ($('pvBtnText')) $('pvBtnText').onclick = () => setPranchaTool('text');
+  document.querySelectorAll('[data-pv-tcolor]').forEach(btn => {
+    btn.onclick = () => {
+      pranchaTextColor = btn.dataset.pvTcolor || '#dc2626';
+      document.querySelectorAll('[data-pv-tcolor]').forEach(b => b.classList.toggle('on', b.dataset.pvTcolor === pranchaTextColor));
+      if (pranchaSelectedMarkupId) {
+        const m = getActiveMarkupsStore()[pranchaSelectedMarkupId];
+        if (m && m.kind === 'text') {
+          m.color = pranchaTextColor;
+          m.updatedAt = new Date().toISOString();
+          persistActiveMarkups();
+          renderPranchaMarkups();
         }
       }
     };
-    if ($('pvCadTagGo')) $('pvCadTagGo').onclick = doSearch;
-    if ($('pvCadTagInput')) {
-      $('pvCadTagInput').addEventListener('keydown', e => {
-        if (e.key === 'Enter') { e.preventDefault(); doSearch(); }
-      });
+  });
+  document.querySelectorAll('[data-pv-tsize]').forEach(btn => {
+    btn.onclick = () => {
+      pranchaTextSize = parseFloat(btn.dataset.pvTsize) || 11;
+      document.querySelectorAll('[data-pv-tsize]').forEach(b => b.classList.toggle('on', parseFloat(b.dataset.pvTsize) === pranchaTextSize));
+      if (pranchaSelectedMarkupId) {
+        const m = getActiveMarkupsStore()[pranchaSelectedMarkupId];
+        if (m && m.kind === 'text') {
+          m.fontSize = pranchaTextSize;
+          m.updatedAt = new Date().toISOString();
+          persistActiveMarkups();
+          renderPranchaMarkups();
+        }
+      }
+    };
+  });
+  if ($('pvBtnUndo')) $('pvBtnUndo').onclick = undoLastMarkup;
+  if ($('pvBtnClearMk')) $('pvBtnClearMk').onclick = clearAllPranchaMarkups;
+  document.querySelectorAll('[data-pv-mst]').forEach(btn => {
+    btn.onclick = () => {
+      pranchaMarkStatus = btn.dataset.pvMst;
+      document.querySelectorAll('[data-pv-mst]').forEach(b => b.classList.toggle('on', b.dataset.pvMst === pranchaMarkStatus));
+      // Se já houver uma marcação desenhada (tubo/cavalete) selecionada na prancha, aplica o novo status nela!
+      if (pranchaSelectedMarkupId && getActiveMarkupsStore()[pranchaSelectedMarkupId]) {
+        updateMarkupStatus(pranchaSelectedMarkupId, pranchaMarkStatus);
+        return;
+      }
+      // Sempre garante o modo Pintar TAG ativo ao escolher uma cor de pincel na barra superior
+      // (evita ficar em modo navegação e não pintar ao clicar na TAG desejada)
+      if (pranchaTool === 'pan') {
+        setPranchaTool('mark');
+      }
+      const metaKey = pranchaMarkStatus === 'installed-prev' ? 'installed' : pranchaMarkStatus;
+      const meta = STATUS_META[metaKey] || STATUS_META['installed-today'];
+      setStatusMsg(`Pincel: ${meta.icon} ${pranchaMarkStatus === 'installed-prev' ? 'Instalado (Anterior)' : meta.label} · Clique nas TAGs para aplicar.`);
+    };
+  });
+  document.querySelectorAll('[data-pv-thick]').forEach(btn => {
+    btn.onclick = () => {
+      pranchaPipeThickness = parseFloat(btn.dataset.pvThick) || 2.2;
+      document.querySelectorAll('[data-pv-thick]').forEach(b => b.classList.toggle('on', parseFloat(b.dataset.pvThick) === pranchaPipeThickness));
+      setStatusMsg(`Espessura do marca-texto ajustada para ${btn.textContent}.`);
+    };
+  });
+  const refreshEdgeToggles = () => {
+    const leftBtn = $('pvEdgeLeft');
+    const rightBtn = $('pvEdgeRight');
+    const topBtn = $('pvEdgeTop');
+    const sideBtn = $('pvBtnSide');
+    const leftCollapsed = document.body.classList.contains('sidebar-collapsed');
+    if (leftBtn) {
+      leftBtn.textContent = leftCollapsed ? '▶ Menu' : '◀';
+      leftBtn.title = leftCollapsed ? 'Expandir menu lateral esquerdo' : 'Recolher menu lateral esquerdo';
     }
+    if (rightBtn) {
+      rightBtn.textContent = sideCollapsed ? '◀ TAGs' : '▶';
+      rightBtn.title = sideCollapsed ? 'Expandir painel de TAGs' : 'Recolher painel de TAGs';
+    }
+    if (sideBtn) {
+      sideBtn.textContent = sideCollapsed ? '◀ TAGs' : 'Ocultar ▶';
+    }
+    if (topBtn) {
+      topBtn.textContent = barsCollapsed ? '▼ Mostrar barras' : '▲';
+      topBtn.title = barsCollapsed ? 'Mostrar barras de ferramentas e vistas' : 'Recolher barras superiores para limpar visualização';
+    }
+  };
+  const adjustViewportAfterLayout = () => {
+    setTimeout(() => {
+      if (pranchaActiveVistaId === 'geral') fitPranchaToViewport();
+      else scheduleHiResViewportRender();
+    }, 70);
+  };
+  const toggleRightSide = (forceState = null) => {
+    sideCollapsed = typeof forceState === 'boolean' ? forceState : !sideCollapsed;
+    safeLocalSet('obraflow_proj_side_collapsed_v1', String(sideCollapsed));
+    $('pvPranchaLayout')?.classList.toggle('side-collapsed', sideCollapsed);
+    refreshEdgeToggles();
+    adjustViewportAfterLayout();
+  };
+  const toggleLeftSidebar = (forceState = null) => {
+    const next = typeof forceState === 'boolean' ? forceState : !document.body.classList.contains('sidebar-collapsed');
+    document.body.classList.toggle('sidebar-collapsed', next);
+    if (typeof updateAppShellAccess === 'function') updateAppShellAccess();
+    refreshEdgeToggles();
+    adjustViewportAfterLayout();
+  };
+  const toggleTopBars = (forceState = null) => {
+    barsCollapsed = typeof forceState === 'boolean' ? forceState : !barsCollapsed;
+    $('pvShell')?.classList.toggle('bars-collapsed', barsCollapsed);
+    const cleanBtn = $('pvCleanView');
+    if (cleanBtn) cleanBtn.textContent = barsCollapsed ? '👁️ Mostrar barras' : '✨ Limpar tela';
+    refreshEdgeToggles();
+    adjustViewportAfterLayout();
+  };
+  if ($('pvBtnSide')) $('pvBtnSide').onclick = () => toggleRightSide();
+  if ($('pvBtnExportPng')) $('pvBtnExportPng').onclick = () => downloadPaintedPranchaPng();
+  if ($('pvBtnExportPdf')) $('pvBtnExportPdf').onclick = () => downloadPaintedPranchaPdf();
+  if ($('pvBtnExportReport')) $('pvBtnExportReport').onclick = () => openPaintedPranchaReport();
+  if ($('pvEdgeRight')) $('pvEdgeRight').onclick = () => toggleRightSide();
+  if ($('pvEdgeLeft')) $('pvEdgeLeft').onclick = () => toggleLeftSidebar();
+  if ($('pvEdgeTop')) $('pvEdgeTop').onclick = () => toggleTopBars();
+  if ($('pvCleanView')) {
+    $('pvCleanView').onclick = () => {
+      const cleanOn = !barsCollapsed;
+      toggleTopBars(cleanOn);
+      toggleRightSide(cleanOn);
+      if (!isFullscreen && window.innerWidth > 1024) toggleLeftSidebar(cleanOn);
+    };
   }
-
-  async function switchDh(dhId) {
-    if (isCopyMode()) {
-      exitCopyMode({ silent: false, skipReload: true });
-    }
-    activeDhId = dhId;
-    safeLocalSet('obraflow_proj_dh_v1', dhId);
-    activePranchaId = null;
-    activeCadernoId = null;
-    await ensureManifest(dhId);
-    const entry = getActiveDhEntry();
-    // Se o DH só tiver planta 3D (ex: DH 07), muda para 3D automaticamente; se tiver pranchas, abre Pranchas
-    if (activeMode !== '3d' && !getPranchasList().length && entry?.planta3dId) {
-      activeMode = '3d';
-    } else if (activeMode === '3d' && !entry?.planta3dId && getPranchasList().length) {
-      activeMode = 'pranchas';
-    }
-    safeLocalSet('obraflow_proj_mode_v1', activeMode);
-    if ($('pvDhSelect')) $('pvDhSelect').value = dhId;
-    renderShellBody();
-    updateManagePdfsBadge();
-    if (typeof window.spoolWaitChillersIdb === 'function') {
-      window.spoolWaitChillersIdb().then(() => {
-        if (isSheet2dMode()) refreshSpoolVisuals();
-      }).catch(() => { });
-    }
-    if (!markupsLoadedRemote) pullMarkupsRemote();
-    if (!chillerLoadedRemote) pullChillerConfigRemote();
+  refreshEdgeToggles();
+  if ($('pvTagSearch')) {
+    $('pvTagSearch').oninput = e => {
+      pranchaTagSearch = e.target.value;
+      renderPranchaTagsPanel();
+    };
+    $('pvTagSearch').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && pranchaTagSearch.trim()) {
+        focusTagOnPrancha(pranchaTagSearch.trim());
+      }
+    });
   }
-
-  function switchMode(mode) {
-    if (isCopyMode()) {
-      exitCopyMode({ silent: false, skipReload: true });
-    }
-    activeMode = mode;
-    if (barsCollapsed && mode !== 'pranchas' && mode !== 'suportes') {
-      barsCollapsed = false;
-      $('pvShell')?.classList.remove('bars-collapsed');
-      if ($('pvCleanView')) $('pvCleanView').textContent = '✨ Limpar tela';
-    }
-    safeLocalSet('obraflow_proj_mode_v1', mode);
-    renderShellBody();
-    updateManagePdfsBadge();
-    if (typeof window.spoolWaitChillersIdb === 'function') {
-      window.spoolWaitChillersIdb().then(() => {
-        if (isSheet2dMode()) refreshSpoolVisuals();
-      }).catch(() => { });
-    }
-    if (!markupsLoadedRemote) pullMarkupsRemote();
-    if (!chillerLoadedRemote) pullChillerConfigRemote();
-  }
-
-  function refreshSpoolVisuals() {
-    invalidateSpoolLookupIndex();
-    if (isSheet2dMode()) {
-      autoEnsureAllChillerSpools(activeDhId, { silent: false });
-      renderChillerBar();
-      renderCopyBanner();
+  if ($('pvStatusFilter')) {
+    $('pvStatusFilter').onchange = e => {
+      pranchaStatusFilter = e.target.value;
       renderPranchaHotspots();
-      renderChillerGeneralPins();
       renderPranchaMarkups();
       renderPranchaTagsPanel();
-      if (isCurrentPranchaTypical()) {
-        const u = getActiveChillerUnit();
-        const st = u ? computeChillerUnitStats(u.id, activeDhId) : null;
-        if (u && st) {
-          setStatusMsg(`❄️ ${u.label} (${u.id}) · 🟢 ${st.installed}/${st.total} instalados (${st.pct}%) · 🟡 ${st.received}/${st.total} recebidos (${st.receivedPct}%) · Pinte TAGs e tubos individualmente para este Chiller.`);
-        }
+    };
+  }
+  if ($('pvKindFilter')) {
+    $('pvKindFilter').onchange = e => {
+      pranchaKindFilter = e.target.value;
+      renderPranchaHotspots();
+      renderPranchaMarkups();
+      renderPranchaTagsPanel();
+      // Ao filtrar Retos ou Derivações em Tubos, lê o BOM de todos os Cadernos de Fabricação vinculados à prancha (com cache local!)
+      ensurePranchaCadernosScanned();
+    };
+  }
+  if ($('pvBtnImportAll')) {
+    $('pvBtnImportAll').onclick = importAllPranchaTagsToSpools;
+  }
+  if ($('pvBtnExportStatus')) {
+    $('pvBtnExportStatus').onclick = exportPranchaStatusExcel;
+  }
+}
+
+function bindCadernoEvents() {
+  if ($('pvCadSelect')) {
+    $('pvCadSelect').onchange = e => loadCaderno(e.target.value);
+  }
+  if ($('pvBtnRenameCad')) {
+    $('pvBtnRenameCad').onclick = () => renameProjectDoc(activeCadernoId);
+  }
+  if ($('pvBtnPrintCadPage')) {
+    $('pvBtnPrintCadPage').onclick = () => printCadernoCurrentPage();
+  }
+  if ($('pvBtnPrintCadAll')) {
+    $('pvBtnPrintCadAll').onclick = () => printProjectDocPdf(activeCadernoId);
+  }
+  if ($('pvBtnDownloadCad')) {
+    $('pvBtnDownloadCad').onclick = () => downloadProjectDocPdf(activeCadernoId);
+  }
+  if ($('pvBtnAppendCad')) {
+    $('pvBtnAppendCad').onclick = () => $('pvAppendCadInput')?.click();
+  }
+  if ($('pvAppendCadInput')) {
+    $('pvAppendCadInput').onchange = e => {
+      if (e.target.files?.length && activeCadernoId) {
+        appendPdfsToCaderno(activeCadernoId, e.target.files);
       }
-      if (pranchaSelectedTag) {
-        const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
-        showTagInspectorCard(pranchaSelectedTag, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
-      }
-    } else if (isCadernoMode()) {
+      e.target.value = '';
+    };
+  }
+  if ($('pvBtnDelCad')) {
+    $('pvBtnDelCad').onclick = () => deleteCustomDoc(activeCadernoId);
+  }
+  if ($('pvCadImportSup')) {
+    $('pvCadImportSup').onclick = importAllCadernoSupports;
+  }
+  if ($('pvCadImportSpools')) {
+    $('pvCadImportSpools').onclick = async () => {
       const cad = getCadernosList().find(c => c.id === activeCadernoId);
-      if (cad) renderCadernoPageTagsBar(cad);
-    } else if (activeMode === '3d' && window.Planta3D && typeof window.Planta3D.refreshFromSpools === 'function') {
-      window.Planta3D.refreshFromSpools();
-    }
+      if (!cad) return;
+      const res = await importSpoolsFromDocs([cad], msg => setStatusMsg(msg));
+      if (res && (res.added > 0 || res.updated > 0)) {
+        const keptMsg = res.preserved > 0 ? ` (${res.preserved} já cadastrados mantiveram o status)` : '';
+        setStatusMsg(`✅ ${res.added} spool(s) cadastrado(s) do caderno ${cad.code}${keptMsg}!`);
+        if (typeof toast === 'function') toast(`✅ ${res.added} spool(s) cadastrado(s) do caderno${keptMsg}!`);
+      } else if (res && res.preserved > 0) {
+        setStatusMsg(`✅ Caderno lido: todos os ${res.preserved} spools já estavam cadastrados.`);
+        if (typeof toast === 'function') toast(`Todos os ${res.preserved} spools deste caderno já estão cadastrados.`);
+      } else if (typeof toast === 'function') {
+        toast('Nenhum spool encontrado neste caderno.', true);
+      }
+    };
   }
+  if ($('pvCadPrev')) {
+    $('pvCadPrev').onclick = () => {
+      if (cadernoPageNum > 1) {
+        cadernoPageNum--;
+        renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
+      }
+    };
+  }
+  if ($('pvCadNext')) {
+    $('pvCadNext').onclick = () => {
+      if (cadernoPageNum < cadernoNumPages) {
+        cadernoPageNum++;
+        renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
+      }
+    };
+  }
+  if ($('pvCadZIn')) {
+    $('pvCadZIn').onclick = () => {
+      cadernoZoom = Math.min(5.0, +(cadernoZoom * 1.28).toFixed(2));
+      renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
+    };
+  }
+  if ($('pvCadZOut')) {
+    $('pvCadZOut').onclick = () => {
+      cadernoZoom = Math.max(0.5, +(cadernoZoom / 1.28).toFixed(2));
+      renderCadernoPage(getCadernosList().find(c => c.id === activeCadernoId));
+    };
+  }
+  const doSearch = async () => {
+    const val = String($('pvCadTagInput')?.value || '').trim();
+    if (!val || !cadernoPdfDoc) return;
+    const cad = getCadernosList().find(c => c.id === activeCadernoId);
+    if (!cad) return;
+    const pg = await findTagPageInCaderno(cad, cadernoPdfDoc, val);
+    setBusy('');
+    if (pg) {
+      cadernoPageNum = pg;
+      await renderCadernoPage(cad);
+      if (typeof toast === 'function') toast(`TAG ${val} encontrada na página ${pg}!`);
+    } else {
+      // Tenta achar em outro caderno do mesmo DH
+      const otherCad = findCadernoForTag(val);
+      if (otherCad && otherCad.id !== cad.id) {
+        await loadCaderno(otherCad.id, val);
+      } else if (typeof toast === 'function') {
+        toast(`TAG ${val} não encontrada neste caderno.`, true);
+      }
+    }
+  };
+  if ($('pvCadTagGo')) $('pvCadTagGo').onclick = doSearch;
+  if ($('pvCadTagInput')) {
+    $('pvCadTagInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); doSearch(); }
+    });
+  }
+}
 
-  /* ================= API Pública ================= */
-  function unmount() {
-    isFullscreen = false;
+async function switchDh(dhId) {
+  if (isCopyMode()) {
+    exitCopyMode({ silent: false, skipReload: true });
+  }
+  activeDhId = dhId;
+  safeLocalSet('obraflow_proj_dh_v1', dhId);
+  activePranchaId = null;
+  activeCadernoId = null;
+  await ensureManifest(dhId);
+  const entry = getActiveDhEntry();
+  // Se o DH só tiver planta 3D (ex: DH 07), muda para 3D automaticamente; se tiver pranchas, abre Pranchas
+  if (activeMode !== '3d' && !getPranchasList().length && entry?.planta3dId) {
+    activeMode = '3d';
+  } else if (activeMode === '3d' && !entry?.planta3dId && getPranchasList().length) {
+    activeMode = 'pranchas';
+  }
+  safeLocalSet('obraflow_proj_mode_v1', activeMode);
+  if ($('pvDhSelect')) $('pvDhSelect').value = dhId;
+  renderShellBody();
+  updateManagePdfsBadge();
+  if (typeof window.spoolWaitChillersIdb === 'function') {
+    window.spoolWaitChillersIdb().then(() => {
+      if (isSheet2dMode()) refreshSpoolVisuals();
+    }).catch(() => { });
+  }
+  if (!markupsLoadedRemote) pullMarkupsRemote();
+  if (!chillerLoadedRemote) pullChillerConfigRemote();
+}
+
+function switchMode(mode) {
+  if (isCopyMode()) {
+    exitCopyMode({ silent: false, skipReload: true });
+  }
+  activeMode = mode;
+  if (barsCollapsed && mode !== 'pranchas' && mode !== 'suportes') {
     barsCollapsed = false;
-    document.body.classList.remove('p3d-no-scroll');
-    if (keyHandler) { window.removeEventListener('keydown', keyHandler); keyHandler = null; }
-    if (window.Planta3D && typeof window.Planta3D.unmount === 'function') {
-      window.Planta3D.unmount();
+    $('pvShell')?.classList.remove('bars-collapsed');
+    if ($('pvCleanView')) $('pvCleanView').textContent = '✨ Limpar tela';
+  }
+  safeLocalSet('obraflow_proj_mode_v1', mode);
+  renderShellBody();
+  updateManagePdfsBadge();
+  if (typeof window.spoolWaitChillersIdb === 'function') {
+    window.spoolWaitChillersIdb().then(() => {
+      if (isSheet2dMode()) refreshSpoolVisuals();
+    }).catch(() => { });
+  }
+  if (!markupsLoadedRemote) pullMarkupsRemote();
+  if (!chillerLoadedRemote) pullChillerConfigRemote();
+}
+
+function refreshSpoolVisuals() {
+  invalidateSpoolLookupIndex();
+  if (isSheet2dMode()) {
+    autoEnsureAllChillerSpools(activeDhId, { silent: false });
+    renderChillerBar();
+    renderCopyBanner();
+    renderPranchaHotspots();
+    renderChillerGeneralPins();
+    renderPranchaMarkups();
+    renderPranchaTagsPanel();
+    if (isCurrentPranchaTypical()) {
+      const u = getActiveChillerUnit();
+      const st = u ? computeChillerUnitStats(u.id, activeDhId) : null;
+      if (u && st) {
+        setStatusMsg(`❄️ ${u.label} (${u.id}) · 🟢 ${st.installed}/${st.total} instalados (${st.pct}%) · 🟡 ${st.received}/${st.total} recebidos (${st.receivedPct}%) · Pinte TAGs e tubos individualmente para este Chiller.`);
+      }
     }
-    rootContainer = null;
+    if (pranchaSelectedTag) {
+      const curPrancha = getActiveSheetList().find(p => p.id === activePranchaId);
+      showTagInspectorCard(pranchaSelectedTag, curPrancha ? `${curPrancha.pavimento} · ${curPrancha.area}` : '');
+    }
+  } else if (isCadernoMode()) {
+    const cad = getCadernosList().find(c => c.id === activeCadernoId);
+    if (cad) renderCadernoPageTagsBar(cad);
+  } else if (activeMode === '3d' && window.Planta3D && typeof window.Planta3D.refreshFromSpools === 'function') {
+    window.Planta3D.refreshFromSpools();
+  }
+}
+
+/* ================= API Pública ================= */
+function unmount() {
+  isFullscreen = false;
+  barsCollapsed = false;
+  document.body.classList.remove('p3d-no-scroll');
+  if (keyHandler) { window.removeEventListener('keydown', keyHandler); keyHandler = null; }
+  if (window.Planta3D && typeof window.Planta3D.unmount === 'function') {
+    window.Planta3D.unmount();
+  }
+  rootContainer = null;
+}
+
+async function mount(containerEl) {
+  if (!containerEl) return;
+  unmount();
+  rootContainer = containerEl;
+
+  await ensureCatalog();
+  await loadCustomDocsFromIdb();
+  await pullCustomDocsRemote({ silent: true }).catch(() => { });
+  await ensureManifest(activeDhId);
+  // Envia em segundo plano qualquer PDF salvo localmente no navegador para a nuvem (Supabase)
+  if (navigator.onLine !== false) {
+    syncCustomDocsWithCloud({ silent: true }).catch(() => { });
   }
 
-  async function mount(containerEl) {
-    if (!containerEl) return;
-    unmount();
-    rootContainer = containerEl;
-
-    await ensureCatalog();
-    await loadCustomDocsFromIdb();
-    await pullCustomDocsRemote({ silent: true }).catch(() => { });
-    await ensureManifest(activeDhId);
-    // Envia em segundo plano qualquer PDF salvo localmente no navegador para a nuvem (Supabase)
-    if (navigator.onLine !== false) {
-      syncCustomDocsWithCloud({ silent: true }).catch(() => { });
-    }
-
-    const dhs = catalog?.dhs || [];
-    containerEl.innerHTML = `
+  const dhs = catalog?.dhs || [];
+  containerEl.innerHTML = `
       <div id="pvShell" class="pv-shell">
         <div class="pv-topbar">
           <div class="pv-top-left">
@@ -13233,170 +14195,170 @@
       </div>
     `;
 
-    $('pvDhSelect').onchange = e => switchDh(e.target.value);
-    containerEl.querySelectorAll('[data-pv-mode]').forEach(btn => {
-      btn.onclick = () => switchMode(btn.dataset.pvMode);
-    });
-    if ($('pvOfflineCacheBtn')) {
-      $('pvOfflineCacheBtn').onclick = () => precacheAllProjectsOffline({ silent: false });
-    }
-    if ($('pvManagePdfs')) $('pvManagePdfs').onclick = openManagePdfsModal;
-    $('pvUploadPdf').onclick = () => $('pvPdfInput')?.click();
-    $('pvPdfInput').onchange = e => {
-      if (e.target.files?.length) handleCustomPdfUpload(e.target.files);
-      e.target.value = '';
-    };
-    $('pvFullscreen').onclick = () => {
-      isFullscreen = !isFullscreen;
-      $('pvShell')?.classList.toggle('is-fullscreen', isFullscreen);
-      document.body.classList.toggle('p3d-no-scroll', isFullscreen);
-      $('pvFullscreen').textContent = isFullscreen ? '✕ Sair tela cheia' : '⛶ Tela cheia';
-      if (isSheet2dMode()) {
-        setTimeout(() => {
-          if (pranchaActiveVistaId === 'geral') fitPranchaToViewport();
-          else scheduleHiResViewportRender();
-        }, 60);
-      }
-    };
-    if ($('pvCleanView')) {
-      $('pvCleanView').onclick = () => {
-        if (!isSheet2dMode()) {
-          const next = !document.body.classList.contains('sidebar-collapsed');
-          document.body.classList.toggle('sidebar-collapsed', next);
-          if (typeof updateAppShellAccess === 'function') updateAppShellAccess();
-          return;
-        }
-        $('pvEdgeTop')?.click();
-      };
-    }
-
-    keyHandler = e => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && isSheet2dMode()) {
-        if (e.target && e.target.matches && e.target.matches('input,textarea')) return;
-        e.preventDefault();
-        undoLastMarkup();
-        return;
-      }
-      if (draftShape && draftShape.kind === 'pipe' && isSheet2dMode()) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          const pts = draftShape.points.slice();
-          draftShape = null;
-          if (pts.length >= 2) commitDraftPipe(pts);
-          else renderPranchaMarkups();
-          return;
-        }
-        if (e.key === 'Backspace' && draftShape.points.length > 1) {
-          e.preventDefault();
-          draftShape.points.pop();
-          renderPranchaMarkups();
-          return;
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          draftShape = null;
-          renderPranchaMarkups();
-          setStatusMsg('Traçado de tubo cancelado.');
-          return;
-        }
-      }
-      if (e.key === 'Escape' && barsCollapsed) {
-        barsCollapsed = false;
-        $('pvShell')?.classList.remove('bars-collapsed');
-        if ($('pvCleanView')) $('pvCleanView').textContent = '✨ Limpar tela';
-        if ($('pvEdgeTop')) $('pvEdgeTop').textContent = '▲';
-        if (isSheet2dMode()) setTimeout(() => { if (pranchaActiveVistaId === 'geral') fitPranchaToViewport(); else scheduleHiResViewportRender(); }, 70);
-        return;
-      }
-      if (e.key === 'Escape' && isFullscreen) {
-        isFullscreen = false;
-        $('pvShell')?.classList.remove('is-fullscreen');
-        document.body.classList.remove('p3d-no-scroll');
-        if ($('pvFullscreen')) $('pvFullscreen').textContent = '⛶ Tela cheia';
-      }
-    };
-    window.addEventListener('keydown', keyHandler);
-
-    renderShellBody();
-    updateManagePdfsBadge();
-    if (typeof window.spoolWaitChillersIdb === 'function') {
-      window.spoolWaitChillersIdb().then(() => {
-        if (isSheet2dMode()) refreshSpoolVisuals();
-      }).catch(() => { });
-    }
-    refreshOfflineCacheStatus().then(st => {
-      if (navigator.onLine !== false && !offlineCacheState.startedAuto && st.cached < st.total) {
-        offlineCacheState.startedAuto = true;
-        // Baixa silenciosamente em segundo plano para que o usuário tenha tudo pronto offline
-        setTimeout(() => precacheAllProjectsOffline({ silent: true }), 1500);
-      }
-    }).catch(() => { });
-    if (hasPendingMarkupsSync() && navigator.onLine !== false) syncMarkupsNow();
-    else if (navigator.onLine !== false) pullMarkupsRemote();
-    if (hasPendingChillerSync() && navigator.onLine !== false) syncChillerConfigNow();
-    else if (!chillerLoadedRemote) pullChillerConfigRemote();
+  $('pvDhSelect').onchange = e => switchDh(e.target.value);
+  containerEl.querySelectorAll('[data-pv-mode]').forEach(btn => {
+    btn.onclick = () => switchMode(btn.dataset.pvMode);
+  });
+  if ($('pvOfflineCacheBtn')) {
+    $('pvOfflineCacheBtn').onclick = () => precacheAllProjectsOffline({ silent: false });
   }
-
-  window.ProjetosVistas = {
-    mount,
-    unmount,
-    refreshSpools: refreshSpoolVisuals,
-    setMode: switchMode,
-    syncMarkups: syncMarkupsNow,
-    getPendingSyncCount: () => (hasPendingMarkupsSync() ? 1 : 0) + (hasPendingChillerSync() ? 1 : 0),
-    precacheAllProjectsOffline,
-    importAllProjectSupports,
-    reconcileProjectSupports,
-    importAllProjectSpools,
-    importSpoolsFromDocs,
-    downloadPaintedPranchaPng,
-    downloadPaintedPranchaPdf,
-    openPaintedPranchaReport,
-    exportPranchaTableExcel,
-    openCopyModeModal,
-    openSupportTypeModal,
-    closeSupportTypeModal,
-    printCadernoCurrentPage,
-    printCadernoPageByDoc,
-    downloadCadernoPagePdf,
-    printProjectDocPdf,
-    async openSupportInCaderno(tag, dhCode = '') {
-      if (typeof spoolSelectControlView === 'function' && (!rootContainer || !document.getElementById('pvShell'))) {
-        spoolSelectControlView('planta3d');
-        await new Promise(resolve => setTimeout(resolve, 120));
-      }
-      await ensureCatalog();
-      const dhs = catalog?.dhs || [];
-      if (dhCode) {
-        const match = dhs.find(d => d.dhCode === dhCode);
-        if (match) activeDhId = match.id;
-      }
-      if (activeDhId) await ensureManifest(activeDhId);
-      if (!customDocs.length) {
-        try { await loadCustomDocsFromIdb(); } catch (_) { }
-        try { await pullCustomDocsRemote({ silent: true }); } catch (_) { }
-      }
-      activeMode = 'cadernos-suporte';
-      await openCadernoAtTag(null, tag);
-    },
-    isMounted: () => !!rootContainer && !!document.getElementById('pvShell'),
-    openTag(dhCode, tag) {
-      const dhs = catalog?.dhs || [];
-      const match = dhs.find(d => d.dhCode === dhCode);
-      if (match) activeDhId = match.id;
-      activeMode = 'pranchas';
-      const chUnit = parseChillerUnitFromTag(tag);
-      if (chUnit) {
-        activeChillerUnitId = chUnit;
-        safeLocalSet(CHILLER_ACTIVE_UNIT_KEY, chUnit);
-        const cfg = getChillerConfig(activeDhId);
-        if (cfg && cfg.typicalPranchaId) {
-          loadPrancha(cfg.typicalPranchaId, stripTagInstanceSuffix(tag));
-          return;
-        }
-      }
-      const pr = findPranchaForTag(tag);
-      if (pr) loadPrancha(pr.id, tag);
+  if ($('pvManagePdfs')) $('pvManagePdfs').onclick = openManagePdfsModal;
+  $('pvUploadPdf').onclick = () => $('pvPdfInput')?.click();
+  $('pvPdfInput').onchange = e => {
+    if (e.target.files?.length) handleCustomPdfUpload(e.target.files);
+    e.target.value = '';
+  };
+  $('pvFullscreen').onclick = () => {
+    isFullscreen = !isFullscreen;
+    $('pvShell')?.classList.toggle('is-fullscreen', isFullscreen);
+    document.body.classList.toggle('p3d-no-scroll', isFullscreen);
+    $('pvFullscreen').textContent = isFullscreen ? '✕ Sair tela cheia' : '⛶ Tela cheia';
+    if (isSheet2dMode()) {
+      setTimeout(() => {
+        if (pranchaActiveVistaId === 'geral') fitPranchaToViewport();
+        else scheduleHiResViewportRender();
+      }, 60);
     }
   };
-})();
+  if ($('pvCleanView')) {
+    $('pvCleanView').onclick = () => {
+      if (!isSheet2dMode()) {
+        const next = !document.body.classList.contains('sidebar-collapsed');
+        document.body.classList.toggle('sidebar-collapsed', next);
+        if (typeof updateAppShellAccess === 'function') updateAppShellAccess();
+        return;
+      }
+      $('pvEdgeTop')?.click();
+    };
+  }
+
+  keyHandler = e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && isSheet2dMode()) {
+      if (e.target && e.target.matches && e.target.matches('input,textarea')) return;
+      e.preventDefault();
+      undoLastMarkup();
+      return;
+    }
+    if (draftShape && draftShape.kind === 'pipe' && isSheet2dMode()) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const pts = draftShape.points.slice();
+        draftShape = null;
+        if (pts.length >= 2) commitDraftPipe(pts);
+        else renderPranchaMarkups();
+        return;
+      }
+      if (e.key === 'Backspace' && draftShape.points.length > 1) {
+        e.preventDefault();
+        draftShape.points.pop();
+        renderPranchaMarkups();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        draftShape = null;
+        renderPranchaMarkups();
+        setStatusMsg('Traçado de tubo cancelado.');
+        return;
+      }
+    }
+    if (e.key === 'Escape' && barsCollapsed) {
+      barsCollapsed = false;
+      $('pvShell')?.classList.remove('bars-collapsed');
+      if ($('pvCleanView')) $('pvCleanView').textContent = '✨ Limpar tela';
+      if ($('pvEdgeTop')) $('pvEdgeTop').textContent = '▲';
+      if (isSheet2dMode()) setTimeout(() => { if (pranchaActiveVistaId === 'geral') fitPranchaToViewport(); else scheduleHiResViewportRender(); }, 70);
+      return;
+    }
+    if (e.key === 'Escape' && isFullscreen) {
+      isFullscreen = false;
+      $('pvShell')?.classList.remove('is-fullscreen');
+      document.body.classList.remove('p3d-no-scroll');
+      if ($('pvFullscreen')) $('pvFullscreen').textContent = '⛶ Tela cheia';
+    }
+  };
+  window.addEventListener('keydown', keyHandler);
+
+  renderShellBody();
+  updateManagePdfsBadge();
+  if (typeof window.spoolWaitChillersIdb === 'function') {
+    window.spoolWaitChillersIdb().then(() => {
+      if (isSheet2dMode()) refreshSpoolVisuals();
+    }).catch(() => { });
+  }
+  refreshOfflineCacheStatus().then(st => {
+    if (navigator.onLine !== false && !offlineCacheState.startedAuto && st.cached < st.total) {
+      offlineCacheState.startedAuto = true;
+      // Baixa silenciosamente em segundo plano para que o usuário tenha tudo pronto offline
+      setTimeout(() => precacheAllProjectsOffline({ silent: true }), 1500);
+    }
+  }).catch(() => { });
+  if (hasPendingMarkupsSync() && navigator.onLine !== false) syncMarkupsNow();
+  else if (navigator.onLine !== false) pullMarkupsRemote();
+  if (hasPendingChillerSync() && navigator.onLine !== false) syncChillerConfigNow();
+  else if (!chillerLoadedRemote) pullChillerConfigRemote();
+}
+
+window.ProjetosVistas = {
+  mount,
+  unmount,
+  refreshSpools: refreshSpoolVisuals,
+  setMode: switchMode,
+  syncMarkups: syncMarkupsNow,
+  getPendingSyncCount: () => (hasPendingMarkupsSync() ? 1 : 0) + (hasPendingChillerSync() ? 1 : 0),
+  precacheAllProjectsOffline,
+  importAllProjectSupports,
+  reconcileProjectSupports,
+  importAllProjectSpools,
+  importSpoolsFromDocs,
+  downloadPaintedPranchaPng,
+  downloadPaintedPranchaPdf,
+  openPaintedPranchaReport,
+  exportPranchaTableExcel,
+  openCopyModeModal,
+  openSupportTypeModal,
+  closeSupportTypeModal,
+  printCadernoCurrentPage,
+  printCadernoPageByDoc,
+  downloadCadernoPagePdf,
+  printProjectDocPdf,
+  async openSupportInCaderno(tag, dhCode = '') {
+    if (typeof spoolSelectControlView === 'function' && (!rootContainer || !document.getElementById('pvShell'))) {
+      spoolSelectControlView('planta3d');
+      await new Promise(resolve => setTimeout(resolve, 120));
+    }
+    await ensureCatalog();
+    const dhs = catalog?.dhs || [];
+    if (dhCode) {
+      const match = dhs.find(d => d.dhCode === dhCode);
+      if (match) activeDhId = match.id;
+    }
+    if (activeDhId) await ensureManifest(activeDhId);
+    if (!customDocs.length) {
+      try { await loadCustomDocsFromIdb(); } catch (_) { }
+      try { await pullCustomDocsRemote({ silent: true }); } catch (_) { }
+    }
+    activeMode = 'cadernos-suporte';
+    await openCadernoAtTag(null, tag);
+  },
+  isMounted: () => !!rootContainer && !!document.getElementById('pvShell'),
+  openTag(dhCode, tag) {
+    const dhs = catalog?.dhs || [];
+    const match = dhs.find(d => d.dhCode === dhCode);
+    if (match) activeDhId = match.id;
+    activeMode = 'pranchas';
+    const chUnit = parseChillerUnitFromTag(tag);
+    if (chUnit) {
+      activeChillerUnitId = chUnit;
+      safeLocalSet(CHILLER_ACTIVE_UNIT_KEY, chUnit);
+      const cfg = getChillerConfig(activeDhId);
+      if (cfg && cfg.typicalPranchaId) {
+        loadPrancha(cfg.typicalPranchaId, stripTagInstanceSuffix(tag));
+        return;
+      }
+    }
+    const pr = findPranchaForTag(tag);
+    if (pr) loadPrancha(pr.id, tag);
+  }
+};
+}) ();

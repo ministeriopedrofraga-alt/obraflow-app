@@ -49,6 +49,8 @@ let checkinCurveShift = '';
 let checkinCurveCompany = '';
 let checkinCurveWeekday = '';
 let checkinCurveMetric = 'tasks';
+let checkinPdfDailyChartWindow = 'week';
+let checkinPdfHideSettledCarryover = false;
 let checkinCurveDeviationOnly = false;
 let checkinCurveBreakdownMode = 'task';
 let checkinCurvePendingOnly = false;
@@ -771,26 +773,22 @@ function checkinMarkCarryoverDismissedInSources(report, activity) {
     ...(sourceId ? [sourceId] : [])
   ].filter(Boolean));
   const targetGroupKey = checkinCarryoverGroupKey(report, activity);
-  const lookbackStart = checkinCarryoverLookbackStart(report.workDate);
-  const candidateDates = new Set([
-    ...(Array.isArray(activity.carryoverSourceDates) ? activity.carryoverSourceDates : []),
-    activity.carryoverFromDate || '',
-    activity.carryoverOriginDate || ''
-  ].filter(Boolean));
+  const targetRecKey = checkinActivityRecurrenceKey(report.dh, activity);
 
   const updatedReports = [];
   checkinReports
     .filter(src =>
       src.dh === report.dh
-      && src.engineer === report.engineer
       && src.workDate < report.workDate
-      && (src.workDate >= lookbackStart || candidateDates.has(src.workDate))
     )
     .forEach(srcReport => {
       const clonedSrc = structuredClone(srcReport);
       let anyDismissed = false;
       (clonedSrc.activities || []).forEach(item => {
-        if (sourceIds.has(item.id) || (targetGroupKey && checkinCarryoverGroupKey(clonedSrc, item) === targetGroupKey)) {
+        const matchesId = sourceIds.has(item.id);
+        const matchesGroup = Boolean(targetGroupKey && checkinCarryoverGroupKey(clonedSrc, item) === targetGroupKey);
+        const matchesRec = Boolean(targetRecKey && checkinActivityRecurrenceKey(clonedSrc.dh, item) === targetRecKey);
+        if (matchesId || matchesGroup || matchesRec) {
           if (!item.carryoverDismissed) {
             item.carryoverDismissed = true;
             anyDismissed = true;
@@ -900,7 +898,7 @@ async function checkinSyncCarryoverFromPreviousDay(targetDate, { persist = true,
         });
         const includeUnstarted = forceIncludeUnstarted || workDate < today;
 
-        if (allConcluded && dayExecuted === 0 && dayBasePlanned > 0) {
+        if (allConcluded) {
           runningBalance = 0;
         } else if (includeUnstarted || hasProgressOrCheckout) {
           runningBalance = Math.round((runningBalance + dayBasePlanned - dayExecuted) * 100) / 100;
@@ -1736,11 +1734,104 @@ function checkinEngineers() {
   return checkinUniqueOptions([...activeUsers, signedIn]);
 }
 
+function checkinBuildCanonicalEngineerPool(reports = checkinReports) {
+  const canonicalPool = [];
+  const addCandidate = (raw) => {
+    const clean = String(raw || '').trim();
+    if (!clean || checkinIsGenericEngineerName(clean)) return;
+    const resolved = checkinMatchCanonicalEngineer(clean, canonicalPool);
+    if (!canonicalPool.some(item => checkinNormalizeHeader(item) === checkinNormalizeHeader(resolved))) {
+      canonicalPool.push(resolved);
+    }
+  };
+
+  checkinEngineers().forEach(addCandidate);
+
+  const reportNames = (Array.isArray(reports) ? reports : [])
+    .flatMap(r => [r?.engineer, r?.hcEngineer])
+    .map(v => String(v || '').trim())
+    .filter(v => v && !checkinIsGenericEngineerName(v))
+    .sort((a, b) => {
+      const capsDiff = Number(checkinIsAllCapsName(a)) - Number(checkinIsAllCapsName(b));
+      if (capsDiff !== 0) return capsDiff;
+      return checkinEngineerTokens(a).length - checkinEngineerTokens(b).length;
+    });
+  reportNames.forEach(addCandidate);
+  return canonicalPool;
+}
+
+function checkinResolveCanonicalEngineer(rawName, reports = checkinReports) {
+  const clean = String(rawName || '').trim();
+  if (!clean || checkinIsGenericEngineerName(clean)) return clean;
+  const pool = checkinBuildCanonicalEngineerPool(reports);
+  return checkinMatchCanonicalEngineer(clean, pool);
+}
+
+function checkinEngineerMatchesFilter(reportEngineer, filterValue) {
+  const filterClean = String(filterValue || '').trim();
+  if (!filterClean) return true;
+  const repClean = String(reportEngineer || '').trim();
+  if (!repClean) return false;
+  if (repClean === filterClean) return true;
+  const repNorm = checkinNormalizeHeader(repClean);
+  const filterNorm = checkinNormalizeHeader(filterClean);
+  if (repNorm && repNorm === filterNorm) return true;
+  if (checkinIsGenericEngineerName(repClean) || checkinIsGenericEngineerName(filterClean)) return false;
+  const repTokens = checkinEngineerTokens(repClean);
+  const filterTokens = checkinEngineerTokens(filterClean);
+  if (repTokens.length >= 2 && filterTokens.length >= 2 && repTokens[0] === filterTokens[0]) {
+    const shorter = repTokens.length <= filterTokens.length ? repTokens : filterTokens;
+    const longerSet = new Set(repTokens.length <= filterTokens.length ? filterTokens : repTokens);
+    if (shorter.every(t => longerSet.has(t))) return true;
+  }
+  return false;
+}
+
+function checkinFindReportForScope(workDate, dh, engineer) {
+  const canonical = checkinResolveCanonicalEngineer(engineer);
+  const exactId = checkinReportId(workDate, dh, canonical);
+  const byId = checkinGetReport(exactId);
+  if (byId) return byId;
+  const rawId = checkinReportId(workDate, dh, engineer);
+  if (rawId !== exactId) {
+    const byRawId = checkinGetReport(rawId);
+    if (byRawId) return byRawId;
+  }
+  return checkinReports.find(report =>
+    report.workDate === workDate
+    && report.dh === dh
+    && checkinEngineerMatchesFilter(report.engineer, canonical)
+  ) || null;
+}
+
+function checkinEnsureActivityVisibleInDailyFilters(report, activity) {
+  if (!report) return;
+  const reportEngineer = String(report.engineer || '').trim();
+  if (checkinEngineerFilter) {
+    checkinEngineerFilter = reportEngineer;
+  }
+  if (checkinDhFilter && checkinDhFilter !== report.dh) {
+    checkinDhFilter = '';
+  }
+  if (activity) {
+    if (checkinDisciplineFilter && checkinGetActivityDiscipline(report, activity) !== checkinDisciplineFilter) {
+      checkinDisciplineFilter = '';
+    }
+    if (checkinShiftFilter && checkinGetActivityShift(report, activity) !== checkinShiftFilter) {
+      checkinShiftFilter = '';
+    }
+    if (checkinAreaFilter && checkinExtractAreaLabel(report, activity) !== checkinAreaFilter) {
+      checkinAreaFilter = '';
+    }
+    if (checkinCompanyFilter && !(report.contractor === checkinCompanyFilter || activity.contractor === checkinCompanyFilter)) {
+      checkinCompanyFilter = '';
+    }
+  }
+}
+
 function checkinAvailableEngineers() {
-  return checkinUniqueOptions([
-    ...checkinEngineers(),
-    ...(Array.isArray(checkinReports) ? checkinReports.map(report => report.engineer) : [])
-  ]);
+  const pool = checkinBuildCanonicalEngineerPool(checkinReports);
+  return checkinUniqueOptions(pool);
 }
 
 function checkinEngineerTokens(name) {
@@ -2029,7 +2120,7 @@ function checkinComputeDailyView() {
     })
     .filter(Boolean)
     .filter(report =>
-      (!checkinEngineerFilter || report.engineer === checkinEngineerFilter)
+      checkinEngineerMatchesFilter(report.engineer, checkinEngineerFilter)
       && (!checkinDhFilter || report.dh === checkinDhFilter)
       && (!checkinCompanyFilter || (report.contractor === checkinCompanyFilter || (report.activities || []).some(a => a.contractor === checkinCompanyFilter)))
     );
@@ -2046,7 +2137,7 @@ function checkinComputeDailyView() {
   const weekUniqueKeys = new Set();
   checkinReports
     .filter(r => r.workDate >= weekStart && r.workDate <= weekEnd)
-    .filter(r => (!checkinEngineerFilter || r.engineer === checkinEngineerFilter) && (!checkinDhFilter || r.dh === checkinDhFilter))
+    .filter(r => checkinEngineerMatchesFilter(r.engineer, checkinEngineerFilter) && (!checkinDhFilter || r.dh === checkinDhFilter))
     .forEach(r => {
       (r.activities || []).forEach(a => {
         if (checkinDisciplineFilter && checkinGetActivityDiscipline(r, a) !== checkinDisciplineFilter) return;
@@ -2084,7 +2175,7 @@ async function renderCheckIn() {
     app.innerHTML = '<div class="checkin-loading">Carregando planejamento diário…</div>';
   }
   await checkinLoadReports();
-  if (checkinActiveTab === 'diario') {
+  if (checkinActiveTab === 'diario' || checkinActiveTab === 'mapa') {
     await checkinSyncCarryoverFromPreviousDay(checkinSelectedDate, { persist: true });
   }
 
@@ -2092,6 +2183,20 @@ async function renderCheckIn() {
   const dataHalls = CHECKIN_DATA_HALLS;
   const areas = checkinAllAreas();
   const disciplines = checkinAllDisciplines();
+  const availableCompanies = checkinCompanies();
+  if (checkinEngineerFilter && !engineers.includes(checkinEngineerFilter)) {
+    const matchedEngineer = engineers.find(eng => checkinEngineerMatchesFilter(eng, checkinEngineerFilter));
+    checkinEngineerFilter = matchedEngineer || '';
+  }
+  if (checkinAreaFilter && !areas.includes(checkinAreaFilter)) {
+    checkinAreaFilter = '';
+  }
+  if (checkinDisciplineFilter && !disciplines.includes(checkinDisciplineFilter)) {
+    checkinDisciplineFilter = '';
+  }
+  if (checkinCompanyFilter && !availableCompanies.includes(checkinCompanyFilter)) {
+    checkinCompanyFilter = '';
+  }
   const { visibleReports, companies, totalPlanned, totalExecuted, totalRemaining, openReports, recurrenceIndex, weekSummary } = checkinComputeDailyView();
   const canManagePlanning = checkinCanManagePlanning();
 
@@ -2099,11 +2204,13 @@ async function renderCheckIn() {
     ${pageHeader('Check-in e Check-out Diário', 'Planeje as frentes por engenheiro e acompanhe o executado, desvios e Curva S.', 'PRODUÇÃO DE CAMPO', `<button class="button button-dark" onclick="checkinOpenReportPDF()">${icon('print')} Relatório PDF + Curva S</button><button class="button button-outline" onclick="checkinDownloadTemplate()">${icon('download')} Modelo semanal</button>${canManagePlanning ? `<button class="button button-green" onclick="checkinOpenImport()">${icon('upload')} Importar semana</button>` : ''}`)}
     <nav class="checkin-tabs" aria-label="Seções de check-in">
       <button class="${checkinActiveTab === 'diario' ? 'active' : ''}" onclick="checkinSetTab('diario')">Diário de campo</button>
+      <button class="${checkinActiveTab === 'mapa' ? 'active' : ''}" onclick="checkinSetTab('mapa')">🗺️ Mapa de atividades</button>
       <button class="${checkinActiveTab === 'resumo' ? 'active' : ''}" onclick="checkinSetTab('resumo')">Acumulado (Semana / Áreas)</button>
       <button class="${checkinActiveTab === 'planejamento' ? 'active' : ''}" onclick="checkinSetTab('planejamento')">Planejamento</button>
       <button class="${checkinActiveTab === 'curva' ? 'active' : ''}" onclick="checkinSetTab('curva')">Curva S</button>
     </nav>
     ${checkinActiveTab === 'diario' ? checkinRenderDaily(visibleReports, engineers, dataHalls, areas, disciplines, companies, totalPlanned, totalExecuted, totalRemaining, openReports, recurrenceIndex, weekSummary) : ''}
+    ${checkinActiveTab === 'mapa' && typeof checkinRenderMap === 'function' ? checkinRenderMap(engineers, dataHalls, areas, disciplines, companies) : ''}
     ${checkinActiveTab === 'resumo' ? checkinRenderSummary(engineers, dataHalls, areas, disciplines, companies) : ''}
     ${checkinActiveTab === 'planejamento' ? checkinRenderPlanning(engineers, dataHalls, disciplines, companies) : ''}
     ${checkinActiveTab === 'curva' ? checkinRenderCurve(engineers, dataHalls, disciplines, companies) : ''}
@@ -2153,8 +2260,8 @@ function checkinRenderDaily(reports, engineers, dataHalls, areas, disciplines, c
       <button class="button button-outline" onclick="checkinLoadReports({force:true}).then(renderCheckIn)">${icon('refresh')} Atualizar</button>
       <button class="button button-outline" onclick="checkinCopyDayWhatsApp('checkin')">Copiar check-ins do dia</button>
       <button class="button button-outline" onclick="checkinCopyDayWhatsApp('checkout')">Copiar checkouts do dia</button>
-      <button class="button button-dark" onclick="checkinOpenReportPDF('daily')">${icon('print')} Extrair Relatório PDF</button>
-      <button class="button button-outline" onclick="checkinOpenWeeklyCheckoutPDF()" title="Abre o PDF gerencial limpo com Planejado x Executado por dia da semana e motivos de desvio abaixo da tabela">${icon('print')} Acompanhamento semanal</button>
+      <button class="button button-dark" onclick="checkinOpenReportPDF('checkin')">${icon('print')} PDF Check-in + Curva S</button>
+      <button class="button button-outline" onclick="checkinOpenWeeklyCheckoutPDF()" title="Abre o PDF de Check-out (Acompanhamento Semanal) com Planejado x Executado por dia da semana e motivos de desvio">${icon('print')} PDF Check-out (Acompanhamento)</button>
     </section>
     <div id="checkinDailyResults">
       ${checkinRenderDailyResults(reports, companies, planned, executed, openReports, totalRemaining, recurrenceIndex, weekSummary)}
@@ -2521,15 +2628,19 @@ async function checkinOnReportResponsibleChange(selectEl, reportId) {
       return;
     }
   }
-  const finalName = chosen || 'Responsável a definir';
+  const previousEngineer = report.engineer;
+  const finalName = chosen ? checkinResolveCanonicalEngineer(chosen) : 'Responsável a definir';
   report.engineer = finalName;
   report.hcEngineer = finalName;
   const carryResult = checkinSyncCarryoverForReport(report);
   await checkinPersistWithCarryover(report, carryResult, { silent: true });
+  if (checkinEngineerFilter && checkinEngineerMatchesFilter(previousEngineer, checkinEngineerFilter)) {
+    checkinEngineerFilter = finalName;
+  }
   if (!checkinIsGenericEngineerName(finalName)) {
     toast(`Responsável atualizado para ${finalName}.`);
   }
-  if (!checkinRefreshDailyDom()) renderCheckIn();
+  renderCheckIn();
 }
 
 function checkinRefreshDailyDom() {
@@ -3248,7 +3359,7 @@ function checkinCopyDayWhatsApp(action) {
     }
   });
   const dayReports = checkinReports.filter(report => report.workDate === checkinSelectedDate
-    && (!checkinEngineerFilter || report.engineer === checkinEngineerFilter)
+    && checkinEngineerMatchesFilter(report.engineer, checkinEngineerFilter)
     && (!checkinDhFilter || report.dh === checkinDhFilter)
     && (report.activities || []).some(activity =>
       (!checkinDisciplineFilter || checkinGetActivityDiscipline(report, activity) === checkinDisciplineFilter)
@@ -3280,7 +3391,7 @@ function checkinCopyText(text, successMessage) {
 
 function checkinSetTab(tab) {
   checkinSyncFiltersFromDom();
-  checkinActiveTab = ['diario', 'resumo', 'planejamento', 'curva'].includes(tab) ? tab : 'diario';
+  checkinActiveTab = ['diario', 'mapa', 'resumo', 'planejamento', 'curva'].includes(tab) ? tab : 'diario';
   renderCheckIn();
 }
 
@@ -3323,7 +3434,7 @@ function checkinRenderSummaryResults() {
     (!checkinSummaryStart || report.workDate >= checkinSummaryStart)
     && (!checkinSummaryEnd || report.workDate <= checkinSummaryEnd)
     && (!checkinSummaryDh || report.dh === checkinSummaryDh)
-    && (!checkinSummaryEngineer || report.engineer === checkinSummaryEngineer)
+    && checkinEngineerMatchesFilter(report.engineer, checkinSummaryEngineer)
   );
 
   const areaMap = new Map();
@@ -3634,7 +3745,7 @@ function checkinSetSummaryFilter(which, value) {
 function checkinRenderPlanningResults() {
   const searchNorm = checkinNormalizeSearchText(checkinPlanSearch);
   const reports = checkinReports.filter(report => report.workDate >= checkinPlanStart && report.workDate <= checkinPlanEnd
-    && (!checkinPlanEngineerFilter || report.engineer === checkinPlanEngineerFilter)
+    && checkinEngineerMatchesFilter(report.engineer, checkinPlanEngineerFilter)
     && (!checkinPlanCompanyFilter || (report.contractor === checkinPlanCompanyFilter || (report.activities || []).some(a => a.contractor === checkinPlanCompanyFilter))));
 
   const rows = reports.flatMap(report =>
@@ -4478,12 +4589,12 @@ async function checkinOpenStandaloneExtra() {
   modal(`${modalHead('Planejar atividade extra', 'Registre uma tarefa fora da planilha semanal. Ela ficará identificada com a informação de Atividade Extra e seguirá o fluxo normal de check-in / check-out.')}
     <form class="checkin-manual-form" onsubmit="checkinAddStandaloneExtra(event)">
       <label><span>Data</span><input name="workDate" type="date" required value="${checkinSelectedDate}"></label>
-      <label><span>DH</span><select name="dh" required>${checkinSelectOptions(CHECKIN_DATA_HALLS, checkinDhFilter || '', 'Selecione')}</select></label>
+      <label><span>DH</span><select name="dh" required onchange="if(typeof checkinMapUpdateLocationDatalist==='function')checkinMapUpdateLocationDatalist(this,'checkinStandaloneSubAreasList')">${checkinSelectOptions(CHECKIN_DATA_HALLS, checkinDhFilter || '', 'Selecione')}</select></label>
       <label><span>Disciplina</span><select name="discipline" required>${checkinSelectOptions(CHECKIN_DISCIPLINES, checkinDisciplineFilter || '', 'Selecione')}</select></label>
       <label><span>Turno</span><select name="shift" required><option value="Diurno" ${defaultShift === 'Diurno' ? 'selected' : ''}>☀️ Diurno</option><option value="Noturno" ${defaultShift === 'Noturno' ? 'selected' : ''}>🌙 Noturno</option></select></label>
       <label><span>Engenheiro</span><input name="engineer" list="checkinEngineersDatalist" required value="${esc(checkinEngineerFilter || (typeof currentUser !== 'undefined' && currentUser?.name ? currentUser.name : ''))}" placeholder="Selecione ou digite o engenheiro"><datalist id="checkinEngineersDatalist">${engineers.map(eng => `<option value="${esc(eng)}">`).join('')}</datalist></label>
       <label><span>Empreiteira</span><input name="contractor" list="checkinCompaniesDatalist" value="${esc(checkinCompanyFilter || '')}" placeholder="Selecione ou digite a empresa"><datalist id="checkinCompaniesDatalist">${companies.map(comp => `<option value="${esc(comp)}">`).join('')}</datalist></label>
-      <label><span>Local / sala</span><input name="location" list="checkinStandaloneSubAreasList" placeholder="Ex.: CORREDOR PDU, SALAS ELÉTRICAS, Sala RMU 4.4"><datalist id="checkinStandaloneSubAreasList">${checkinExtraSubAreas().map(sub => `<option value="${esc(sub.name)}">`).join('')}</datalist></label>
+      <label><span>Local / sala</span><input name="location" list="checkinStandaloneSubAreasList" placeholder="Ex.: Sala Elétrica 4.1, Sala RMU 4.4, Fan Wall 04A, Cobertura - CAG 4"><datalist id="checkinStandaloneSubAreasList">${[...new Set([...(typeof checkinMapStandardLocations === 'function' ? checkinMapStandardLocations(checkinDhFilter || '') : []), ...checkinExtraSubAreas().map(sub => sub.name)])].map(name => `<option value="${esc(name)}">`).join('')}</datalist></label>
       <label><span>Setor (opcional)</span><select name="sector">${checkinExtraSectorOptions()}</select></label>
       <label><span>Subárea (opcional)</span><select name="subArea">${checkinExtraSubAreaOptions()}</select></label>
       <label class="wide"><span>Atividade / serviço</span><input name="activity" required placeholder="Descreva o serviço fora do planejamento"></label>
@@ -4499,7 +4610,7 @@ async function checkinAddStandaloneExtra(event) {
   const data = Object.fromEntries(new FormData(event.currentTarget).entries());
   const workDate = checkinParseDate(data.workDate);
   const dh = checkinNormalizeDataHall(data.dh);
-  const engineer = String(data.engineer || '').trim();
+  const engineer = checkinResolveCanonicalEngineer(String(data.engineer || '').trim());
   const extraReason = checkinExtraReasonFromForm(data);
   if (!workDate || !dh || !engineer) return toast('Confira a data, o DH e o nome do engenheiro.', true);
   if (data.extraReasonCode === 'OUTRO' && !String(data.extraReasonOther || '').trim()) {
@@ -4507,9 +4618,8 @@ async function checkinAddStandaloneExtra(event) {
   }
   const sector = checkinExtraSectorFromForm(data.sector);
   const subArea = checkinExtraSubAreaFromForm(data.subArea);
-  const id = checkinReportId(workDate, dh, engineer);
   const selectedShift = checkinNormalizeShift(data.shift) || 'Diurno';
-  let report = checkinGetReport(id);
+  let report = checkinFindReportForScope(workDate, dh, engineer);
   if (!report) {
     report = checkinCreateReport({
       workDate, dh, engineer, discipline: data.discipline,
@@ -4521,8 +4631,8 @@ async function checkinAddStandaloneExtra(event) {
     if (data.weather && !report.weather) report.weather = data.weather;
     if (data.contractor && !report.contractor) report.contractor = data.contractor;
   }
-  const taskId = `${id}-extra-${Date.now().toString(36)}`;
-  report.activities.push({
+  const taskId = `${report.id}-extra-${Date.now().toString(36)}`;
+  const newActivity = {
     id: taskId, pstItem: '', scheduleId: '', location: checkinComposeExtraLocation(data.location, subArea, sector),
     sector: sector?.id || '', sectorName: sector?.name || '', subArea: subArea?.name || '', discipline: data.discipline,
     shift: selectedShift,
@@ -4533,14 +4643,14 @@ async function checkinAddStandaloneExtra(event) {
     isExtra: true,
     status: 'Não iniciado',
     problemCode: data.extraReasonCode || '', problemOther: String(data.extraReasonOther || '').trim(), notes: extraReason
-  });
+  };
+  report.activities.push(newActivity);
   report.checkoutAt = '';
   report.status = report.activities.some(item => item.checkinAt) ? 'iniciado' : 'planejado';
   await checkinPersistReports(report, { silent: true });
   closeModal();
   checkinSelectedDate = workDate;
-  checkinEngineerFilter = engineer;
-  checkinDhFilter = dh;
+  checkinEnsureActivityVisibleInDailyFilters(report, newActivity);
   checkinActiveTab = 'diario';
   toast('Atividade extra adicionada ao diário. Registre a entrada para iniciar.');
   renderCheckIn();
@@ -4560,12 +4670,12 @@ async function checkinOpenManualActivity(reportId = '', isExtra = false) {
       <input type="hidden" name="reportId" value="${esc(current.id)}">
       <input type="hidden" name="taskType" value="extra">
       <label><span>Data</span><input name="workDate" type="date" required value="${date}" readonly></label>
-      <label><span>DH</span><select name="dh" required>${checkinSelectOptions(CHECKIN_DATA_HALLS, current.dh, 'Selecione')}</select></label>
+      <label><span>DH</span><select name="dh" required onchange="if(typeof checkinMapUpdateLocationDatalist==='function')checkinMapUpdateLocationDatalist(this,'checkinManualSubAreasList')">${checkinSelectOptions(CHECKIN_DATA_HALLS, current.dh, 'Selecione')}</select></label>
       <label><span>Disciplina</span><select name="discipline" required>${checkinSelectOptions(CHECKIN_DISCIPLINES, CHECKIN_DISCIPLINES.includes(current.discipline) ? current.discipline : 'Duto', 'Selecione')}</select></label>
       <label><span>Turno</span><select name="shift" required><option value="Diurno" ${defaultShift === 'Diurno' ? 'selected' : ''}>☀️ Diurno</option><option value="Noturno" ${defaultShift === 'Noturno' ? 'selected' : ''}>🌙 Noturno</option></select></label>
       <label><span>Engenheiro</span><input name="engineer" list="checkinManualEngineersList" required value="${esc(current.engineer)}"><datalist id="checkinManualEngineersList">${engineers.map(eng => `<option value="${esc(eng)}">`).join('')}</datalist></label>
       <label><span>Empreiteira</span><input name="contractor" list="checkinManualCompaniesList" value="${esc(current.contractor || '')}" placeholder="Empresa"><datalist id="checkinManualCompaniesList">${companies.map(comp => `<option value="${esc(comp)}">`).join('')}</datalist></label>
-      <label><span>Local / sala</span><input name="location" list="checkinManualSubAreasList" placeholder="Ex.: CORREDOR PDU, SALAS ELÉTRICAS, Sala RMU"><datalist id="checkinManualSubAreasList">${checkinExtraSubAreas().map(sub => `<option value="${esc(sub.name)}">`).join('')}</datalist></label>
+      <label><span>Local / sala</span><input name="location" list="checkinManualSubAreasList" placeholder="Ex.: Sala Elétrica 4.1, Sala RMU 4.4, Fan Wall 04A, Cobertura - CAG 4"><datalist id="checkinManualSubAreasList">${[...new Set([...(typeof checkinMapStandardLocations === 'function' ? checkinMapStandardLocations(current.dh) : []), ...checkinExtraSubAreas().map(sub => sub.name)])].map(name => `<option value="${esc(name)}">`).join('')}</datalist></label>
       <label><span>Setor (opcional)</span><select name="sector">${checkinExtraSectorOptions()}</select></label>
       <label><span>Subárea (opcional)</span><select name="subArea">${checkinExtraSubAreaOptions()}</select></label>
       <label class="wide"><span>Atividade / serviço (texto livre)</span><input name="activity" required placeholder="Digite a descrição da atividade extra"></label>
@@ -4588,13 +4698,14 @@ async function checkinAddManualActivity(event) {
   const extraReason = checkinExtraReasonFromForm(data);
   const date = sourceReport.workDate;
   const dh = checkinNormalizeDataHall(data.dh);
-  const engineer = String(data.engineer || '').trim();
+  const engineer = checkinResolveCanonicalEngineer(String(data.engineer || '').trim());
   if (!dh || !engineer) return toast('Selecione um DH e informe o engenheiro.', true);
   const sector = checkinExtraSectorFromForm(data.sector);
   const subArea = checkinExtraSubAreaFromForm(data.subArea);
   const selectedShift = checkinNormalizeShift(data.shift) || 'Diurno';
-  const targetReportId = checkinReportId(date, dh, engineer);
-  let report = checkinGetReport(targetReportId);
+  let report = (dh === sourceReport.dh && checkinEngineerMatchesFilter(sourceReport.engineer, engineer))
+    ? sourceReport
+    : checkinFindReportForScope(date, dh, engineer);
   if (!report) {
     report = checkinCreateReport({
       workDate: date, dh, engineer, discipline: data.discipline || sourceReport.discipline,
@@ -4604,7 +4715,7 @@ async function checkinAddManualActivity(event) {
     });
   }
   const taskId = `${report.id}-extra-${Date.now().toString(36)}`;
-  report.activities.push({
+  const newActivity = {
     id: taskId, pstItem: '', scheduleId: '',
     sector: sector?.id || '', sectorName: sector?.name || '', subArea: subArea?.name || '',
     discipline: String(data.discipline || report.discipline || '').trim(),
@@ -4616,14 +4727,14 @@ async function checkinAddManualActivity(event) {
     isExtra: data.taskType === 'extra',
     status: 'Não iniciado',
     problemCode: data.extraReasonCode || '', problemOther: String(data.extraReasonOther || '').trim(), notes: extraReason
-  });
+  };
+  report.activities.push(newActivity);
   report.checkoutAt = '';
   report.status = report.activities.some(item => item.checkinAt) ? 'iniciado' : 'planejado';
   await checkinPersistReports(report, { silent: true });
   closeModal();
   checkinSelectedDate = date;
-  checkinEngineerFilter = engineer;
-  checkinDhFilter = dh;
+  checkinEnsureActivityVisibleInDailyFilters(report, newActivity);
   checkinActiveTab = 'diario';
   toast('Atividade extra adicionada ao diário. Registre a entrada para iniciar.');
   renderCheckIn();
@@ -4637,7 +4748,8 @@ async function checkinDeleteActivity(reportId, activityId) {
   const deleteReportToo = report.activities.length === 1;
   const warning = deleteReportToo ? ' Esta e a ultima atividade; excluir tambem apagara o diario e os registros de check-in/check-out.' : '';
   if (!activity || !confirm(`Excluir a atividade "${activity.activity || activity.pstItem || 'sem descricao'}" do diario de ${report.engineer} em ${checkinFormatDate(report.workDate)}?${warning}`)) return;
-  const dismissedSourceReports = checkinIsCarryoverActivity(activity)
+  const hasCarryoverSource = checkinIsCarryoverActivity(activity) || checkinParseNumber(activity.carryoverAddedMeters) > 0;
+  const dismissedSourceReports = hasCarryoverSource
     ? checkinMarkCarryoverDismissedInSources(report, activity)
     : [];
   const remainingActivities = report.activities.filter(item => item.id !== activityId);
@@ -4684,6 +4796,23 @@ async function checkinDeleteReport(reportId) {
   if (typeof supabaseRestRequest === 'function' && navigator.onLine === false) {
     return toast('Conecte-se à internet para apagar o diário compartilhado.', true);
   }
+  const dismissedByReportId = new Map();
+  (report.activities || []).forEach(activity => {
+    if (!checkinIsCarryoverActivity(activity) && !(checkinParseNumber(activity.carryoverAddedMeters) > 0)) return;
+    checkinMarkCarryoverDismissedInSources(report, activity).forEach(updatedSrc => {
+      const existing = dismissedByReportId.get(updatedSrc.id);
+      if (!existing) {
+        dismissedByReportId.set(updatedSrc.id, updatedSrc);
+      } else {
+        (updatedSrc.activities || []).forEach(srcAct => {
+          if (!srcAct.carryoverDismissed) return;
+          const targetAct = (existing.activities || []).find(a => a.id === srcAct.id);
+          if (targetAct) targetAct.carryoverDismissed = true;
+        });
+      }
+    });
+  });
+  const dismissedSourceReports = [...dismissedByReportId.values()];
   try {
     if (typeof supabaseRestRequest === 'function') {
       const deleted = await supabaseRestRequest(`${CHECKIN_TABLE}?id=eq.${encodeURIComponent(reportId)}&select=id`, { method: 'DELETE', queueOffline: false, headers: { Prefer: 'return=representation' } });
@@ -4691,6 +4820,9 @@ async function checkinDeleteReport(reportId) {
     }
     checkinReports = checkinReports.filter(item => item.id !== reportId);
     checkinSaveLocal();
+    if (dismissedSourceReports.length) {
+      await checkinPersistReports(dismissedSourceReports, { silent: true });
+    }
     toast('Planejamento e diário apagados.');
     renderCheckIn();
   } catch (error) {
@@ -4777,7 +4909,7 @@ function checkinRenderCurveResults() {
   const locationSearchNorm = checkinNormalizeSearchText(checkinCurveLocationSearch);
   const reports = checkinReports.filter(report =>
     report.workDate >= checkinCurveStart && report.workDate <= checkinCurveEnd
-    && (!checkinCurveEngineer || report.engineer === checkinCurveEngineer)
+    && checkinEngineerMatchesFilter(report.engineer, checkinCurveEngineer)
     && (!checkinCurveDh || report.dh === checkinCurveDh)
     && (!checkinCurveWeekday || String(new Date(`${report.workDate}T12:00:00`).getDay()) === checkinCurveWeekday)
   );
@@ -4804,6 +4936,7 @@ function checkinRenderCurveResults() {
       const plannedM = checkinParseNumber(activity.plannedMeters);
       const origPlannedM = checkinActivityOriginalPlannedMeters(activity);
       const executedM = checkinParseNumber(activity.executedMeters);
+      if (activity.carryoverDismissed && executedM === 0 && !activity.checkinAt && !activity.checkoutAt) return;
       const isCompleted = checkinIsActivityCompleted(activity);
       const isDeviation = checkinIsActivityDeviation(activity);
       const { isExtra, isCarryover, plannedTask, executedTask, progressPct } = checkinActivityTaskProgress(activity);
@@ -5495,10 +5628,25 @@ function checkinSetCurveFilter(which, value) {
   renderCheckIn();
 }
 
+function checkinSetPdfDailyChartWindow(mode, scope = 'checkin') {
+  checkinPdfDailyChartWindow = mode === '14d' ? '14d' : 'week';
+  checkinOpenReportPDF(scope);
+}
+
+function checkinTogglePdfHideSettledCarryover(checked, scope = 'checkin') {
+  checkinPdfHideSettledCarryover = Boolean(checked);
+  checkinOpenReportPDF(scope);
+}
+
 function checkinOpenReportPDF(initialScope = '') {
   checkinSyncFiltersFromDom();
   const isCurve = initialScope === 'curve' || (!initialScope && checkinActiveTab === 'curva');
   const isDaily = !isCurve;
+  const dailyMode = !isDaily
+    ? 'curve'
+    : (initialScope === 'checkout' ? 'checkout' : 'checkin');
+  const isCheckinReport = dailyMode === 'checkin';
+  const isCheckoutReport = dailyMode === 'checkout';
 
   const startDate = isDaily ? checkinSelectedDate : checkinCurveStart;
   const endDate = isDaily ? checkinSelectedDate : checkinCurveEnd;
@@ -5525,11 +5673,12 @@ function checkinOpenReportPDF(initialScope = '') {
   // Dados para a tabela e indicadores do escopo selecionado
   const scopeReports = checkinReports.filter(report =>
     report.workDate >= startDate && report.workDate <= endDate
-    && (!filterEng || report.engineer === filterEng)
+    && checkinEngineerMatchesFilter(report.engineer, filterEng)
     && (!filterDh || report.dh === filterDh)
     && (!filterWeekday || String(new Date(`${report.workDate}T12:00:00`).getDay()) === filterWeekday)
   );
 
+  let settledCarryoverCount = 0;
   const matchedActivities = [];
   scopeReports.forEach(report => {
     (report.activities || []).forEach(activity => {
@@ -5549,6 +5698,11 @@ function checkinOpenReportPDF(initialScope = '') {
       const executedM = checkinParseNumber(activity.executedMeters);
       const isCompleted = checkinIsActivityCompleted(activity);
       const isDeviation = checkinIsActivityDeviation(activity);
+      const isCarryover = checkinIsCarryoverActivity(activity);
+      const carryoverAddedM = checkinParseNumber(activity.carryoverAddedMeters);
+      const isSettledCarryover = isCarryover && (Boolean(activity.checkoutAt) || isCompleted);
+      if (isSettledCarryover) settledCarryoverCount += 1;
+      if (isCheckinReport && checkinPdfHideSettledCarryover && isSettledCarryover) return;
       const { isExtra, plannedTask, executedTask, progressPct } = checkinActivityTaskProgress(activity);
 
       matchedActivities.push({
@@ -5558,6 +5712,8 @@ function checkinOpenReportPDF(initialScope = '') {
         shift: actShift,
         company: actCompany,
         isExtra,
+        isCarryover,
+        carryoverAddedM,
         plannedTask,
         executedTask,
         progressPct,
@@ -5571,12 +5727,15 @@ function checkinOpenReportPDF(initialScope = '') {
     });
   });
 
-  // Dados acumulados para o gráfico da Curva S (no modo diário, mostra últimos 14 dias até a data do diário para ter curva evolutiva)
-  const chartStart = isDaily ? checkinDateOffset(checkinSelectedDate, -13) : checkinCurveStart;
+  // Dados acumulados para o gráfico da Curva S (no modo diário, padrão = semana atual até o dia selecionado; opcional 14 dias)
+  const selectedWeekStart = checkinWeekBounds(checkinSelectedDate).start;
+  const chartStart = isDaily
+    ? (checkinPdfDailyChartWindow === '14d' ? checkinDateOffset(checkinSelectedDate, -13) : selectedWeekStart)
+    : checkinCurveStart;
   const chartEnd = isDaily ? checkinSelectedDate : checkinCurveEnd;
   const chartReports = checkinReports.filter(report =>
     report.workDate >= chartStart && report.workDate <= chartEnd
-    && (!filterEng || report.engineer === filterEng)
+    && checkinEngineerMatchesFilter(report.engineer, filterEng)
     && (!filterDh || report.dh === filterDh)
     && (!filterWeekday || String(new Date(`${report.workDate}T12:00:00`).getDay()) === filterWeekday)
   );
@@ -5595,11 +5754,13 @@ function checkinOpenReportPDF(initialScope = '') {
       const actLocation = checkinExtractLocationLabel(report, activity);
       if (filterArea && actArea !== filterArea) return;
       if (filterLocationNorm && !checkinNormalizeSearchText([actArea, report.dh, actLocation, activity.activity].filter(Boolean).join(' ')).includes(filterLocationNorm)) return;
+      const executedM = checkinParseNumber(activity.executedMeters);
+      if (activity.carryoverDismissed && executedM === 0 && !activity.checkinAt && !activity.checkoutAt) return;
       const { isExtra, plannedTask, executedTask } = checkinActivityTaskProgress(activity);
       row.plannedTasks += plannedTask;
       row.completedTasks += executedTask;
       row.plannedMeters += isExtra ? 0 : checkinActivityOriginalPlannedMeters(activity);
-      row.executedMeters += checkinParseNumber(activity.executedMeters);
+      row.executedMeters += executedM;
     });
     byDate.set(report.workDate, row);
   });
@@ -5910,19 +6071,6 @@ function checkinOpenReportPDF(initialScope = '') {
   });
 
   const nowFormatted = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' }).format(new Date());
-  const hasAnyCheckout = matchedActivities.some(m =>
-    Boolean(m.activity.checkoutAt)
-    || m.executedM > 0
-    || checkinActivityBucket(m.activity) === 'completed'
-    || checkinActivityBucket(m.activity) === 'partial'
-  );
-  const dailyMode = !isDaily
-    ? 'curve'
-    : (initialScope === 'checkin' || initialScope === 'checkout')
-      ? initialScope
-      : (hasAnyCheckout ? 'checkout' : 'checkin');
-  const isCheckinReport = dailyMode === 'checkin';
-  const isCheckoutReport = dailyMode === 'checkout';
   const totalStartedCount = totalInProgressTasks + totalExecutedCount;
   const startedPct = totalPlannedTasks > 0 ? Math.min(100, Math.round((totalStartedCount / totalPlannedTasks) * 100)) : (totalStartedCount > 0 ? 100 : 0);
 
@@ -5967,20 +6115,33 @@ function checkinOpenReportPDF(initialScope = '') {
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
         <span style="font-size:12px; font-weight:800; color:#334155;">TIPO DO RELATÓRIO:</span>
         <button type="button" class="button compact ${isCheckinReport ? 'button-dark' : 'button-outline'}" onclick="checkinOpenReportPDF('checkin')" style="font-size:11px; font-weight:800;">
-          🟢 Check-in do Dia (${checkinFormatDate(checkinSelectedDate)})
-        </button>
-        <button type="button" class="button compact ${isCheckoutReport ? 'button-dark' : 'button-outline'}" onclick="checkinOpenReportPDF('checkout')" style="font-size:11px; font-weight:800;">
-          🏁 Relatório de Check-out (${checkinFormatDate(checkinSelectedDate)})
+          🟢 Check-in + Curva S (${checkinFormatDate(checkinSelectedDate)})
         </button>
         <button type="button" class="button compact button-outline" onclick="checkinOpenWeeklyCheckoutPDF()" style="font-size:11px; font-weight:800;">
-          📊 Acompanhamento Check-out Semanal
+          📊 Check-out (Acompanhamento Semanal)
+        </button>
+        <button type="button" class="button compact ${isCheckoutReport ? 'button-dark' : 'button-outline'}" onclick="checkinOpenReportPDF('checkout')" style="font-size:11px; font-weight:800;">
+          📋 Detalhado Check-out + Curva S (${checkinFormatDate(checkinSelectedDate)})
         </button>
         <button type="button" class="button compact ${!isDaily ? 'button-dark' : 'button-outline'}" onclick="checkinOpenReportPDF('curve')" style="font-size:11px; font-weight:800;">
           📈 Período da Curva S (${checkinFormatDate(checkinCurveStart)} a ${checkinFormatDate(checkinCurveEnd)})
         </button>
       </div>
-      <div style="font-size:11px; color:#475569; font-weight:600;">
-        📄 Arquivo: <strong style="color:#0f172a;">${esc(pdfFileName)}.pdf</strong>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:11px; color:#475569; font-weight:600;">
+        ${isDaily ? `
+          <span style="display:inline-flex; align-items:center; gap:4px;">
+            Curva S:
+            <button type="button" class="button compact ${checkinPdfDailyChartWindow === 'week' ? 'button-dark' : 'button-outline'}" onclick="checkinSetPdfDailyChartWindow('week', '${dailyMode}')" style="font-size:10px; padding:3px 7px;">Semana atual</button>
+            <button type="button" class="button compact ${checkinPdfDailyChartWindow === '14d' ? 'button-dark' : 'button-outline'}" onclick="checkinSetPdfDailyChartWindow('14d', '${dailyMode}')" style="font-size:10px; padding:3px 7px;">14 dias</button>
+          </span>
+        ` : ''}
+        ${isCheckinReport && settledCarryoverCount > 0 ? `
+          <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer; color:#0f172a; font-weight:700;">
+            <input type="checkbox" ${checkinPdfHideSettledCarryover ? 'checked' : ''} onchange="checkinTogglePdfHideSettledCarryover(this.checked, 'checkin')">
+            Ocultar saldos já baixados (${settledCarryoverCount})
+          </label>
+        ` : ''}
+        <span>📄 Arquivo: <strong style="color:#0f172a;">${esc(pdfFileName)}.pdf</strong></span>
       </div>
     </div>
 
@@ -6219,7 +6380,7 @@ function checkinOpenReportPDF(initialScope = '') {
                         </div>
                       </td>
                     </tr>
-                    ${discGroup.items.map(({ report, activity, shift, company, isExtra, plannedM, executedM }) => {
+                    ${discGroup.items.map(({ report, activity, shift, company, isExtra, isCarryover, carryoverAddedM, plannedM, executedM }) => {
           const prob = activity.problemCode ? checkinProblemLabel(activity.problemCode, activity.problemOther) : '';
           const obs = [prob ? `[${prob}]` : '', activity.notes || ''].filter(Boolean).join(' ') || '—';
           const startTimeStr = checkinFormatTime(activity.checkinAt);
@@ -6228,6 +6389,9 @@ function checkinOpenReportPDF(initialScope = '') {
           const bucket = checkinActivityBucket(activity);
           const rowDiff = Math.round((executedM - plannedM) * 100) / 100;
           const unit = activity.unit || 'm';
+          const carryBadgeHtml = isCarryover
+            ? `<span class="checkin-pdf-badge-carry">SALDO</span> `
+            : (carryoverAddedM > 0 ? `<span class="checkin-pdf-badge-carry">+SALDO ${checkinNumber(carryoverAddedM)}</span> ` : '');
           const recKey = checkinActivityRecurrenceKey(report.dh, activity);
           const periodInfo = !isDaily && recKey ? periodTaskMap.get(recKey) : null;
           let periodNoteHtml = '';
@@ -6255,12 +6419,12 @@ function checkinOpenReportPDF(initialScope = '') {
                       <tr class="${bucket === 'notStarted' ? 'is-not-executed' : ''}">
                         <td class="col-center" style="font-weight:700;">${esc(report.dh)}<br><small style="color:${shift === 'Noturno' ? '#1e3a8a' : '#b45309'}; font-weight:700;">${shift === 'Noturno' ? 'Noturno' : 'Diurno'}</small></td>
                         <td class="col-left"><strong>${esc(report.engineer)}</strong><br><small style="color:#475569;">${esc(company || '—')}</small></td>
-                        <td class="col-left">${isExtra ? `<span class="checkin-pdf-badge-extra">EXTRA</span> ` : ''}<strong>${esc(activity.location || '—')}</strong><br><span style="color:#334155;">${esc([activity.pstItem, activity.scheduleId, activity.activity].filter(Boolean).join(' · '))}</span></td>
+                        <td class="col-left">${isExtra ? `<span class="checkin-pdf-badge-extra">EXTRA</span> ` : ''}${carryBadgeHtml}<strong>${esc(activity.location || '—')}</strong><br><span style="color:#334155;">${esc([activity.pstItem, activity.scheduleId, activity.activity].filter(Boolean).join(' · '))}</span></td>
                         <td class="col-center">${esc(startTimeStr)}<br><small style="color:#475569;">→ ${esc(endTimeStr)}</small></td>
                         <td class="col-center">${Number(activity.actualCrew || 0) || '—'}</td>
                         <td class="col-center">${checkinNumber(plannedM)} ${esc(unit)}</td>
                         <td class="col-center" style="font-weight:800;">${checkinNumber(executedM)} ${esc(unit)}</td>
-                        <td class="col-center" style="font-weight:800; color:${rowDiff < 0 ? '#b91c1c' : '#15803d'};">${rowDiff > 0 ? '+' : ''}${checkinNumber(rowDiff)}</td>
+                        <td class="col-center" style="font-weight:800; color:${rowDiff < 0 ? '#b91c1c' : '#15803d'};">${rowDiff > 0 ? '+' : ''}${checkinNumber(rowDiff)} ${esc(unit)}</td>
                         <td class="col-center"><span class="checkin-pdf-status ${statusClass}">${esc(currentStatus)}</span>${periodNoteHtml}</td>
                         <td class="col-left" style="color:${prob && bucket !== 'completed' ? '#b91c1c' : '#334155'}; font-weight:${prob && bucket !== 'completed' ? '700' : '400'};">${esc(obs)}</td>
                       </tr>
@@ -6375,7 +6539,7 @@ function checkinOpenWeeklyCheckoutPDF() {
 
   const weekReports = checkinReports.filter(report =>
     report.workDate >= weekStart && report.workDate <= weekEnd
-    && (!filterEng || report.engineer === filterEng)
+    && checkinEngineerMatchesFilter(report.engineer, filterEng)
     && (!filterDh || report.dh === filterDh)
   );
 
@@ -6396,9 +6560,13 @@ function checkinOpenWeeklyCheckoutPDF() {
       if (filterCompany && actCompany !== filterCompany) return;
       if (filterArea && actArea !== filterArea) return;
 
-      const origPlanned = checkinIsExtraActivity(activity) ? 0 : checkinActivityOriginalPlannedMeters(activity);
+      const isExtra = checkinIsExtraActivity(activity);
+      const isCarry = checkinIsCarryoverActivity(activity);
+      const origPlanned = checkinActivityOriginalPlannedMeters(activity);
+      const carryPlanned = isCarry ? checkinParseNumber(activity.plannedMeters) : 0;
       const executed = checkinParseNumber(activity.executedMeters);
-      if (origPlanned === 0 && executed === 0 && !activity.checkinAt && !activity.checkoutAt && !activity.problemCode) return;
+      if (activity.carryoverDismissed && executed === 0 && !activity.checkinAt && !activity.checkoutAt) return;
+      if (origPlanned === 0 && carryPlanned === 0 && executed === 0 && !activity.checkinAt && !activity.checkoutAt && !activity.problemCode) return;
 
       if (report.workDate === weekEnd) hasSundayData = true;
 
@@ -6420,24 +6588,40 @@ function checkinOpenWeeklyCheckoutPDF() {
         unit,
         days: new Map(),
         totalPlanned: 0,
-        totalExecuted: 0
+        totalExecuted: 0,
+        hasExtra: false,
+        hasCarryover: false
       };
       if (!row.location && activity.location) row.location = String(activity.location).trim();
       if ((!row.activity || row.activity === 'Atividade sem descrição') && activity.activity) {
         row.activity = String(activity.activity).trim();
       }
+      if (isExtra) row.hasExtra = true;
+      if (isCarry) row.hasCarryover = true;
 
       const dayCell = row.days.get(report.workDate) || {
         date: report.workDate,
         planned: 0,
+        carryPlanned: 0,
+        hasCarryover: false,
         executed: 0,
         reasons: [],
-        suspended: false
+        suspended: false,
+        incompleteStatus: '',
+        isExtra: false
       };
       dayCell.planned = Math.round((dayCell.planned + origPlanned) * 100) / 100;
+      if (isCarry) {
+        dayCell.hasCarryover = true;
+        dayCell.carryPlanned = Math.round((dayCell.carryPlanned + carryPlanned) * 100) / 100;
+      }
       dayCell.executed = Math.round((dayCell.executed + executed) * 100) / 100;
+      if (isExtra) dayCell.isExtra = true;
       const resolvedStatus = checkinResolveMigratedStatus(activity, activity.checkinAt, activity.checkoutAt);
       if (resolvedStatus === 'Suspenso') dayCell.suspended = true;
+      if (resolvedStatus === 'Parcial' || resolvedStatus === 'Não executado' || resolvedStatus === 'Suspenso') {
+        dayCell.incompleteStatus = resolvedStatus;
+      }
 
       const probText = activity.problemCode ? checkinProblemLabel(activity.problemCode, activity.problemOther) : '';
       const noteText = String(activity.notes || '').trim();
@@ -6451,7 +6635,8 @@ function checkinOpenWeeklyCheckoutPDF() {
       row.totalExecuted = Math.round((row.totalExecuted + executed) * 100) / 100;
       dhEntry.rows.set(rowKey, row);
 
-      const discTotals = dhEntry.disciplines.get(actDiscipline) || {
+      const discKey = `${actDiscipline}|${unit}`;
+      const discTotals = dhEntry.disciplines.get(discKey) || {
         discipline: actDiscipline,
         planned: 0,
         executed: 0,
@@ -6459,7 +6644,7 @@ function checkinOpenWeeklyCheckoutPDF() {
       };
       discTotals.planned = Math.round((discTotals.planned + origPlanned) * 100) / 100;
       discTotals.executed = Math.round((discTotals.executed + executed) * 100) / 100;
-      dhEntry.disciplines.set(actDiscipline, discTotals);
+      dhEntry.disciplines.set(discKey, discTotals);
 
       dhGroups.set(dhName, dhEntry);
     });
@@ -6506,7 +6691,6 @@ function checkinOpenWeeklyCheckoutPDF() {
   ].filter(Boolean).join(' · ');
 
   const nowFormatted = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' }).format(new Date());
-  const ROWS_PER_PAGE = 12;
 
   const dhPagesHtml = sortedDhs.length ? sortedDhs.map((dhEntry, dhIdx) => {
     const rows = [...dhEntry.rows.values()].sort((a, b) => {
@@ -6521,7 +6705,9 @@ function checkinOpenWeeklyCheckoutPDF() {
 
     const discCards = [...dhEntry.disciplines.values()]
       .filter(dc => dc.planned > 0 || dc.executed > 0)
-      .sort((a, b) => discOrder(a.discipline) - discOrder(b.discipline) || a.discipline.localeCompare(b.discipline, 'pt-BR'));
+      .sort((a, b) => discOrder(a.discipline) - discOrder(b.discipline) || a.discipline.localeCompare(b.discipline, 'pt-BR') || a.unit.localeCompare(b.unit, 'pt-BR'));
+    const discUnitCounts = new Map();
+    discCards.forEach(dc => discUnitCounts.set(dc.discipline, (discUnitCounts.get(dc.discipline) || 0) + 1));
 
     // Numera cada tarefa do DH (1..N) para vincular com as justificativas fora da tabela
     rows.forEach((row, i) => { row.taskNum = i + 1; });
@@ -6535,13 +6721,19 @@ function checkinOpenWeeklyCheckoutPDF() {
         if (day.date > anchorDate) return;
         const cell = row.days.get(day.date);
         if (!cell) return;
-        const isShortfall = (cell.planned > 0 && cell.executed < cell.planned) || cell.suspended;
+        const isShortfall = (cell.planned > 0 && cell.executed < cell.planned)
+          || cell.suspended
+          || (cell.planned === 0 && Boolean(cell.incompleteStatus));
         if (!isShortfall) return;
+        const dayPct = cell.planned > 0 ? Math.round((cell.executed / cell.planned) * 100) : null;
         missedDays.push({
           dayLabel: day.label,
           date: day.date,
           planned: cell.planned,
           executed: cell.executed,
+          pct: dayPct,
+          isExtra: cell.isExtra,
+          statusLabel: cell.incompleteStatus || (cell.suspended ? 'Suspenso' : ''),
           reason: cell.reasons.length ? cell.reasons.join(' | ') : ''
         });
       });
@@ -6558,154 +6750,184 @@ function checkinOpenWeeklyCheckoutPDF() {
       }
     });
 
-    const totalPages = Math.max(1, Math.ceil(rows.length / ROWS_PER_PAGE));
     const dhCodeTitle = dhEntry.dh.replace(/^DH\s+0?/i, m => m.replace(/\s+/g, ''));
     const multiDhLabel = sortedDhs.length > 1 ? `DH ${dhIdx + 1} de ${sortedDhs.length} · ` : '';
+    const isCompactDh = rows.length <= 8 && taskDeviations.length <= 4;
+    let lastRenderedDisc = '';
 
-    return Array.from({ length: totalPages }, (_, pageIdx) => {
-      const slice = rows.slice(pageIdx * ROWS_PER_PAGE, (pageIdx + 1) * ROWS_PER_PAGE);
-      const isLastPageOfDh = pageIdx === totalPages - 1;
-      const pageCounter = totalPages > 1 ? ` (${pageIdx + 1}/${totalPages})` : '';
-      let lastRenderedDisc = '';
+    const tbodyHtml = rows.map(row => {
+      const isNewDisc = row.discipline !== lastRenderedDisc;
+      lastRenderedDisc = row.discipline;
+      const carryTarget = row.hasCarryover
+        ? Math.round(Math.max(0, ...weekDays.map(d => row.days.get(d.date)?.carryPlanned || 0)) * 100) / 100
+        : 0;
+      const effectiveTarget = row.totalPlanned > 0 ? row.totalPlanned : carryTarget;
+      const pct = effectiveTarget > 0 ? Math.round((row.totalExecuted / effectiveTarget) * 100) : null;
+      const hasDev = taskHasDeviationSet.has(row.taskNum);
 
-      const tbodyHtml = slice.map(row => {
-        const isNewDisc = row.discipline !== lastRenderedDisc;
-        lastRenderedDisc = row.discipline;
-        const pct = row.totalPlanned > 0 ? Math.round((row.totalExecuted / row.totalPlanned) * 100) : (row.totalExecuted > 0 ? 100 : 0);
-        const hasDev = taskHasDeviationSet.has(row.taskNum);
-
-        const dayCellsHtml = weekDays.map(day => {
-          const cell = row.days.get(day.date);
-          if (!cell || (cell.planned === 0 && cell.executed === 0)) {
-            return `<td class="cw-num ${day.isAnchor ? 'is-anchor-col' : ''}"><span class="cw-dash">—</span></td>`;
-          }
-          let execHtml = '';
-          if (day.isFuture && cell.executed === 0) {
-            execHtml = `<span class="cw-exec is-future">—</span>`;
-          } else {
-            let cls = 'is-neutral';
-            if (cell.planned > 0 && cell.executed >= cell.planned) cls = 'is-ok';
-            else if (cell.planned > 0 && cell.executed > 0 && cell.executed < cell.planned) cls = 'is-partial';
-            else if (cell.planned > 0 && cell.executed === 0 && !day.isFuture) cls = 'is-miss';
-            else if (cell.planned === 0 && cell.executed > 0) cls = 'is-extra';
-            execHtml = `<span class="cw-exec ${cls}">${checkinNumber(cell.executed)}</span>`;
-          }
-          const planHtml = cell.planned > 0
-            ? `<span class="cw-plan">P: ${checkinNumber(cell.planned)}</span>`
+      const dayCellsHtml = weekDays.map(day => {
+        const cell = row.days.get(day.date);
+        if (!cell || (cell.planned === 0 && cell.carryPlanned === 0 && cell.executed === 0)) {
+          return `<td class="cw-num ${day.isAnchor ? 'is-anchor-col' : ''}"><span class="cw-dash">—</span></td>`;
+        }
+        let execHtml = '';
+        if (day.isFuture && cell.executed === 0) {
+          execHtml = `<span class="cw-exec is-future">—</span>`;
+        } else {
+          let cls = 'is-neutral';
+          if (cell.planned > 0 && cell.executed >= cell.planned) cls = 'is-ok';
+          else if (cell.planned > 0 && cell.executed > 0 && cell.executed < cell.planned) cls = 'is-partial';
+          else if (cell.planned > 0 && cell.executed === 0 && !day.isFuture) cls = 'is-miss';
+          else if (cell.planned === 0 && cell.hasCarryover && cell.executed > 0) {
+            cls = (cell.carryPlanned > 0 && cell.executed >= cell.carryPlanned) ? 'is-ok' : 'is-partial';
+          } else if (cell.planned === 0 && cell.hasCarryover && cell.executed === 0 && !day.isFuture) {
+            cls = 'is-miss';
+          } else if (cell.planned === 0 && cell.executed > 0) cls = cell.incompleteStatus ? 'is-partial' : 'is-extra';
+          execHtml = `<span class="cw-exec ${cls}">${checkinNumber(cell.executed)}</span>`;
+        }
+        const cellPct = cell.planned > 0 && !(day.isFuture && cell.executed === 0)
+          ? Math.round((cell.executed / cell.planned) * 100)
+          : null;
+        const planHtml = cell.planned > 0
+          ? `<span class="cw-plan">P: ${checkinNumber(cell.planned)}${cellPct !== null ? ` · ${cellPct}%` : ''}${cell.isExtra ? ' <em class="cw-extra-tag">Extra</em>' : ''}</span>`
+          : cell.hasCarryover
+            ? `<span class="cw-plan is-carry-label">Saldo${cell.carryPlanned > 0 ? `: ${checkinNumber(cell.carryPlanned)}` : ''}</span>`
             : `<span class="cw-plan is-extra-label">Extra</span>`;
 
-          return `<td class="cw-num ${day.isAnchor ? 'is-anchor-col' : ''}">${execHtml}${planHtml}</td>`;
-        }).join('');
-
-        return `
-          <tr class="${isNewDisc ? 'cw-disc-start' : ''}">
-            <td class="cw-idx-col"><span class="cw-task-num ${hasDev ? 'has-dev' : ''}">${row.taskNum}</span></td>
-            <td class="cw-disc-col"><strong>${esc(row.discipline)}</strong></td>
-            <td class="cw-act-col"><strong>${esc(row.location)}</strong><span class="cw-sep"> · </span><span class="cw-act-desc">${esc(row.activity)}</span></td>
-            ${dayCellsHtml}
-            <td class="cw-total-col">
-              <strong class="cw-total-exec">${checkinNumber(row.totalExecuted)} ${esc(row.unit)}</strong>
-              <span class="cw-plan">P: ${checkinNumber(row.totalPlanned)} ${esc(row.unit)}${row.totalPlanned > 0 ? ` · ${pct}%` : ''}</span>
-            </td>
-          </tr>
-        `;
+        return `<td class="cw-num ${day.isAnchor ? 'is-anchor-col' : ''}">${execHtml}${planHtml}</td>`;
       }).join('');
 
-      const deviationsHtml = isLastPageOfDh ? `
-        <section class="cw-deviations-box ${taskDeviations.length ? '' : 'is-all-ok'}">
-          <div class="cw-deviations-head">
-            <strong>${taskDeviations.length ? `Justificativas de não atendimento ao planejado (${taskDeviations.length} ${taskDeviations.length === 1 ? 'tarefa' : 'tarefas'})` : '✓ Aderência ao planejado'}</strong>
-            <span>Mesmo nº da tarefa na tabela · Referência até ${checkinFormatDate(anchorDate)}</span>
-          </div>
-          ${taskDeviations.length ? `
-            <div class="cw-deviations-grid">
-              ${taskDeviations.map(dev => `
-                <div class="cw-dev-item">
-                  <span class="cw-dev-badge">${dev.taskNum}</span>
-                  <div class="cw-dev-body">
-                    <div class="cw-dev-title">
-                      <strong>${esc(dev.location)}</strong> <span class="cw-dev-act">· ${esc(dev.activity)}</span>
-                    </div>
-                    <div class="cw-dev-days">
-                      ${dev.missedDays.map(md => `
-                        <div class="cw-dev-day-line">
-                          <span class="cw-dev-day-tag">${esc(md.dayLabel)}</span>
-                          <span class="cw-dev-qty">${checkinNumber(md.executed)} / ${checkinNumber(md.planned)} ${esc(dev.unit)}</span>
-                          <span class="cw-dev-reason ${md.reason ? '' : 'is-empty'}">${md.reason ? esc(md.reason) : 'Motivo não informado no check-out'}</span>
-                        </div>
-                      `).join('')}
-                    </div>
-                  </div>
-                </div>
-              `).join('')}
-            </div>
-          ` : `
-            <p class="cw-dev-ok-msg">Todas as atividades programadas até ${checkinFormatDate(anchorDate)} atingiram 100% do volume planejado.</p>
-          `}
-        </section>
-      ` : '';
+      let pctBadgeHtml = '<span class="cw-pct-badge is-neutral">—</span>';
+      if (pct !== null) {
+        const pctCls = pct >= 100 ? 'is-ok' : (pct > 0 ? 'is-partial' : 'is-miss');
+        pctBadgeHtml = `<span class="cw-pct-badge ${pctCls}">${pct}%</span>`;
+      } else if (row.hasCarryover) {
+        pctBadgeHtml = `<span class="cw-pct-badge is-carry">Saldo</span>`;
+      } else if (row.totalExecuted > 0) {
+        pctBadgeHtml = `<span class="cw-pct-badge is-extra">Extra</span>`;
+      }
 
       return `
-        <article class="checkin-weekly-page ${dhIdx > 0 || pageIdx > 0 ? 'has-page-break' : ''}">
-          <svg class="cw-wave-decor" viewBox="0 0 420 140" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M0,140 L0,18 C48,68 94,116 168,140 Z" fill="#1b355c"/>
-            <path d="M0,140 L0,46 C42,88 86,122 146,140 Z" fill="#7c2130" opacity="0.92"/>
-            <path d="M22,140 C98,92 182,78 278,108 C332,125 376,134 420,136" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
-            <path d="M40,140 C114,98 194,86 286,114 C338,130 380,136 420,138" fill="none" stroke="#cbd5e1" stroke-width="1"/>
-            <path d="M62,140 C130,104 208,94 296,120 C344,134 384,138 420,140" fill="none" stroke="#e2e8f0" stroke-width="1"/>
-          </svg>
-
-          <header class="cw-head">
-            <div class="cw-head-left">
-              <div class="cw-logo-box">
-                <img src="assets/heating-cooling-logo.jpg" alt="Heating Cooling">
-              </div>
-              <div class="cw-title-block">
-                <span class="cw-kicker">SEMANA ${String(weekNum).padStart(2, '0')} · ACOMPANHAMENTO CHECK-OUT SEMANAL</span>
-                <h1>${esc(dhCodeTitle)} <span class="cw-dot">·</span> semana${esc(pageCounter)}</h1>
-                <span class="cw-subtitle">${multiDhLabel}${checkinFormatDate(weekStart)} a ${checkinFormatDate(weekDays[weekDays.length - 1].date)} · Posição em ${checkinFormatDate(anchorDate)}${activeFilters ? ` · ${esc(activeFilters)}` : ''}</span>
-              </div>
-            </div>
-            <div class="cw-kpi-cards">
-              ${discCards.map(dc => {
-        const dcPct = dc.planned > 0 ? Math.round((dc.executed / dc.planned) * 100) : (dc.executed > 0 ? 100 : 0);
-        return `
-                  <div class="cw-kpi-card">
-                    <span class="cw-kpi-label">${esc(dc.discipline)}</span>
-                    <strong class="cw-kpi-value">${checkinNumber(dc.executed)} ${esc(dc.unit)}</strong>
-                    <small class="cw-kpi-sub">Plan. ${checkinNumber(dc.planned)} ${esc(dc.unit)} · ${dcPct}%</small>
-                  </div>
-                `;
-      }).join('')}
-            </div>
-          </header>
-
-          <div class="cw-table-wrap">
-            <table class="cw-table">
-              <thead>
-                <tr>
-                  <th class="cw-th-idx">#</th>
-                  <th class="cw-th-disc">Disciplina</th>
-                  <th class="cw-th-act">Local · atividade</th>
-                  ${weekDays.map(day => `<th class="cw-th-day ${day.isAnchor ? 'is-anchor-col' : ''}">${esc(day.label)}</th>`).join('')}
-                  <th class="cw-th-total">Total</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${tbodyHtml}
-              </tbody>
-            </table>
-          </div>
-
-          ${deviationsHtml}
-
-          <footer class="cw-footer">
-            <span>Células: <strong>Executado</strong> / <span style="color:#64748b;">P: Planejado</span> · Nº da tarefa (#) corresponde à justificativa abaixo da tabela</span>
-            <span>Heating Cooling Tecnologia · Emitido em ${esc(nowFormatted)}</span>
-          </footer>
-        </article>
+        <tr class="${isNewDisc ? 'cw-disc-start' : ''}">
+          <td class="cw-idx-col"><span class="cw-task-num ${hasDev ? 'has-dev' : ''}">${row.taskNum}</span></td>
+          <td class="cw-disc-col"><strong>${esc(row.discipline)}</strong></td>
+          <td class="cw-act-col"><strong>${esc(row.location)}</strong><span class="cw-sep"> · </span><span class="cw-act-desc">${esc(row.activity)}</span></td>
+          <td class="cw-unit-col"><span>${esc(row.unit)}</span></td>
+          ${dayCellsHtml}
+          <td class="cw-total-col">
+            <strong class="cw-total-exec">${checkinNumber(row.totalExecuted)} ${esc(row.unit)}</strong>
+            <span class="cw-plan">${row.totalPlanned > 0 ? `P: ${checkinNumber(row.totalPlanned)} ${esc(row.unit)}` : (row.hasCarryover ? (carryTarget > 0 ? `Saldo: ${checkinNumber(carryTarget)} ${esc(row.unit)}` : 'Saldo (sem. ant.)') : 'Extra (s/ meta)')}</span>
+          </td>
+          <td class="cw-pct-col">${pctBadgeHtml}</td>
+        </tr>
       `;
     }).join('');
+
+    const deviationsHtml = `
+      <section class="cw-deviations-box ${taskDeviations.length ? '' : 'is-all-ok'}">
+        <div class="cw-deviations-head">
+          <strong>${taskDeviations.length ? `Justificativas de não atendimento ao planejado (${taskDeviations.length} ${taskDeviations.length === 1 ? 'tarefa' : 'tarefas'})` : '✓ Aderência ao planejado'}</strong>
+          <span>Mesmo nº da tarefa na tabela · Referência até ${checkinFormatDate(anchorDate)}</span>
+        </div>
+        ${taskDeviations.length ? `
+          <div class="cw-deviations-grid">
+            ${taskDeviations.map(dev => `
+              <div class="cw-dev-item">
+                <span class="cw-dev-badge">${dev.taskNum}</span>
+                <div class="cw-dev-body">
+                  <div class="cw-dev-title">
+                    <strong>${esc(dev.location)}</strong> <span class="cw-dev-act">· ${esc(dev.activity)}</span>
+                  </div>
+                  <div class="cw-dev-days">
+                    ${dev.missedDays.map(md => `
+                      <div class="cw-dev-day-line">
+                        <span class="cw-dev-day-tag">${esc(md.dayLabel)}</span>
+                        <span class="cw-dev-qty">${md.planned > 0
+                          ? `${checkinNumber(md.executed)} / ${checkinNumber(md.planned)} ${esc(dev.unit)} (${md.pct}%)`
+                          : `${checkinNumber(md.executed)} ${esc(dev.unit)}${md.statusLabel ? ` · ${esc(md.statusLabel)}` : ''}`}</span>
+                        ${md.isExtra ? '<span class="cw-dev-extra-tag">Extra</span>' : ''}
+                        <span class="cw-dev-reason ${md.reason ? '' : 'is-empty'}">${md.reason ? esc(md.reason) : 'Motivo não informado no check-out'}</span>
+                      </div>
+                    `).join('')}
+                  </div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        ` : `
+          <p class="cw-dev-ok-msg">Todas as atividades com meta planejada até ${checkinFormatDate(anchorDate)} atingiram 100% do volume planejado.</p>
+        `}
+      </section>
+    `;
+
+    return `
+      <article class="checkin-weekly-page ${isCompactDh ? 'is-compact-dh' : ''}">
+        <svg class="cw-wave-decor" viewBox="0 0 420 140" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M0,140 L0,18 C48,68 94,116 168,140 Z" fill="#1b355c"/>
+          <path d="M0,140 L0,46 C42,88 86,122 146,140 Z" fill="#7c2130" opacity="0.92"/>
+          <path d="M22,140 C98,92 182,78 278,108 C332,125 376,134 420,136" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
+          <path d="M40,140 C114,98 194,86 286,114 C338,130 380,136 420,138" fill="none" stroke="#cbd5e1" stroke-width="1"/>
+          <path d="M62,140 C130,104 208,94 296,120 C344,134 384,138 420,140" fill="none" stroke="#e2e8f0" stroke-width="1"/>
+        </svg>
+
+        <header class="cw-head">
+          <div class="cw-head-left">
+            <div class="cw-logo-box">
+              <img src="assets/heating-cooling-logo.jpg" alt="Heating Cooling">
+            </div>
+            <div class="cw-title-block">
+              <span class="cw-kicker">SEMANA ${String(weekNum).padStart(2, '0')} · ACOMPANHAMENTO CHECK-OUT SEMANAL</span>
+              <h1>${esc(dhCodeTitle)} <span class="cw-dot">·</span> semana</h1>
+              <span class="cw-subtitle">${multiDhLabel}${checkinFormatDate(weekStart)} a ${checkinFormatDate(weekDays[weekDays.length - 1].date)} · Posição em ${checkinFormatDate(anchorDate)}${activeFilters ? ` · ${esc(activeFilters)}` : ''}</span>
+            </div>
+          </div>
+          <div class="cw-kpi-cards">
+            ${discCards.map(dc => {
+      const hasMultiUnits = (discUnitCounts.get(dc.discipline) || 0) > 1;
+      const dcLabel = hasMultiUnits ? `${dc.discipline} (${dc.unit})` : dc.discipline;
+      const dcPct = dc.planned > 0 ? Math.round((dc.executed / dc.planned) * 100) : null;
+      const dcPctCls = dcPct === null ? 'is-extra' : (dcPct >= 100 ? 'is-ok' : (dcPct > 0 ? 'is-partial' : 'is-miss'));
+      const dcSubHtml = dcPct !== null
+        ? `Plan. ${checkinNumber(dc.planned)} ${esc(dc.unit)} · <strong class="cw-kpi-pct ${dcPctCls}">${dcPct}%</strong>`
+        : `Extra (sem meta)`;
+      return `
+                <div class="cw-kpi-card">
+                  <span class="cw-kpi-label">${esc(dcLabel)}</span>
+                  <strong class="cw-kpi-value">${checkinNumber(dc.executed)} ${esc(dc.unit)}</strong>
+                  <small class="cw-kpi-sub">${dcSubHtml}</small>
+                </div>
+              `;
+    }).join('')}
+          </div>
+        </header>
+
+        <div class="cw-table-wrap">
+          <table class="cw-table ${hasSundayData ? 'has-sunday' : ''}">
+            <thead>
+              <tr>
+                <th class="cw-th-idx">#</th>
+                <th class="cw-th-disc">Disciplina</th>
+                <th class="cw-th-act">Local · atividade</th>
+                <th class="cw-th-unit">Unid.</th>
+                ${weekDays.map(day => `<th class="cw-th-day ${day.isAnchor ? 'is-anchor-col' : ''}">${esc(day.label)}</th>`).join('')}
+                <th class="cw-th-total">Total</th>
+                <th class="cw-th-pct">% Exec.</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${tbodyHtml}
+            </tbody>
+          </table>
+        </div>
+
+        ${deviationsHtml}
+
+        <footer class="cw-footer">
+          <span>Células: <strong>Executado</strong> / <span style="color:#64748b;">P: Planejado · %</span> · Nº da tarefa (#) corresponde à justificativa abaixo da tabela</span>
+          <span>Heating Cooling Tecnologia · Emitido em ${esc(nowFormatted)}</span>
+        </footer>
+      </article>
+    `;
   }).join('') : `
     <article class="checkin-weekly-page">
       <div style="padding:48px 24px; text-align:center; color:#64748b;">
@@ -6853,12 +7075,50 @@ function checkinOpenWeeklyCheckoutPDF() {
         white-space: nowrap;
       }
       .cw-table thead th:last-child { border-right: none; }
-      .cw-table thead th.cw-th-idx { width: 3.4%; text-align: center; padding: 8px 3px; }
-      .cw-table thead th.cw-th-disc { width: 10%; text-align: left; padding-left: 8px; }
-      .cw-table thead th.cw-th-act { width: 32.1%; text-align: left; padding-left: 8px; }
-      .cw-table thead th.cw-th-day { width: 7.2%; }
+      .cw-table thead th.cw-th-idx { width: 3.1%; text-align: center; padding: 8px 3px; }
+      .cw-table thead th.cw-th-disc { width: 9.2%; text-align: left; padding-left: 8px; }
+      .cw-table thead th.cw-th-act { width: 24.4%; text-align: left; padding-left: 8px; }
+      .cw-table thead th.cw-th-unit { width: 4.1%; text-align: center; padding: 8px 3px; }
+      .cw-table thead th.cw-th-day { width: 7%; }
+      .cw-table.has-sunday thead th.cw-th-act { width: 21.8%; }
+      .cw-table.has-sunday thead th.cw-th-day { width: 6.3%; }
       .cw-table thead th.cw-th-day.is-anchor-col { background: #163b7a; box-shadow: inset 0 -2px 0 #38bdf8; }
-      .cw-table thead th.cw-th-total { width: 11.3%; text-align: right; padding-right: 10px; }
+      .cw-table thead th.cw-th-total { width: 10.7%; text-align: right; padding-right: 10px; }
+      .cw-table thead th.cw-th-pct { width: 6.5%; text-align: center; padding: 8px 4px; }
+      .cw-unit-col { text-align: center; padding: 5px 3px !important; white-space: nowrap; }
+      .cw-unit-col span { display: inline-block; padding: 1px 5px; border-radius: 4px; background: #f1f5f9; border: 1px solid #e2e8f0; font-size: 9px; font-weight: 800; color: #0f172a; }
+      .cw-pct-col { text-align: center; padding: 5px 4px !important; white-space: nowrap; }
+      .cw-pct-badge {
+        display: inline-block;
+        padding: 2px 6px;
+        border-radius: 999px;
+        font-size: 9.5px;
+        font-weight: 800;
+        line-height: 1.2;
+      }
+      .cw-pct-badge.is-ok { background: #dcfce7; color: #15803d; }
+      .cw-pct-badge.is-partial { background: #fef3c7; color: #b45309; }
+      .cw-pct-badge.is-miss { background: #fee2e2; color: #b91c1c; }
+      .cw-pct-badge.is-extra { background: #ede9fe; color: #6d28d9; }
+      .cw-pct-badge.is-carry { background: #fef3c7; color: #b45309; }
+      .cw-pct-badge.is-neutral { background: #f1f5f9; color: #64748b; }
+      .cw-kpi-pct.is-ok { color: #15803d; }
+      .cw-kpi-pct.is-partial { color: #b45309; }
+      .cw-kpi-pct.is-miss { color: #b91c1c; }
+      .cw-extra-tag {
+        font-style: normal;
+        font-weight: 800;
+        color: #6d28d9;
+      }
+      .cw-dev-extra-tag {
+        display: inline-block;
+        padding: 0 4px;
+        border-radius: 4px;
+        background: #ede9fe;
+        color: #6d28d9;
+        font-size: 8.5px;
+        font-weight: 800;
+      }
       .cw-idx-col { text-align: center; padding: 5px 3px !important; }
       .cw-task-num {
         display: inline-flex;
@@ -6924,6 +7184,7 @@ function checkinOpenWeeklyCheckoutPDF() {
       .cw-ref { font-size: 7.5px; font-weight: 900; color: #b91c1c; margin-left: 1px; }
       .cw-plan { display: block; font-size: 8.5px; font-weight: 600; color: #64748b; margin-top: 1px; white-space: nowrap; }
       .cw-plan.is-extra-label { color: #6d28d9; }
+      .cw-plan.is-carry-label { color: #b45309; font-weight: 700; }
       .cw-total-col { text-align: right; padding-right: 10px !important; line-height: 1.2; white-space: nowrap; }
       .cw-total-exec { display: block; font-size: 11.5px; font-weight: 900; color: #0a2558; }
       .cw-deviations-box {
@@ -7016,19 +7277,24 @@ function checkinOpenWeeklyCheckoutPDF() {
         }
         .checkin-print-area .checkin-weekly-deck { gap: 0 !important; }
         .checkin-print-area .checkin-weekly-page {
-          border-radius: 0 !important;
+          border-radius: 6px !important;
+          border: 1px solid #cbd5e1 !important;
           box-shadow: none !important;
-          padding: 4mm 4mm 4mm 4mm !important;
-          margin: 0 !important;
+          padding: 3.5mm 4mm 3.5mm 4mm !important;
+          margin: 0 0 4.5mm 0 !important;
           width: 100% !important;
           break-inside: auto !important;
           page-break-inside: auto !important;
         }
-        .checkin-print-area .checkin-weekly-page.has-page-break {
-          break-before: page !important;
-          page-break-before: always !important;
+        .checkin-print-area .checkin-weekly-page:last-child {
+          margin-bottom: 0 !important;
         }
-        .checkin-print-area .cw-wave-decor { width: 165px !important; height: 58px !important; }
+        .checkin-print-area .checkin-weekly-page.is-compact-dh {
+          break-inside: avoid !important;
+          page-break-inside: avoid !important;
+        }
+        .checkin-print-area .cw-wave-decor { width: 120px !important; height: 42px !important; }
+        .checkin-print-area .cw-pct-badge { padding: 1px 5px !important; font-size: 7pt !important; }
         .checkin-print-area .cw-head {
           margin-bottom: 8px !important;
           gap: 10px !important;
@@ -7083,13 +7349,13 @@ function checkinOpenWeeklyCheckoutPDF() {
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
         <span style="font-size:12px; font-weight:800; color:#334155;">TIPO DO RELATÓRIO:</span>
         <button type="button" class="button compact button-outline" onclick="checkinOpenReportPDF('checkin')" style="font-size:11px; font-weight:800;">
-          🟢 Check-in do Dia (${checkinFormatDate(checkinSelectedDate)})
-        </button>
-        <button type="button" class="button compact button-outline" onclick="checkinOpenReportPDF('checkout')" style="font-size:11px; font-weight:800;">
-          🏁 Relatório de Check-out (${checkinFormatDate(checkinSelectedDate)})
+          🟢 Check-in + Curva S (${checkinFormatDate(checkinSelectedDate)})
         </button>
         <button type="button" class="button compact button-dark" onclick="checkinOpenWeeklyCheckoutPDF()" style="font-size:11px; font-weight:800;">
-          📊 Acompanhamento Check-out Semanal
+          📊 Check-out (Acompanhamento Semanal)
+        </button>
+        <button type="button" class="button compact button-outline" onclick="checkinOpenReportPDF('checkout')" style="font-size:11px; font-weight:800;">
+          📋 Detalhado Check-out + Curva S (${checkinFormatDate(checkinSelectedDate)})
         </button>
         <button type="button" class="button compact button-outline" onclick="checkinOpenReportPDF('curve')" style="font-size:11px; font-weight:800;">
           📈 Período da Curva S (${checkinFormatDate(checkinCurveStart)} a ${checkinFormatDate(checkinCurveEnd)})
@@ -7234,5 +7500,86 @@ window.checkinSetSummaryPeriod = checkinSetSummaryPeriod;
 window.checkinSetSummaryRange = checkinSetSummaryRange;
 window.checkinSetSummaryFilter = checkinSetSummaryFilter;
 window.checkinOpenReportPDF = checkinOpenReportPDF;
+window.checkinSetPdfDailyChartWindow = checkinSetPdfDailyChartWindow;
+window.checkinTogglePdfHideSettledCarryover = checkinTogglePdfHideSettledCarryover;
 window.checkinOpenWeeklyCheckoutPDF = checkinOpenWeeklyCheckoutPDF;
 window.checkinPrintReportPDF = checkinPrintReportPDF;
+
+/* ================= Barra de rolagem horizontal sincronizada no topo das tabelas ================= */
+(function initCheckinHorizontalScrollbars() {
+  let rafId = 0;
+  const observedWraps = new WeakSet();
+  const resizeObs = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => scheduleSync())
+    : null;
+
+  function syncAllBars() {
+    rafId = 0;
+    const wraps = document.querySelectorAll('.checkin-activity-table-wrap');
+    wraps.forEach(wrap => {
+      if (resizeObs && !observedWraps.has(wrap)) {
+        observedWraps.add(wrap);
+        resizeObs.observe(wrap);
+        const tbl = wrap.querySelector('table');
+        if (tbl) resizeObs.observe(tbl);
+      }
+
+      let bar = wrap.previousElementSibling;
+      if (!bar || !bar.classList.contains('checkin-hscroll-bar')) {
+        bar = document.createElement('div');
+        bar.className = 'checkin-hscroll-bar';
+        bar.innerHTML = '<button type="button" class="checkin-hscroll-btn" data-dir="-1" title="Rolar tabela para a esquerda">◀</button><div class="checkin-hscroll-track"><div class="checkin-hscroll-spacer"></div></div><button type="button" class="checkin-hscroll-btn" data-dir="1" title="Rolar tabela para a direita">▶</button>';
+        wrap.parentNode?.insertBefore(bar, wrap);
+
+        const track = bar.querySelector('.checkin-hscroll-track');
+        let syncing = false;
+        track.addEventListener('scroll', () => {
+          if (syncing) return;
+          syncing = true;
+          wrap.scrollLeft = track.scrollLeft;
+          syncing = false;
+        }, { passive: true });
+        wrap.addEventListener('scroll', () => {
+          if (syncing) return;
+          syncing = true;
+          track.scrollLeft = wrap.scrollLeft;
+          syncing = false;
+        }, { passive: true });
+        bar.querySelectorAll('.checkin-hscroll-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const dir = Number(btn.dataset.dir) || 1;
+            wrap.scrollBy({ left: dir * 320, behavior: 'smooth' });
+          });
+        });
+      }
+
+      const track = bar.querySelector('.checkin-hscroll-track');
+      const spacer = bar.querySelector('.checkin-hscroll-spacer');
+      const needsScroll = wrap.scrollWidth > wrap.clientWidth + 2;
+      bar.hidden = !needsScroll;
+      if (needsScroll && spacer && track) {
+        spacer.style.width = `${wrap.scrollWidth}px`;
+        track.scrollLeft = wrap.scrollLeft;
+      }
+    });
+  }
+
+  function scheduleSync() {
+    if (rafId) return;
+    rafId = requestAnimationFrame(syncAllBars);
+  }
+
+  window.addEventListener('resize', scheduleSync, { passive: true });
+  const startObserver = () => {
+    const appEl = document.getElementById('app') || document.body;
+    if (!appEl) return;
+    const obs = new MutationObserver(scheduleSync);
+    obs.observe(appEl, { childList: true, subtree: true });
+    scheduleSync();
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startObserver);
+  } else {
+    startObserver();
+  }
+})();

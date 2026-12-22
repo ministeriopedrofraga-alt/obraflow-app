@@ -9065,35 +9065,47 @@ function exportCSV() {
 function toast(message, error = false) { const root = document.getElementById('toastRoot'); const el = document.createElement('div'); el.className = `toast ${error ? 'error' : ''}`; el.innerHTML = `<span>${icon(error ? 'alert' : 'check')}</span><p>${esc(message)}</p>`; root.appendChild(el); setTimeout(() => el.remove(), 3800); }
 function closeMobileMenu() { document.getElementById('sidebar').classList.remove('open'); document.getElementById('mobileBackdrop').classList.remove('open'); }
 
-let deferredInstallPrompt = null;
+let deferredInstallPrompt = window.__deferredInstallPrompt || null;
 const installAppButton = document.getElementById('installAppButton');
 const isStandaloneApp = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
 
 async function installDataCenterApp() {
-  if (deferredInstallPrompt) {
-    const promptEvent = deferredInstallPrompt;
+  const promptEvent = deferredInstallPrompt || window.__deferredInstallPrompt || null;
+  if (promptEvent) {
     deferredInstallPrompt = null;
-    await promptEvent.prompt();
-    const choice = await promptEvent.userChoice;
-    if (choice.outcome !== 'accepted' && installAppButton) installAppButton.hidden = false;
-    return;
+    window.__deferredInstallPrompt = null;
+    try {
+      await promptEvent.prompt();
+      const choice = await promptEvent.userChoice;
+      if (choice.outcome !== 'accepted' && installAppButton) installAppButton.hidden = false;
+      return;
+    } catch (error) {
+      console.warn('Falha ao abrir prompt nativo de instalacao:', error);
+    }
   }
 
-  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
-  const instructions = isIos
-    ? 'No Safari, toque no botao Compartilhar e escolha Adicionar a Tela de Inicio.'
-    : 'Abra o menu do navegador e escolha Instalar aplicativo ou Adicionar a tela inicial.';
-  modal(`${modalHead('Instalar DataCenter Omnia', 'Acesso rapido no celular ou computador')}<div class="modal-body"><div class="public-availability">${icon('download')}<div><strong>${instructions}</strong><small>O atalho usara o icone da Heating Cooling com a plataforma elevatoria.</small></div></div></div><div class="modal-foot"><button class="button button-green" onclick="closeModal()">Entendi</button></div>`);
+  const ua = navigator.userAgent || '';
+  const isIos = /iphone|ipad|ipod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isInAppBrowser = /whatsapp|instagram|fbav|fban|line|wv\)/i.test(ua);
+  let instructions = 'Toque no menu do navegador (⋮) e escolha "Instalar aplicativo" ou "Adicionar à tela inicial".';
+  if (isInAppBrowser) {
+    instructions = 'Você abriu o link dentro de outro app (ex.: WhatsApp). Toque no menu (⋮) e escolha "Abrir no Chrome" (Android) ou "Abrir no Safari" (iPhone) para conseguir instalar o aplicativo.';
+  } else if (isIos) {
+    instructions = 'No iPhone/iPad (Safari), toque no botão Compartilhar (quadrado com seta para cima) e escolha "Adicionar à Tela de Início".';
+  }
+  modal(`${modalHead('Instalar DataCenter Omnia', 'Acesso rápido no celular ou computador')}<div class="modal-body"><div class="public-availability">${icon('download')}<div><strong>${instructions}</strong><small>O atalho usará o ícone da Heating Cooling e abrirá o sistema em tela cheia como aplicativo.</small></div></div></div><div class="modal-foot"><button class="button button-green" onclick="closeModal()">Entendi</button></div>`);
 }
 
 window.addEventListener('beforeinstallprompt', event => {
   event.preventDefault();
   deferredInstallPrompt = event;
+  window.__deferredInstallPrompt = event;
   if (installAppButton && !isStandaloneApp()) installAppButton.hidden = false;
 });
 
 window.addEventListener('appinstalled', () => {
   deferredInstallPrompt = null;
+  window.__deferredInstallPrompt = null;
   if (installAppButton) installAppButton.hidden = true;
   document.getElementById('dashboardInstallCard')?.remove();
   toast('DataCenter Omnia instalado com sucesso.');
@@ -9133,7 +9145,7 @@ if ('serviceWorker' in navigator && isLocalDevHost) {
     location.reload();
   });
 
-  window.addEventListener('load', () => {
+  const registerAppServiceWorker = () => {
     navigator.serviceWorker.register('/service-worker.js', { updateViaCache: 'none' })
       .then(registration => {
         serviceWorkerRegistration = registration;
@@ -9142,7 +9154,13 @@ if ('serviceWorker' in navigator && isLocalDevHost) {
       .catch(error => {
         console.warn('Falha ao registrar o aplicativo instalavel:', error);
       });
-  });
+  };
+
+  if (document.readyState === 'complete') {
+    registerAppServiceWorker();
+  } else {
+    window.addEventListener('load', registerAppServiceWorker);
+  }
 
   // Aplicativos instalados podem permanecer abertos por varios dias. Ao
   // voltar para a janela ou recuperar a internet, consulta o deploy atual.

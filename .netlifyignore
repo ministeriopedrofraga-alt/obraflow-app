@@ -12,7 +12,6 @@ LocalServer.exe
 serve.ps1
 README.md
 server.js
-checkin.js
 test-*.js
 scratch_*.js
 generate_*.js
