@@ -634,6 +634,7 @@ function checkinSyncCarryoverForReport(sourceReport, { includeUnstartedPast = fa
             notes: '',
             checkinAt: '',
             checkoutAt: '',
+            ...(checkinIsExtraActivity(activity) ? { isExtra: true } : {}),
             isCarryover: true,
             carryoverFromDate: sourceReport.workDate,
             carryoverOriginDate: activity.carryoverOriginDate || sourceReport.workDate,
@@ -1050,6 +1051,7 @@ async function checkinSyncCarryoverFromPreviousDay(targetDate, { persist = true,
               notes: '',
               checkinAt: '',
               checkoutAt: '',
+              ...(checkinIsExtraActivity(activity) ? { isExtra: true } : {}),
               isCarryover: true,
               carryoverFromDate: effectiveFromDate,
               carryoverOriginDate: effectiveOriginDate,
@@ -1191,17 +1193,20 @@ function checkinResolveMigratedStatus(activity, checkinAt, checkoutAt) {
   const rawStatus = String(activity?.status || '').trim();
   const planned = checkinParseNumber(activity?.plannedMeters);
   const executed = checkinParseNumber(activity?.executedMeters);
-  // Regra objetiva por metragem: bateu o previsto = Concluído; tem algo lançado abaixo do previsto = Parcial
+  // Regra objetiva por metragem: bateu o previsto = Concluído; abaixo do previsto = Parcial
   if (planned > 0 && executed >= planned) return 'Concluído';
   if (planned === 0 && executed > 0) return 'Concluído';
-  if (executed > 0 && executed < planned) return 'Parcial';
+  if (planned > 0 && executed > 0 && executed < planned) return rawStatus === 'Suspenso' ? 'Suspenso' : 'Parcial';
+  if (planned > 0 && executed < planned && (checkoutAt || rawStatus === 'Concluído')) {
+    return rawStatus === 'Suspenso' ? 'Suspenso' : 'Parcial';
+  }
   if (rawStatus && rawStatus !== CHECKIN_EXTRA_LEGACY_STATUS && CHECKIN_STATUS.includes(rawStatus)) {
     // Se já tem check-in ativo mas o status ficou travado em "Não iniciado", corrige para "Iniciado"
     if (rawStatus === 'Não iniciado' && checkinAt && !checkoutAt) return 'Iniciado';
     return rawStatus;
   }
   if (checkoutAt) {
-    if (planned > 0 && executed === 0) return 'Não iniciado';
+    if (planned > 0 && executed === 0) return 'Parcial';
     return 'Concluído';
   }
   if (checkinAt) return 'Iniciado';
@@ -1501,7 +1506,11 @@ async function checkinLoadReports({ force = false } = {}) {
     checkinReports.forEach(local => {
       delete local._cleanedGarbage;
       const remoteRecord = remote.get(local.id);
-      if (!remoteRecord || Date.parse(local.updatedAt || 0) > Date.parse(remoteRecord.updatedAt || 0)) {
+      const isPendingLocal = Boolean(local._pendingSync);
+      if (isPendingLocal && (!remoteRecord || Date.parse(local.updatedAt || 0) >= Date.parse(remoteRecord.updatedAt || 0))) {
+        if (!pending.some(p => p.id === local.id)) pending.push(local);
+        remote.set(local.id, local);
+      } else if (remoteRecord && Date.parse(local.updatedAt || 0) > Date.parse(remoteRecord.updatedAt || 0)) {
         if (!pending.some(p => p.id === local.id)) pending.push(local);
         remote.set(local.id, local);
       }
@@ -1513,10 +1522,16 @@ async function checkinLoadReports({ force = false } = {}) {
         await supabaseRestRequest(`${CHECKIN_TABLE}?on_conflict=id`, {
           method: 'POST',
           headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-          body: JSON.stringify(pending.map(checkinToRow))
+          body: JSON.stringify(pending.map(item => {
+            const clean = { ...item };
+            delete clean._pendingSync;
+            return checkinToRow(clean);
+          }))
         });
+        pending.forEach(item => { delete item._pendingSync; });
+        checkinSaveLocal();
       } catch (error) {
-        console.warn('HÃ¡ diÃ¡rios locais aguardando sincronizaÃ§Ã£o:', error);
+        console.warn('Há diários locais aguardando sincronização:', error);
       }
     }
   } catch (error) {
@@ -1535,7 +1550,7 @@ async function checkinSyncFromSupabase() {
 async function checkinPersistReports(reports, { silent = false } = {}) {
   const changed = Array.isArray(reports) ? reports : [reports];
   const now = new Date().toISOString();
-  const changedById = new Map(changed.map(report => [report.id, { ...report, updatedAt: now }]));
+  const changedById = new Map(changed.map(report => [report.id, { ...report, updatedAt: now, _pendingSync: true }]));
   checkinReports = checkinReports.map(report => changedById.get(report.id) || report);
   changedById.forEach((report, id) => {
     if (!checkinReports.some(item => item.id === id)) checkinReports.push(report);
@@ -1545,11 +1560,18 @@ async function checkinPersistReports(reports, { silent = false } = {}) {
 
   try {
     if (typeof supabaseRestRequest !== 'function') throw new Error('Supabase ainda não está pronto.');
+    const cleanRows = [...changedById.values()].map(report => {
+      const clean = { ...report };
+      delete clean._pendingSync;
+      return checkinToRow(clean);
+    });
     await supabaseRestRequest(`${CHECKIN_TABLE}?on_conflict=id`, {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify([...changedById.values()].map(checkinToRow))
+      body: JSON.stringify(cleanRows)
     });
+    changedById.forEach(report => { delete report._pendingSync; });
+    checkinSaveLocal();
     if (!silent) toast('Diário salvo e sincronizado.');
     return true;
   } catch (error) {
@@ -2453,6 +2475,17 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
     ? checkinMapBuildAxisSelectOptions(report.dh || '', activity.axis || '')
     : `<option value="${esc(activity.axis || '')}" selected>${esc(activity.axis || 'Eixo (opc.)')}</option>`;
 
+  const isNotStarted = currentStatus === 'Não iniciado';
+  const needsJustification = checkinActivityNeedsJustification(activity);
+  const reportHasProgress = (report.activities || []).some(a => Boolean(a.checkinAt || a.checkoutAt || checkinParseNumber(a.executedMeters) > 0));
+  const highlightJustification = needsJustification && (isClosed || isPartial || isSuspended || (isNotStarted && reportHasProgress && !isNightShift));
+  const missingPlanned = planned <= 0 && (isExtra || isRunning || isClosed || executed > 0);
+  const notesPlaceholder = isNotStarted
+    ? 'Obrigatório no checkout: informe a justificativa/observação'
+    : (needsJustification
+      ? 'Obrigatório: escreva o motivo de não atingir o planejado'
+      : (isExtra ? 'Observação / motivo da atividade extra (opcional)' : 'Observação'));
+
   return `<tr class="checkin-activity-row ${rowStateClass}" data-report-id="${esc(report.id)}" data-activity-id="${esc(activity.id)}">
     <td>${taskDhPill}${statusPill}${extraPill}${carryoverPill}<strong>${esc(activity.pstItem || (isExtra ? 'EXTRA' : '—'))}</strong><small>${esc(activity.scheduleId || (isExtra ? 'Atividade não programada' : 'Sem ID de cronograma'))}</small></td>
     <td>
@@ -2478,12 +2511,12 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
       ${recurrenceBadge}
     </td>
     <td><select class="checkin-unit-select" data-activity-field="unit" onchange="checkinAutoSaveReport('${esc(report.id)}').then(() => checkinRefreshDailyDom())">${unitOptions.map(u => `<option value="${esc(u)}" ${unit === u ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></td>
-    <td><div class="checkin-planned-wrap"><input class="checkin-number-input" type="number" min="0" step="0.1" data-activity-field="plannedMeters" value="${esc(planned)}" oninput="checkinUpdatePercent(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')"> <span>${esc(unit)}</span></div></td>
+    <td><div class="checkin-planned-wrap"><input class="checkin-number-input ${missingPlanned ? 'checkin-problem-needed' : ''}" type="number" min="${isExtra ? '0.1' : '0'}" step="0.1" data-activity-field="plannedMeters" value="${esc(planned)}" oninput="checkinUpdatePercent(this)" onchange="checkinOnPlannedChange(this, '${esc(report.id)}', '${esc(activity.id)}')"> <span>${esc(unit)}</span></div></td>
     <td><input class="checkin-number-input" type="number" min="0" step="0.1" data-activity-field="executedMeters" value="${esc(executed)}" oninput="checkinUpdatePercent(this)" onchange="checkinOnExecutedChange(this, '${esc(report.id)}', '${esc(activity.id)}')"></td>
     <td class="checkin-percent-cell">${percent}</td>
     <td><select data-activity-field="status" onchange="checkinOnTaskStatusChange(this, '${esc(report.id)}', '${esc(activity.id)}')">${CHECKIN_STATUS.map(status => `<option ${currentStatus === status ? 'selected' : ''}>${status}</option>`).join('')}</select></td>
-    <td><select class="${((planned > 0 && executed < planned && (isClosed || isPartial || isSuspended)) || isSuspended) && !activity.problemCode ? 'checkin-problem-needed' : ''}" data-activity-field="problemCode" onchange="checkinToggleOther(this); checkinAutoSaveReport('${esc(report.id)}')"><option value="">—</option>${CHECKIN_PROBLEMS.map(([code, label]) => `<option value="${code}" ${activity.problemCode === code ? 'selected' : ''}>${code} - ${label}</option>`).join('')}</select><input class="checkin-problem-other" data-activity-field="problemOther" placeholder="Descreva outro motivo" value="${esc(activity.problemOther || '')}" style="${activity.problemCode === 'OUTRO' ? '' : 'display:none'}" onchange="checkinAutoSaveReport('${esc(report.id)}')"></td>
-    <td><textarea class="checkin-note-input ${((planned > 0 && executed < planned && (isClosed || isPartial || isSuspended)) || isSuspended) && !String(activity.notes || '').trim() ? 'checkin-problem-needed' : ''}" data-activity-field="notes" rows="2" oninput="checkinResizeNote(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')" placeholder="${isExtra ? 'Observação / motivo da atividade extra (opcional)' : (planned > 0 && executed < planned ? 'Obrigatório: escreva o motivo de não atingir o planejado' : 'Observação')}" maxlength="500">${esc(activity.notes || '')}</textarea></td>
+    <td><select class="${highlightJustification && !activity.problemCode ? 'checkin-problem-needed' : ''}" data-activity-field="problemCode" onchange="checkinToggleOther(this); checkinAutoSaveReport('${esc(report.id)}')"><option value="">—</option>${CHECKIN_PROBLEMS.map(([code, label]) => `<option value="${code}" ${activity.problemCode === code ? 'selected' : ''}>${code} - ${label}</option>`).join('')}</select><input class="checkin-problem-other ${activity.problemCode === 'OUTRO' && !String(activity.problemOther || '').trim() ? 'checkin-problem-needed' : ''}" data-activity-field="problemOther" placeholder="Descreva outro motivo" value="${esc(activity.problemOther || '')}" style="${activity.problemCode === 'OUTRO' ? '' : 'display:none'}" oninput="if(this.value.trim())this.classList.remove('checkin-problem-needed')" onchange="checkinAutoSaveReport('${esc(report.id)}')"></td>
+    <td><textarea class="checkin-note-input ${highlightJustification && !String(activity.notes || '').trim() ? 'checkin-problem-needed' : ''}" data-activity-field="notes" rows="2" oninput="checkinResizeNote(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')" placeholder="${esc(notesPlaceholder)}" maxlength="500">${esc(activity.notes || '')}</textarea></td>
     <td class="checkin-task-actions">
       <label class="checkin-task-field-label"><span>Empresa</span><select data-activity-field="contractor" onchange="checkinUpdateCardTotals(this); checkinAutoSaveReport('${esc(report.id)}')">${checkinSelectOptions(companies, taskContractor, 'Selecione a empresa')}</select></label>
       <label class="checkin-task-field-label"><span data-crew-label>${esc(checkinActualCrewLabel(actDiscipline || report.discipline))}</span><input type="number" min="0" step="1" data-activity-field="actualCrew" value="${activity.actualCrew ?? ''}" placeholder="Pessoas" style="${isSuspended ? 'border-color:#dc2626;' : isRunning ? 'border-color:#16a34a;' : ''}" oninput="checkinUpdateCardTotals(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')"></label>
@@ -2497,14 +2530,14 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
       </div>
       ${isRunning ? `
         ${isSuspended
-          ? `<div class="checkin-time-box suspended"><strong>⏸ Suspensa · Entrada: ${checkinFormatTime(activity.checkinAt)}</strong><small>Atividade suspensa — ajuste os horários acima ou altere o status para retomar</small></div>`
-          : `<div class="checkin-time-box running"><strong>● Entrada: ${checkinFormatTime(activity.checkinAt)}</strong><small>Check-in ativo — ajuste os horários acima e clique nos botões abaixo para salvar</small></div>`}
+        ? `<div class="checkin-time-box suspended"><strong>⏸ Suspensa · Entrada: ${checkinFormatTime(activity.checkinAt)}</strong><small>Atividade suspensa — ajuste os horários acima ou altere o status para retomar</small></div>`
+        : `<div class="checkin-time-box running"><strong>● Entrada: ${checkinFormatTime(activity.checkinAt)}</strong><small>Check-in ativo — ajuste os horários acima e clique nos botões abaixo para salvar</small></div>`}
         <button class="button ${isSuspended ? 'button-outline' : 'button-green'} compact" onclick="checkinRegister('${esc(report.id)}','checkout','${esc(activity.id)}')">Registrar saída</button>
         <button class="button button-outline compact" onclick="checkinRegister('${esc(report.id)}','checkin','${esc(activity.id)}')">Salvar / atualizar entrada</button>
       ` : isClosed ? `
         ${isSuspended
-          ? `<div class="checkin-time-box suspended"><strong>⏸ Suspensa</strong><small>${activity.checkinAt && activity.checkoutAt ? `${checkinFormatTime(activity.checkinAt)} às ${checkinFormatTime(activity.checkoutAt)}` : timeSpanLabel || 'Suspensa'}</small></div>`
-          : `<div class="checkin-time-box closed"><strong>✓ Finalizada</strong><small>${activity.checkinAt && activity.checkoutAt ? `${checkinFormatTime(activity.checkinAt)} às ${checkinFormatTime(activity.checkoutAt)}` : timeSpanLabel || 'Concluída'}</small></div>`}
+        ? `<div class="checkin-time-box suspended"><strong>⏸ Suspensa</strong><small>${activity.checkinAt && activity.checkoutAt ? `${checkinFormatTime(activity.checkinAt)} às ${checkinFormatTime(activity.checkoutAt)}` : timeSpanLabel || 'Suspensa'}</small></div>`
+        : `<div class="checkin-time-box closed"><strong>✓ Finalizada</strong><small>${activity.checkinAt && activity.checkoutAt ? `${checkinFormatTime(activity.checkinAt)} às ${checkinFormatTime(activity.checkoutAt)}` : timeSpanLabel || 'Concluída'}</small></div>`}
         <button class="button button-outline compact" onclick="checkinRegister('${esc(report.id)}','checkout','${esc(activity.id)}')">Salvar / atualizar saída</button>
         <button class="button button-outline compact" onclick="checkinRegister('${esc(report.id)}','checkin','${esc(activity.id)}')">Salvar / atualizar entrada</button>
         <button class="button button-outline compact" onclick="checkinReopenTask('${esc(report.id)}','${esc(activity.id)}')">Reabrir tarefa</button>
@@ -2521,6 +2554,7 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
 function checkinResizeNote(textarea) {
   textarea.style.height = 'auto';
   textarea.style.height = `${Math.max(textarea.scrollHeight, 52)}px`;
+  if (textarea.value.trim()) textarea.classList.remove('checkin-problem-needed');
 }
 
 
@@ -2534,11 +2568,23 @@ function checkinUpdatePercent(input) {
   const executedInput = row.querySelector('[data-activity-field="executedMeters"]');
   const planned = plannedInput ? checkinParseNumber(plannedInput.value) : checkinParseNumber(activity.plannedMeters);
   const executed = executedInput ? checkinParseNumber(executedInput.value) : checkinParseNumber(activity.executedMeters);
+  if (plannedInput && (checkinIsExtraActivity(activity) || activity.checkinAt || activity.checkoutAt || executed > 0)) {
+    plannedInput.classList.toggle('checkin-problem-needed', planned <= 0);
+  }
   const cell = row.querySelector('.checkin-percent-cell');
   if (cell) cell.textContent = planned > 0 ? `${checkinNumber(executed / planned * 100, 0)}%` : executed ? '100%' : '—';
+  const statusSelect = row.querySelector('select[data-activity-field="status"]');
+  if (statusSelect && statusSelect.value !== 'Suspenso') {
+    if (planned > 0 && executed >= planned) {
+      statusSelect.value = 'Concluído';
+    } else if (planned > 0 && executed < planned && (executed > 0 || activity.checkoutAt || statusSelect.value === 'Concluído')) {
+      statusSelect.value = 'Parcial';
+    }
+  }
 }
 
 function checkinToggleOther(select) {
+  if (select.value) select.classList.remove('checkin-problem-needed');
   const input = select.closest('td')?.querySelector('.checkin-problem-other');
   if (input) input.style.display = select.value === 'OUTRO' ? '' : 'none';
 }
@@ -2677,6 +2723,51 @@ function checkinRefreshDailyDom() {
   return false;
 }
 
+async function checkinOnPlannedChange(input, reportId, activityId) {
+  const report = checkinCaptureReport(reportId);
+  if (!report) return;
+  const activity = report.activities.find(item => item.id === activityId);
+  if (!activity) return;
+
+  activity.carryoverDismissed = false;
+  const planned = checkinParseNumber(activity.plannedMeters);
+  const executed = checkinParseNumber(activity.executedMeters);
+  const now = new Date().toISOString();
+
+  if (planned > 0 && executed < planned && (executed > 0 || activity.checkoutAt || activity.status === 'Concluído')) {
+    if (activity.status !== 'Suspenso') {
+      activity.status = 'Parcial';
+    }
+  } else if (planned > 0 && executed >= planned) {
+    if (!activity.status || ['Não iniciado', 'Iniciado', 'Parcial'].includes(activity.status)) {
+      activity.status = 'Concluído';
+      if (activity.checkinAt && !activity.checkoutAt) {
+        activity.checkoutAt = now;
+      }
+    }
+  }
+
+  const checkedIn = report.activities.filter(item => item.checkinAt);
+  const checkedOut = report.activities.filter(item => item.checkoutAt);
+  report.checkinAt = checkedIn.map(item => item.checkinAt).sort()[0] || '';
+  report.checkoutAt = report.activities.length && checkedOut.length === report.activities.length
+    ? checkedOut.map(item => item.checkoutAt).sort().at(-1) : '';
+  report.status = report.checkoutAt ? 'fechado' : report.checkinAt ? 'iniciado' : 'planejado';
+
+  const carryResult = checkinSyncCarryoverForReport(report);
+  await checkinPersistWithCarryover(report, carryResult, { silent: true });
+
+  if (carryResult) {
+    const remaining = checkinActivityRemainingMeters(activity);
+    if (remaining > 0 && (carryResult.addedCount > 0 || carryResult.updatedCount > 0)) {
+      toast(`Planejado atualizado e saldo restante (${checkinNumber(remaining)} ${activity.unit || 'm'}) sincronizado para ${checkinFormatDate(carryResult.nextDate)}.`);
+    } else if (carryResult.deletedReportId || carryResult.removedCount > 0) {
+      toast(`Planejado atualizado e saldo pendente de ${checkinFormatDate(carryResult.nextDate)} removido automaticamente.`);
+    }
+  }
+  if (!checkinRefreshDailyDom()) renderCheckIn();
+}
+
 async function checkinOnExecutedChange(input, reportId, activityId) {
   const report = checkinCaptureReport(reportId);
   if (!report) return;
@@ -2689,8 +2780,8 @@ async function checkinOnExecutedChange(input, reportId, activityId) {
   const executed = checkinParseNumber(activity.executedMeters);
   const now = new Date().toISOString();
 
-  if (planned > 0 && executed > 0 && executed < planned) {
-    if (!activity.status || ['Não iniciado', 'Iniciado', 'Concluído'].includes(activity.status)) {
+  if (planned > 0 && executed < planned && (executed > 0 || activity.checkoutAt || activity.status === 'Concluído')) {
+    if (activity.status !== 'Suspenso') {
       activity.status = 'Parcial';
     }
   } else if (planned > 0 && executed >= planned) {
@@ -2854,9 +2945,23 @@ async function checkinOnTaskStatusChange(select, reportId, activityId) {
   if (!activity) return;
 
   const newStatus = String(select.value || '').trim();
+  const prevStatus = checkinResolveMigratedStatus(activity, activity.checkinAt, activity.checkoutAt);
+  const row = select.closest('tr');
+
+  if (newStatus === 'Concluído' && checkinParseNumber(activity.plannedMeters) <= 0) {
+    select.value = prevStatus;
+    const plannedInput = row?.querySelector('input[data-activity-field="plannedMeters"]');
+    if (plannedInput) {
+      plannedInput.classList.add('checkin-problem-needed');
+      plannedInput.focus();
+    }
+    return toast(checkinIsExtraActivity(activity)
+      ? 'Informe o previsto (> 0) na atividade extra antes de concluir.'
+      : 'Informe o previsto do dia (> 0) antes de concluir a tarefa.', true);
+  }
+
   activity.status = newStatus;
 
-  const row = select.closest('tr');
   const checkinTimeInput = row?.querySelector('input[data-activity-field="checkinTime"]');
   const checkoutTimeInput = row?.querySelector('input[data-activity-field="checkoutTime"]');
   const typedCheckinTime = checkinTimeInput ? String(checkinTimeInput.value || '').trim() : '';
@@ -3048,6 +3153,150 @@ async function checkinSaveDraft(reportId) {
   renderCheckIn();
 }
 
+function checkinActivityNeedsJustification(activity) {
+  const planned = checkinParseNumber(activity?.plannedMeters);
+  const executed = checkinParseNumber(activity?.executedMeters);
+  const status = checkinResolveMigratedStatus(activity, activity?.checkinAt, activity?.checkoutAt);
+  return (planned > 0 && executed < planned)
+    || status === 'Não iniciado'
+    || status === 'Parcial'
+    || status === 'Suspenso';
+}
+
+function checkinValidateActivityForCheckout(report, activity, { isReportCheckout = false } = {}) {
+  const planned = checkinParseNumber(activity?.plannedMeters);
+  const executed = checkinParseNumber(activity?.executedMeters);
+  const status = checkinResolveMigratedStatus(activity, activity?.checkinAt, activity?.checkoutAt);
+  const isExtra = checkinIsExtraActivity(activity);
+
+  if (planned <= 0 && (isExtra || !isReportCheckout || Boolean(activity?.checkinAt) || Boolean(activity?.checkoutAt) || executed > 0 || status !== 'Não iniciado')) {
+    return {
+      valid: false,
+      field: 'plannedMeters',
+      message: isExtra
+        ? 'Informe o previsto (> 0) na atividade extra antes de fazer o checkout.'
+        : 'Informe o previsto do dia (> 0) antes de fazer o checkout.',
+      shortReason: isExtra ? 'tarefa extra sem previsto (> 0)' : 'tarefa sem previsto (> 0)'
+    };
+  }
+
+  if (isReportCheckout) {
+    const isStillOpen = (Boolean(activity?.checkinAt) && !activity?.checkoutAt && status !== 'Concluído')
+      || (!activity?.checkoutAt && status === 'Iniciado');
+    if (isStillOpen) {
+      return {
+        valid: false,
+        field: 'checkout',
+        message: 'Registre a saída da tarefa em andamento antes de finalizar o checkout.',
+        shortReason: 'ainda em andamento (sem registro de saída)'
+      };
+    }
+  }
+
+  const needsJustification = checkinActivityNeedsJustification(activity);
+  if (needsJustification) {
+    if (!String(activity?.problemCode || '').trim()) {
+      const isNotStarted = status === 'Não iniciado';
+      return {
+        valid: false,
+        field: 'problemCode',
+        message: isNotStarted
+          ? 'Atividade com status "Não iniciado": selecione o código do problema (motivo) antes do checkout.'
+          : 'Executado abaixo do planejado / não concluído: selecione o código do problema (motivo) antes do checkout.',
+        shortReason: isNotStarted ? 'não iniciada sem motivo' : 'abaixo do planejado sem motivo'
+      };
+    }
+    if (activity.problemCode === 'OUTRO' && !String(activity?.problemOther || '').trim()) {
+      return {
+        valid: false,
+        field: 'problemOther',
+        message: 'Descreva o outro motivo do problema antes do checkout.',
+        shortReason: 'motivo "Outro" sem descrição'
+      };
+    }
+    if (!String(activity?.notes || '').trim()) {
+      const isNotStarted = status === 'Não iniciado';
+      return {
+        valid: false,
+        field: 'notes',
+        message: isNotStarted
+          ? 'Atividade com status "Não iniciado": preencha a observação antes do checkout.'
+          : 'Executado abaixo do planejado / não concluído: preencha a observação antes do checkout.',
+        shortReason: isNotStarted ? 'não iniciada sem observação' : 'abaixo do planejado sem observação'
+      };
+    }
+  } else if (activity?.problemCode === 'OUTRO' && !String(activity?.problemOther || '').trim()) {
+    return {
+      valid: false,
+      field: 'problemOther',
+      message: 'Descreva o outro motivo do imprevisto ou limpe o campo de código do problema.',
+      shortReason: 'motivo "Outro" sem descrição'
+    };
+  }
+
+  return { valid: true };
+}
+
+function checkinValidateReportForCheckout(report) {
+  const rawActivities = Array.isArray(report?.activities) ? report.activities : [];
+  const scopedActivities = rawActivities.filter(activity =>
+    (!checkinDisciplineFilter || checkinGetActivityDiscipline(report, activity) === checkinDisciplineFilter)
+    && (!checkinShiftFilter || checkinGetActivityShift(report, activity) === checkinShiftFilter)
+    && (!checkinAreaFilter || checkinExtractAreaLabel(report, activity) === checkinAreaFilter)
+  );
+  const hasDayActivities = scopedActivities.some(activity => checkinGetActivityShift(report, activity) !== 'Noturno');
+  const isPendingNightShift = activity =>
+    !checkinShiftFilter
+    && hasDayActivities
+    && checkinGetActivityShift(report, activity) === 'Noturno'
+    && !activity.checkinAt
+    && !activity.checkoutAt
+    && !activity.problemCode
+    && !activity.problemOther
+    && !checkinParseNumber(activity.executedMeters)
+    && checkinResolveMigratedStatus(activity, activity.checkinAt, activity.checkoutAt) === 'Não iniciado';
+
+  const issues = [];
+  scopedActivities.forEach(activity => {
+    if (isPendingNightShift(activity)) return;
+    const result = checkinValidateActivityForCheckout(report, activity, { isReportCheckout: true });
+    if (!result.valid) {
+      issues.push({ report, activity, ...result });
+    }
+  });
+  return issues;
+}
+
+function checkinHighlightCheckoutIssues(issues) {
+  if (!Array.isArray(issues) || !issues.length) return;
+  let focused = false;
+  issues.forEach(issue => {
+    const row = document.querySelector(`[data-report-card="${CSS.escape(issue.report.id)}"] [data-activity-id="${CSS.escape(issue.activity.id)}"]`);
+    if (!row) return;
+    let targetEl = null;
+    if (issue.field === 'plannedMeters') {
+      targetEl = row.querySelector('input[data-activity-field="plannedMeters"]');
+    } else if (issue.field === 'problemCode') {
+      targetEl = row.querySelector('select[data-activity-field="problemCode"]');
+    } else if (issue.field === 'problemOther') {
+      targetEl = row.querySelector('input[data-activity-field="problemOther"]');
+      if (targetEl) targetEl.style.display = '';
+    } else if (issue.field === 'notes') {
+      targetEl = row.querySelector('textarea[data-activity-field="notes"]');
+    } else if (issue.field === 'checkout') {
+      targetEl = row.querySelector('.checkin-task-actions button');
+    }
+    if (targetEl && issue.field !== 'checkout') {
+      targetEl.classList.add('checkin-problem-needed');
+    }
+    if (!focused) {
+      focused = true;
+      (targetEl || row).scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (targetEl && typeof targetEl.focus === 'function') targetEl.focus();
+    }
+  });
+}
+
 async function checkinRegister(reportId, action, activityId) {
   const report = checkinCaptureReport(reportId);
   if (!report) return;
@@ -3080,33 +3329,10 @@ async function checkinRegister(reportId, action, activityId) {
     return toast('Registre a entrada desta tarefa antes da saida.', true);
   }
   if (action === 'checkout') {
-    const plannedCheck = checkinParseNumber(activity.plannedMeters);
-    const executedCheck = checkinParseNumber(activity.executedMeters);
-    const isBelowPlanned = (plannedCheck > 0 && executedCheck < plannedCheck) || activity.status === 'Suspenso';
-    if (isBelowPlanned) {
-      if (!activity.problemCode) {
-        const probSelect = row?.querySelector('select[data-activity-field="problemCode"]');
-        if (probSelect) {
-          probSelect.classList.add('checkin-problem-needed');
-          probSelect.focus();
-        }
-        return toast('Executado abaixo do planejado: selecione o código do problema antes de registrar a saída.', true);
-      }
-      if (activity.problemCode === 'OUTRO' && !String(activity.problemOther || '').trim()) {
-        const otherInput = row?.querySelector('input[data-activity-field="problemOther"]');
-        if (otherInput) otherInput.focus();
-        return toast('Descreva o outro motivo do problema antes de registrar a saída.', true);
-      }
-      if (!String(activity.notes || '').trim()) {
-        const notesInput = row?.querySelector('textarea[data-activity-field="notes"]');
-        if (notesInput) {
-          notesInput.classList.add('checkin-problem-needed');
-          notesInput.focus();
-        }
-        return toast('Executado abaixo do planejado: escreva o motivo/justificativa na observação antes de registrar a saída.', true);
-      }
-    } else if (activity.problemCode === 'OUTRO' && !String(activity.problemOther || '').trim()) {
-      return toast('Descreva o outro motivo do imprevisto ou limpe o campo de código do problema.', true);
+    const validation = checkinValidateActivityForCheckout(report, activity, { isReportCheckout: false });
+    if (!validation.valid) {
+      checkinHighlightCheckoutIssues([{ report, activity, ...validation }]);
+      return toast(validation.message, true);
     }
   }
 
@@ -3125,12 +3351,14 @@ async function checkinRegister(reportId, action, activityId) {
     activity.checkoutAt = typedCheckoutTime
       ? checkinIsoFromTimeInput(report.workDate, typedCheckoutTime, now)
       : now;
-    if (!activity.status || activity.status === 'Iniciado' || activity.status === 'Não iniciado' || activity.status === CHECKIN_EXTRA_LEGACY_STATUS) {
-      const planned = checkinParseNumber(activity.plannedMeters);
-      const executed = checkinParseNumber(activity.executedMeters);
-      if (planned > 0 && executed > 0 && executed < planned) {
+    const planned = checkinParseNumber(activity.plannedMeters);
+    const executed = checkinParseNumber(activity.executedMeters);
+    if (activity.status !== 'Suspenso') {
+      if (planned > 0 && executed >= planned) {
+        activity.status = 'Concluído';
+      } else if (planned > 0 && executed < planned) {
         activity.status = 'Parcial';
-      } else if (executed > 0 || planned === 0) {
+      } else if (planned === 0 && executed > 0) {
         activity.status = 'Concluído';
       }
     }
@@ -3354,6 +3582,15 @@ function checkinBuildWhatsApp(report, action) {
 function checkinCopyWhatsApp(reportId, action) {
   const report = checkinCaptureReport(reportId) || checkinGetReport(reportId);
   if (!report) return;
+  if (action === 'checkout') {
+    const issues = checkinValidateReportForCheckout(report);
+    if (issues.length) {
+      checkinHighlightCheckoutIssues(issues);
+      const first = issues[0];
+      const taskName = first.activity.activity || first.activity.pstItem || 'Tarefa';
+      return toast(`Checkout bloqueado: ${issues.length} tarefa(s) pendente(s) de tratamento. "${taskName}" — ${first.shortReason}.`, true);
+    }
+  }
   checkinPersistReports(report, { silent: true });
   const text = checkinBuildWhatsApp(report, action);
   const fallbackCopy = () => {
@@ -3380,15 +3617,30 @@ function checkinCopyDayWhatsApp(action) {
       if (idx >= 0) checkinReports[idx] = captured;
     }
   });
-  const dayReports = checkinReports.filter(report => report.workDate === checkinSelectedDate
+  const matchingReports = checkinReports.filter(report => report.workDate === checkinSelectedDate
     && checkinEngineerMatchesFilter(report.engineer, checkinEngineerFilter)
     && (!checkinDhFilter || report.dh === checkinDhFilter)
     && (report.activities || []).some(activity =>
       (!checkinDisciplineFilter || checkinGetActivityDiscipline(report, activity) === checkinDisciplineFilter)
       && (!checkinShiftFilter || checkinGetActivityShift(report, activity) === checkinShiftFilter)
-      && (isCheckout
-        ? (activity.checkoutAt || activity.checkinAt || activity.problemCode || activity.problemOther || activity.notes || Number(activity.executedMeters) > 0 || (activity.status && activity.status !== 'Não iniciado'))
-        : activity.checkinAt)));
+      && (!checkinAreaFilter || checkinExtractAreaLabel(report, activity) === checkinAreaFilter)));
+  if (isCheckout) {
+    if (!matchingReports.length) return toast(`Nenhuma atividade encontrada em ${checkinFormatDate(checkinSelectedDate)}.`, true);
+    const allIssues = matchingReports.flatMap(report => checkinValidateReportForCheckout(report));
+    if (allIssues.length) {
+      checkinHighlightCheckoutIssues(allIssues);
+      const first = allIssues[0];
+      const taskName = first.activity.activity || first.activity.pstItem || 'Tarefa';
+      return toast(`Checkout do dia bloqueado: ${allIssues.length} tarefa(s) pendente(s) de tratamento. [${first.report.dh || 'DH'}] "${taskName}" — ${first.shortReason}.`, true);
+    }
+  }
+  const dayReports = isCheckout
+    ? matchingReports
+    : matchingReports.filter(report => (report.activities || []).some(activity =>
+      (!checkinDisciplineFilter || checkinGetActivityDiscipline(report, activity) === checkinDisciplineFilter)
+      && (!checkinShiftFilter || checkinGetActivityShift(report, activity) === checkinShiftFilter)
+      && (!checkinAreaFilter || checkinExtractAreaLabel(report, activity) === checkinAreaFilter)
+      && activity.checkinAt));
   if (!dayReports.length) return toast(`Nenhum ${isCheckout ? 'checkout' : 'check-in'} registrado em ${checkinFormatDate(checkinSelectedDate)}.`, true);
   const text = dayReports
     .sort((a, b) => a.dh.localeCompare(b.dh) || a.engineer.localeCompare(b.engineer, 'pt-BR'))
@@ -3995,6 +4247,7 @@ async function checkinSaveTaskEditor(event) {
 
   const modifiedById = new Map();
   const now = new Date().toISOString();
+  let invalidExtraPlanned = false;
 
   rows.forEach(row => {
     const reportId = row.dataset.reportId;
@@ -4024,6 +4277,16 @@ async function checkinSaveTaskEditor(event) {
     const newStatus = String(row.querySelector('[data-ed-field="status"]')?.value || activity.status || 'Não iniciado').trim();
     const newNotes = String(row.querySelector('[data-ed-field="notes"]')?.value || '').trim();
 
+    if (newPlanned <= 0 && (newExecuted > 0 || newStatus === 'Concluído' || activity.checkoutAt)) {
+      const plannedEl = row.querySelector('[data-ed-field="plannedMeters"]');
+      if (plannedEl) {
+        plannedEl.classList.add('checkin-problem-needed');
+        plannedEl.focus();
+      }
+      invalidExtraPlanned = true;
+      return;
+    }
+
     activity.unit = newUnit;
     activity.plannedMeters = newPlanned;
     const carried = checkinParseNumber(activity.carryoverAddedMeters);
@@ -4045,7 +4308,12 @@ async function checkinSaveTaskEditor(event) {
     }
   });
 
-  const toPersist = [];
+  if (invalidExtraPlanned) {
+    return toast('Informe o previsto (> 0) na atividade extra antes de salvar/concluir.', true);
+  }
+
+  const toPersistMap = new Map();
+  const deletedReportIds = new Set();
   modifiedById.forEach(report => {
     const checkedIn = report.activities.filter(item => item.checkinAt);
     const checkedOut = report.activities.filter(item => item.checkoutAt);
@@ -4053,11 +4321,27 @@ async function checkinSaveTaskEditor(event) {
     report.checkoutAt = report.activities.length && checkedOut.length === report.activities.length
       ? checkedOut.map(item => item.checkoutAt).sort().at(-1) : '';
     report.status = report.checkoutAt ? 'fechado' : report.checkinAt ? 'iniciado' : 'planejado';
-    toPersist.push(report);
+    toPersistMap.set(report.id, report);
   });
 
+  // Sincroniza carryover para cada dia alterado em ordem cronológica
+  const sortedModified = [...toPersistMap.values()].sort((a, b) => a.workDate.localeCompare(b.workDate));
+  sortedModified.forEach(report => {
+    const carryResult = checkinSyncCarryoverForReport(report);
+    if (carryResult?.nextReport && !toPersistMap.has(carryResult.nextReport.id)) {
+      toPersistMap.set(carryResult.nextReport.id, carryResult.nextReport);
+    }
+    if (carryResult?.deletedReportId && !toPersistMap.has(carryResult.deletedReportId)) {
+      deletedReportIds.add(carryResult.deletedReportId);
+    }
+  });
+
+  const toPersist = [...toPersistMap.values()];
   if (toPersist.length) {
     await checkinPersistReports(toPersist, { silent: false });
+  }
+  for (const delId of deletedReportIds) {
+    await checkinDeleteReportById(delId);
   }
   closeModal();
   renderCheckIn();
@@ -4447,12 +4731,13 @@ function checkinReadDhWorkbook(workbook) {
         return;
       }
 
-      const id = checkinReportId(workDate, dh, engineer);
+      const canonicalEngineer = checkinResolveCanonicalEngineer(engineer);
+      const id = checkinReportId(workDate, dh, canonicalEngineer);
       let report = grouped.get(id);
       if (!report) {
         report = checkinCreateReport({
-          workDate, dh, engineer, discipline,
-          hcEngineer: engineer,
+          workDate, dh, engineer: canonicalEngineer, discipline,
+          hcEngineer: canonicalEngineer,
           contractor: '',
           shift: currentBlockShift
         });
@@ -4540,9 +4825,10 @@ async function checkinImportWeekly(event) {
         rejectionReasons.push(`Linha ${rowIndex + 1}: ${reasons.join('; ')}`);
         continue;
       }
-      const id = checkinReportId(workDate, dh, engineer);
+      const canonicalEng = checkinResolveCanonicalEngineer(engineer);
+      const id = checkinReportId(workDate, dh, canonicalEng);
       let report = grouped.get(id);
-      if (!report) report = checkinCreateReport({ workDate, dh, engineer, ...data });
+      if (!report) report = checkinCreateReport({ workDate, dh, engineer: canonicalEng, ...data });
       else {
         for (const key of ['discipline', 'stage', 'front', 'contractor', 'hcEngineer', 'supervisor', 'shift', 'teamSize', 'hydraulicCrew', 'ductCrew', 'isolationCrew', 'logisticsCrew', 'weather']) {
           if (data[key] !== '' && data[key] !== undefined) report[key] = data[key];
@@ -4574,8 +4860,17 @@ async function checkinImportWeekly(event) {
 
     const merged = [];
     grouped.forEach(imported => {
-      const current = checkinGetReport(imported.id);
+      const current = checkinFindReportForScope(imported.workDate, imported.dh, imported.engineer);
       if (current) {
+        if (current.id && current.id !== imported.id) {
+          const oldPrefix = `${imported.id}-`;
+          imported.id = current.id;
+          imported.activities = imported.activities.map(act =>
+            String(act.id || '').startsWith(oldPrefix)
+              ? { ...act, id: `${current.id}-${String(act.id).slice(oldPrefix.length)}` }
+              : act
+          );
+        }
         const currentActivities = new Map(current.activities.map(activity => [activity.id, activity]));
         imported.activities = imported.activities.map(activity => {
           const saved = currentActivities.get(activity.id);
@@ -4665,7 +4960,7 @@ async function checkinOpenStandaloneExtra() {
       <label class="wide"><span>Atividade / serviço</span><input name="activity" required placeholder="Descreva o serviço fora do planejamento"></label>
       ${checkinExtraReasonFields()}
       <label><span>Unidade</span><select name="unit">${CHECKIN_UNITS.map((value, index) => `<option value="${value}" ${index === 0 ? 'selected' : ''}>${value}</option>`).join('')}</select></label>
-      <label><span>Quantidade estimada no dia</span><input name="plannedMeters" type="number" min="0" step="0.1" value="0" required></label>
+      <label><span>Quantidade prevista no dia</span><input name="plannedMeters" type="number" min="0.1" step="0.1" value="" placeholder="Ex: 10" required></label>
       <div class="modal-foot"><button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button class="button button-green" type="submit">Salvar atividade extra</button></div>
     </form>`, 'modal-large');
 }
@@ -4678,6 +4973,9 @@ async function checkinAddStandaloneExtra(event) {
   const engineer = checkinResolveCanonicalEngineer(String(data.engineer || '').trim());
   const extraReason = checkinExtraReasonFromForm(data);
   if (!workDate || !dh || !engineer) return toast('Confira a data, o DH e o nome do engenheiro.', true);
+  if (checkinParseNumber(data.plannedMeters) <= 0) {
+    return toast('Informe a quantidade prevista (> 0) para a atividade extra.', true);
+  }
   if (data.extraReasonCode === 'OUTRO' && !String(data.extraReasonOther || '').trim()) {
     return toast('Descreva o motivo quando escolher Outro.', true);
   }
@@ -4754,7 +5052,7 @@ async function checkinOpenManualActivity(reportId = '', isExtra = false) {
       <label class="wide"><span>Atividade / serviço (texto livre)</span><input name="activity" required placeholder="Digite a descrição da atividade extra"></label>
       ${checkinExtraReasonFields()}
       <label><span>Unidade</span><select name="unit">${CHECKIN_UNITS.map((value, index) => `<option value="${value}" ${index === 0 ? 'selected' : ''}>${value}</option>`).join('')}</select></label>
-      <label><span>Quantidade estimada no dia</span><input name="plannedMeters" type="number" min="0" step="0.1" value="0" required></label>
+      <label><span>Quantidade prevista no dia</span><input name="plannedMeters" type="number" min="0.1" step="0.1" value="" placeholder="Ex: 10" required></label>
       <div class="modal-foot"><button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button><button class="button button-green" type="submit">Salvar atividade extra</button></div>
     </form>`, 'modal-large');
 }
@@ -4765,6 +5063,9 @@ async function checkinAddManualActivity(event) {
   if (data.taskType !== 'extra') return toast('Tarefas programadas devem ser incluídas pela coordenação na agenda.', true);
   const sourceReport = checkinGetReport(data.reportId);
   if (!sourceReport) return toast('Diário não encontrado. Atualize a página e tente novamente.', true);
+  if (checkinParseNumber(data.plannedMeters) <= 0) {
+    return toast('Informe a quantidade prevista (> 0) para a atividade extra.', true);
+  }
   if (data.extraReasonCode === 'OUTRO' && !String(data.extraReasonOther || '').trim()) {
     return toast('Descreva o motivo quando escolher Outro.', true);
   }
@@ -4816,6 +5117,83 @@ async function checkinAddManualActivity(event) {
   renderCheckIn();
 }
 
+function checkinCleanupCarryoversFromDeleted(sourceReport, deletedActivities) {
+  if (!sourceReport || !Array.isArray(deletedActivities) || !deletedActivities.length) {
+    return { updatedReports: [], deletedReportIds: [] };
+  }
+  const deletedIds = new Set(deletedActivities.map(a => a?.id).filter(Boolean));
+  const deletedGroupKeys = new Set(
+    deletedActivities.map(a => checkinCarryoverGroupKey(sourceReport, a)).filter(Boolean)
+  );
+  const updatedReports = [];
+  const deletedReportIds = [];
+
+  checkinReports
+    .filter(fut =>
+      fut.id !== sourceReport.id
+      && fut.dh === sourceReport.dh
+      && fut.workDate > sourceReport.workDate
+    )
+    .forEach(futReport => {
+      const cloned = structuredClone(futReport);
+      let changed = false;
+      const kept = [];
+      (cloned.activities || []).forEach(item => {
+        const isCarry = checkinIsCarryoverActivity(item);
+        const itemSrcIds = Array.isArray(item.carryoverSourceIds) ? item.carryoverSourceIds : [];
+        const matchesId = deletedIds.has(item.carryoverSourceId)
+          || deletedIds.has(item.carryoverMergedFromId)
+          || itemSrcIds.some(id => deletedIds.has(id));
+        const matchesGroup = Boolean(
+          (isCarry || checkinParseNumber(item.carryoverAddedMeters) > 0)
+          && deletedGroupKeys.has(checkinCarryoverGroupKey(cloned, item))
+        );
+        if (!matchesId && !matchesGroup) {
+          kept.push(item);
+          return;
+        }
+        const untouched = !item.checkinAt && !item.checkoutAt && !checkinParseNumber(item.executedMeters);
+        if (isCarry && untouched) {
+          changed = true;
+          return;
+        }
+        if (!isCarry && checkinParseNumber(item.carryoverAddedMeters) > 0) {
+          const basePlanned = (item.basePlannedMeters !== undefined && item.basePlannedMeters !== null)
+            ? checkinParseNumber(item.basePlannedMeters)
+            : Math.max(0, Math.round((checkinParseNumber(item.plannedMeters) - checkinParseNumber(item.carryoverAddedMeters)) * 100) / 100);
+          item.plannedMeters = basePlanned;
+          delete item.basePlannedMeters;
+          delete item.carryoverAddedMeters;
+          delete item.carryoverMergedFromId;
+          delete item.carryoverSourceIds;
+          delete item.carryoverSourceDates;
+          delete item.carryoverFromDate;
+          delete item.carryoverOriginDate;
+          changed = true;
+        }
+        kept.push(item);
+      });
+      if (!changed) return;
+      if (!kept.length) {
+        deletedReportIds.push(cloned.id);
+        return;
+      }
+      cloned.activities = kept;
+      cloned.actualCrew = checkinActualCrewTotal(cloned);
+      cloned.actualPtaCount = checkinActualPtaTotal(cloned);
+      cloned.forkliftCount = checkinActualForkliftTotal(cloned);
+      cloned.contractor = checkinUniqueContractors(kept.map(a => a.contractor)).join(', ');
+      const checkedIn = kept.filter(a => a.checkinAt);
+      const checkedOut = kept.filter(a => a.checkoutAt);
+      cloned.checkinAt = checkedIn.map(a => a.checkinAt).sort()[0] || '';
+      cloned.checkoutAt = checkedOut.length === kept.length ? checkedOut.map(a => a.checkoutAt).sort().at(-1) : '';
+      cloned.status = cloned.checkoutAt ? 'fechado' : cloned.checkinAt ? 'iniciado' : 'planejado';
+      updatedReports.push(cloned);
+    });
+
+  return { updatedReports, deletedReportIds };
+}
+
 async function checkinDeleteActivity(reportId, activityId) {
   if (!checkinCanDeletePlanning()) return toast('Somente o perfil Master pode excluir atividades do planejamento.', true);
   const report = checkinGetReport(reportId);
@@ -4828,6 +5206,7 @@ async function checkinDeleteActivity(reportId, activityId) {
   const dismissedSourceReports = hasCarryoverSource
     ? checkinMarkCarryoverDismissedInSources(report, activity)
     : [];
+  const futureCleanup = checkinCleanupCarryoversFromDeleted(report, [activity]);
   const remainingActivities = report.activities.filter(item => item.id !== activityId);
   if (!remainingActivities.length) {
     if (typeof supabaseRestRequest === 'function' && navigator.onLine === false) {
@@ -4842,8 +5221,12 @@ async function checkinDeleteActivity(reportId, activityId) {
       }
       checkinReports = checkinReports.filter(item => item.id !== reportId);
       checkinSaveLocal();
-      if (dismissedSourceReports.length) {
-        await checkinPersistReports(dismissedSourceReports, { silent: true });
+      const extraToPersist = [...dismissedSourceReports, ...futureCleanup.updatedReports];
+      if (extraToPersist.length) {
+        await checkinPersistReports(extraToPersist, { silent: true });
+      }
+      for (const delId of futureCleanup.deletedReportIds) {
+        await checkinDeleteReportById(delId);
       }
     } catch (error) {
       console.warn('Falha ao excluir o planejamento compartilhado:', error);
@@ -4851,8 +5234,20 @@ async function checkinDeleteActivity(reportId, activityId) {
     }
   } else {
     report.activities = remainingActivities;
-    const toSave = dismissedSourceReports.length ? [report, ...dismissedSourceReports] : report;
+    report.actualCrew = checkinActualCrewTotal(report);
+    report.actualPtaCount = checkinActualPtaTotal(report);
+    report.forkliftCount = checkinActualForkliftTotal(report);
+    report.contractor = checkinUniqueContractors(remainingActivities.map(a => a.contractor)).join(', ');
+    const checkedIn = remainingActivities.filter(a => a.checkinAt);
+    const checkedOut = remainingActivities.filter(a => a.checkoutAt);
+    report.checkinAt = checkedIn.map(a => a.checkinAt).sort()[0] || '';
+    report.checkoutAt = checkedOut.length === remainingActivities.length ? checkedOut.map(a => a.checkoutAt).sort().at(-1) : '';
+    report.status = report.checkoutAt ? 'fechado' : report.checkinAt ? 'iniciado' : 'planejado';
+    const toSave = [report, ...dismissedSourceReports, ...futureCleanup.updatedReports];
     const synced = await checkinPersistReports(toSave, { silent: true });
+    for (const delId of futureCleanup.deletedReportIds) {
+      await checkinDeleteReportById(delId);
+    }
     if (!synced) {
       toast('Atividade removida neste aparelho; sincronizacao com o banco pendente.', true);
       renderCheckIn();
@@ -4889,6 +5284,7 @@ async function checkinDeleteReport(reportId) {
     });
   });
   const dismissedSourceReports = [...dismissedByReportId.values()];
+  const futureCleanup = checkinCleanupCarryoversFromDeleted(report, report.activities || []);
   try {
     if (typeof supabaseRestRequest === 'function') {
       const deleted = await supabaseRestRequest(`${CHECKIN_TABLE}?id=eq.${encodeURIComponent(reportId)}&select=id`, { method: 'DELETE', queueOffline: false, headers: { Prefer: 'return=representation' } });
@@ -4896,8 +5292,12 @@ async function checkinDeleteReport(reportId) {
     }
     checkinReports = checkinReports.filter(item => item.id !== reportId);
     checkinSaveLocal();
-    if (dismissedSourceReports.length) {
-      await checkinPersistReports(dismissedSourceReports, { silent: true });
+    const extraToPersist = [...dismissedSourceReports, ...futureCleanup.updatedReports];
+    if (extraToPersist.length) {
+      await checkinPersistReports(extraToPersist, { silent: true });
+    }
+    for (const delId of futureCleanup.deletedReportIds) {
+      await checkinDeleteReportById(delId);
     }
     toast('Planejamento e diário apagados.');
     renderCheckIn();
@@ -6919,8 +7319,8 @@ function checkinOpenWeeklyCheckoutPDF() {
                       <div class="cw-dev-day-line">
                         <span class="cw-dev-day-tag">${esc(md.dayLabel)}</span>
                         <span class="cw-dev-qty">${md.planned > 0
-                          ? `${checkinNumber(md.executed)} / ${checkinNumber(md.planned)} ${esc(dev.unit)} (${md.pct}%)`
-                          : `${checkinNumber(md.executed)} ${esc(dev.unit)}${md.statusLabel ? ` · ${esc(md.statusLabel)}` : ''}`}</span>
+        ? `${checkinNumber(md.executed)} / ${checkinNumber(md.planned)} ${esc(dev.unit)} (${md.pct}%)`
+        : `${checkinNumber(md.executed)} ${esc(dev.unit)}${md.statusLabel ? ` · ${esc(md.statusLabel)}` : ''}`}</span>
                         ${md.isExtra ? '<span class="cw-dev-extra-tag">Extra</span>' : ''}
                         <span class="cw-dev-reason ${md.reason ? '' : 'is-empty'}">${md.reason ? esc(md.reason) : 'Motivo não informado no check-out'}</span>
                       </div>
@@ -7558,6 +7958,7 @@ window.checkinToggleExtraReason = checkinToggleExtraReason;
 window.checkinToggleExtraReasonOther = checkinToggleExtraReasonOther;
 window.checkinAutoSaveReport = checkinAutoSaveReport;
 window.checkinOnReportResponsibleChange = checkinOnReportResponsibleChange;
+window.checkinOnPlannedChange = checkinOnPlannedChange;
 window.checkinOnExecutedChange = checkinOnExecutedChange;
 window.checkinOnTaskStatusChange = checkinOnTaskStatusChange;
 window.checkinDismissCarryover = checkinDismissCarryover;

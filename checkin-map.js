@@ -12,6 +12,8 @@ const checkinMapState = {
   focusDh: '',
   showAllLabels: true,
   showAxes: true,
+  isFullscreen: false,
+  hideSidebarInFullscreen: false,
   data: { terreo: null, cobertura: null },
   loading: { terreo: false, cobertura: false },
   error: { terreo: '', cobertura: '' },
@@ -787,6 +789,7 @@ function checkinRenderMap(engineers, dataHalls, areas, disciplines, companies) {
         <button class="button button-outline compact ${checkinMapState.showAxes ? 'active' : ''}" onclick="checkinMapToggleAxes()" title="Mostrar/ocultar grade de eixos estruturais">${checkinMapState.showAxes ? '📐 Ocultar eixos' : '📐 Mostrar eixos'}</button>
         <button class="button button-outline compact" onclick="checkinMapToggleLabels()" title="Mostrar/ocultar nomes das salas">${checkinMapState.showAllLabels ? '🏷️ Ocultar nomes' : '🏷️ Mostrar nomes'}</button>
         <button class="button button-outline compact" onclick="checkinMapToggleTheme()" title="Alternar tema claro/escuro">${isDark ? '☀️ Planta clara' : '🌙 Planta escura'}</button>
+        <button class="button button-green compact" onclick="checkinMapToggleFullscreen()" title="Expandir mapa em tela cheia (Esc para sair)">${checkinMapState.isFullscreen ? '✕ Sair da tela cheia' : '⛶ Tela cheia'}</button>
       </div>
     </section>
 
@@ -803,7 +806,7 @@ function checkinRenderMap(engineers, dataHalls, areas, disciplines, companies) {
   }).join('')}
     </section>
 
-    <section class="checkin-map-workspace">
+    <section class="checkin-map-workspace ${checkinMapState.isFullscreen ? 'is-fullscreen' : ''} ${checkinMapState.isFullscreen && checkinMapState.hideSidebarInFullscreen ? 'is-sidebar-hidden' : ''} ${isDark ? 'theme-dark' : ''}">
       <div class="checkin-map-canvas-card ${isDark ? 'theme-dark' : 'theme-light'}">
         <div class="checkin-map-canvas-head">
           <div>
@@ -811,9 +814,11 @@ function checkinRenderMap(engineers, dataHalls, areas, disciplines, companies) {
             <small>${checkinFormatDate(checkinSelectedDate)} · ${checkinMapState.focusDh || 'Todos os DHs (DH 01 a DH 10)'} · ${activeBuckets.length} local(is) iluminado(s)</small>
           </div>
           <div class="checkin-map-zoom-controls">
+            ${checkinMapState.isFullscreen ? `<button type="button" class="cm-fs-pill-btn" onclick="checkinMapToggleFullscreenSidebar()" title="${checkinMapState.hideSidebarInFullscreen ? 'Mostrar lista lateral' : 'Ocultar lista lateral'}">${checkinMapState.hideSidebarInFullscreen ? '📋 Lista' : '⇥ Ocultar lista'}</button>` : ''}
             <button type="button" onclick="checkinMapZoom(0.75)" title="Aproximar">+</button>
             <button type="button" onclick="checkinMapZoom(1.33)" title="Afastar">−</button>
             <button type="button" onclick="checkinMapResetZoom()" title="Enquadrar planta inteira">⟲</button>
+            <button type="button" class="cm-fs-toggle-btn ${checkinMapState.isFullscreen ? 'is-active' : ''}" onclick="checkinMapToggleFullscreen()" title="${checkinMapState.isFullscreen ? 'Sair da tela cheia (Esc)' : 'Expandir mapa em tela cheia'}">${checkinMapState.isFullscreen ? '✕' : '⛶'}</button>
           </div>
         </div>
 
@@ -1291,6 +1296,33 @@ function checkinMapToggleLabels() {
 function checkinMapToggleAxes() {
   checkinMapState.showAxes = !checkinMapState.showAxes;
   renderCheckIn();
+}
+
+function checkinMapSyncBodyFullscreenLock() {
+  if (typeof document === 'undefined' || !document.body) return;
+  document.body.classList.toggle('checkin-map-fs-open', Boolean(checkinMapState.isFullscreen));
+}
+
+function checkinMapToggleFullscreen(forceState) {
+  const next = typeof forceState === 'boolean' ? forceState : !checkinMapState.isFullscreen;
+  checkinMapState.isFullscreen = next;
+  if (!next) checkinMapState.hideSidebarInFullscreen = false;
+  checkinMapSyncBodyFullscreenLock();
+  renderCheckIn();
+}
+
+function checkinMapToggleFullscreenSidebar() {
+  checkinMapState.hideSidebarInFullscreen = !checkinMapState.hideSidebarInFullscreen;
+  renderCheckIn();
+}
+
+if (typeof window !== 'undefined' && !window.__checkinMapEscBound) {
+  window.__checkinMapEscBound = true;
+  window.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && checkinMapState.isFullscreen) {
+      checkinMapToggleFullscreen(false);
+    }
+  });
 }
 
 function checkinMapApplySvgViewBox() {

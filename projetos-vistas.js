@@ -2926,8 +2926,11 @@
 
     const pickBest = (candidates, seqNum = null) => {
       if (!candidates || !candidates.length) return null;
-      const sameDhList = candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
-      let pool = sameDhList.length ? sameDhList : candidates;
+      const sameDhList = dhNorm
+        ? candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm)
+        : candidates;
+      if (!sameDhList.length) return null;
+      let pool = sameDhList;
       if (sectorHint && pool.length > 1) {
         const sameSector = pool.filter(it => it.area === sectorHint);
         if (sameSector.length) {
@@ -2976,8 +2979,11 @@
 
     const pickDeterministicSlot = (candidates, seqNum) => {
       if (!candidates || !candidates.length || !seqNum || seqNum < 1) return null;
-      const sameDhList = candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
-      let pool = sameDhList.length ? sameDhList : candidates;
+      const sameDhList = dhNorm
+        ? candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm)
+        : candidates;
+      if (!sameDhList.length) return null;
+      let pool = sameDhList;
       if (sectorHint && pool.length > 1) {
         const sameSector = pool.filter(it => it.area === sectorHint);
         if (sameSector.length) {
@@ -3107,8 +3113,11 @@
     if (!opts?.exactOnly && !isChillerScoped) {
       const filterPoolForSheet = (candidates) => {
         if (!candidates || !candidates.length) return [];
-        const sameDh = candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm);
-        let pool = sameDh.length ? sameDh : candidates;
+        const sameDh = dhNorm
+          ? candidates.filter(it => (typeof normalizeDh === 'function' ? normalizeDh(it.dh) : it.dh) === dhNorm)
+          : candidates;
+        if (!sameDh.length) return [];
+        let pool = sameDh;
         if (sectorHint && pool.length > 1) {
           const sameSector = pool.filter(it => it.area === sectorHint);
           if (sameSector.length) {

@@ -21475,6 +21475,68 @@ body.sidebar-collapsed .pv-edge-left {
   align-items: start;
 }
 
+body.checkin-map-fs-open {
+  overflow: hidden;
+}
+
+.checkin-map-workspace.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 9990;
+  width: 100vw;
+  height: 100vh;
+  padding: 12px;
+  box-sizing: border-box;
+  background: #f1f5f9;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  align-items: stretch;
+}
+
+.checkin-map-workspace.is-fullscreen.theme-dark {
+  background: #020617;
+}
+
+.checkin-map-workspace.is-fullscreen.is-sidebar-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.checkin-map-workspace.is-fullscreen.is-sidebar-hidden .checkin-map-sidebar {
+  display: none;
+}
+
+.checkin-map-workspace.is-fullscreen .checkin-map-canvas-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.checkin-map-workspace.is-fullscreen .checkin-map-stage {
+  flex: 1;
+  height: auto !important;
+  min-height: 0;
+}
+
+.checkin-map-workspace.is-fullscreen .checkin-map-sidebar {
+  height: 100%;
+  max-height: 100%;
+  box-sizing: border-box;
+}
+
+.checkin-map-zoom-controls .cm-fs-pill-btn {
+  width: auto !important;
+  padding: 0 10px;
+  font-size: 12px !important;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.checkin-map-zoom-controls .cm-fs-toggle-btn.is-active {
+  background: #dc2626 !important;
+  border-color: #dc2626 !important;
+  color: #ffffff !important;
+}
+
 .checkin-map-canvas-card {
   border-radius: 14px;
   overflow: hidden;
