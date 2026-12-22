@@ -14877,12 +14877,22 @@ body.public-access-page .app-shell {
   border: 1px solid #fca5a5;
 }
 
+.checkin-activity-table tr.is-suspended,
 .checkin-activity-row.is-suspended {
-  background: #fff5f5;
+  background-color: #fff5f5 !important;
 }
 
+.checkin-activity-table tr.is-suspended>td:first-child {
+  border-left: 5px solid #dc2626 !important;
+}
+
+.checkin-activity-table tr.is-partial,
 .checkin-activity-row.is-partial {
-  background: #fffbeb;
+  background-color: #fffbeb !important;
+}
+
+.checkin-activity-table tr.is-partial>td:first-child {
+  border-left: 5px solid #d97706 !important;
 }
 
 .checkin-recurrence-badge {
@@ -15250,8 +15260,15 @@ button.checkin-day-chip:hover {
   color: #1e3a8a;
 }
 
+.checkin-time-box.suspended {
+  background: #fee2e2;
+  border: 1px solid #fca5a5;
+  color: #991b1b;
+}
+
 .checkin-time-box.running strong,
-.checkin-time-box.closed strong {
+.checkin-time-box.closed strong,
+.checkin-time-box.suspended strong {
   display: block;
   font-size: 10px;
 }
@@ -21522,6 +21539,8 @@ body.sidebar-collapsed .pv-edge-left {
   overflow: hidden;
   cursor: grab;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   touch-action: none;
   background: #f1f5f9;
 }
@@ -21538,6 +21557,9 @@ body.sidebar-collapsed .pv-edge-left {
   width: 100%;
   height: 100%;
   display: block;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
   stroke: none;
   stroke-width: 0;
 }
@@ -22154,6 +22176,113 @@ body.sidebar-collapsed .pv-edge-left {
 .cm-unmapped-box>strong {
   font-size: 12px;
   color: #475569;
+}
+
+.checkin-task-editor-loc-bar {
+  display: grid;
+  grid-template-columns: 155px minmax(0, 1fr) 165px;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+}
+
+.checkin-task-editor-loc-bar label {
+  display: grid;
+  gap: 4px;
+}
+
+.checkin-task-editor-loc-bar label span {
+  font-size: 11px;
+  font-weight: 700;
+  color: #475569;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.checkin-task-editor-loc-bar select,
+.checkin-task-editor-loc-bar input {
+  width: 100%;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 13px;
+  background: #fff;
+  color: #0f172a;
+}
+
+.checkin-loc-stack {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.checkin-loc-top-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  align-items: center;
+}
+
+.checkin-inline-level,
+.checkin-inline-axis {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 5px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+  background: #f1f5f9;
+  cursor: pointer;
+}
+
+.checkin-inline-location-select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  background: #fff;
+  cursor: pointer;
+}
+
+.checkin-inline-level:focus,
+.checkin-inline-axis:focus,
+.checkin-inline-location-select:focus {
+  outline: none;
+  border-color: #0284c7;
+  background: #fff;
+}
+
+.cm-act-axis-pill {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+@media (max-width: 1080px), (pointer: coarse) {
+  .checkin-map-zoom-controls {
+    gap: 6px;
+  }
+
+  .checkin-map-zoom-controls button {
+    width: 38px;
+    height: 36px;
+    font-size: 18px;
+    touch-action: manipulation;
+  }
 }
 
 @media (max-width: 1080px) {

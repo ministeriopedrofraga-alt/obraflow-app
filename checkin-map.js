@@ -11,13 +11,17 @@ const checkinMapState = {
   selectedZoneId: '',
   focusDh: '',
   showAllLabels: true,
+  showAxes: true,
   data: { terreo: null, cobertura: null },
   loading: { terreo: false, cobertura: false },
   error: { terreo: '', cobertura: '' },
   vb: null, // { x, y, w, h }
   dragging: false,
   dragStart: null,
-  dragMoved: false
+  dragMoved: false,
+  pointers: new Map(),
+  pinchStart: null,
+  lastTap: null
 };
 
 const CHECKIN_MAP_STATUS_META = {
@@ -101,8 +105,8 @@ async function checkinMapEnsureData(floor = checkinMapState.floor) {
   checkinMapState.error[key] = '';
   try {
     const url = key === 'cobertura'
-      ? './assets/plantas/mapa-cobertura.json?v=20261222_v281'
-      : './assets/plantas/mapa-terreo.json?v=20261222_v281';
+      ? './assets/plantas/mapa-cobertura.json?v=20261222_v286'
+      : './assets/plantas/mapa-terreo.json?v=20261222_v286';
     const resp = await fetch(url, { cache: 'no-cache' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const json = await resp.json();
@@ -139,6 +143,14 @@ function checkinMapActivityStatusKey(report, activity) {
 }
 
 function checkinMapDetectFloor(report, activity) {
+  const explicitLevel = checkinMapNormalizeText(activity?.level || '');
+  if (explicitLevel === 'COBERTURA' || explicitLevel === 'ROOFTOP' || explicitLevel === '3.00') {
+    return 'cobertura';
+  }
+  if (explicitLevel === 'TERREO' || explicitLevel === '1.00') {
+    return 'terreo';
+  }
+
   const locOnly = checkinMapNormalizeText([
     activity?.location,
     activity?.subArea,
@@ -279,8 +291,14 @@ function checkinMapMatchZonesForActivity(report, activity, floorData) {
       if (grp) { addMatch(grp); return matched; }
     }
 
-    // 6. Corredor Gerador / Salas RMUs (geral)
-    if (/\b(?:GERADOR|GERADORES|RMU|RMUS|TRAFO|CORREDOR\s+GER)\b/.test(locNorm)) {
+    // 5.5. Corredor Gerador (posicionado no corredor real entre SUBs e GEN/RMUs)
+    if (/\b(?:CORREDOR\s+(?:DE\s+)?GERADOR(?:ES)?|CORREDOR\s+GER\.?|CORR\.?\s+GER\.?)\b/.test(locNorm)) {
+      const corr = dhZones.find(z => z.kind === 'corredor-gerador');
+      if (corr) { addMatch(corr); return matched; }
+    }
+
+    // 6. Geradores / Salas RMUs (geral)
+    if (/\b(?:GERADOR|GERADORES|RMU|RMUS|TRAFO)\b/.test(locNorm)) {
       const grp = dhZones.find(z => z.kind === 'group-gerador');
       if (grp) { addMatch(grp); return matched; }
     }
@@ -389,6 +407,213 @@ function checkinMapCollectFilteredEntries() {
   return entries;
 }
 
+/* ================= Eixos Estruturais (DC01 — Calibrados pelo Projeto) ================= */
+
+const CHECKIN_MAP_X_AXES = (() => {
+  const axes = {};
+  const fillLinear = (startNum, endNum, xStart, xEnd) => {
+    const steps = Math.max(1, endNum - startNum);
+    for (let n = startNum; n <= endNum; n++) {
+      axes[n] = +(xStart + ((n - startNum) / steps) * (xEnd - xStart)).toFixed(1);
+    }
+  };
+  // DH 09 / DH 10 (eixos 1 a 13)
+  fillLinear(1, 13, 37.9, 249.1);
+  // DH 07 / DH 08 (eixos 14 a 26)
+  fillLinear(14, 26, 250.5, 463.5);
+  // DH 05 / DH 06 (eixos 27 a 39)
+  fillLinear(27, 39, 465.0, 678.0);
+  // Central (eixos 40 e 41)
+  axes[40] = 693.0;
+  axes[41] = 708.5;
+  // DH 03 / DH 04 (eixos 42 a 55 — calibrados diretamente pelas salas da planta executiva Setor 04)
+  Object.assign(axes, {
+    42: 722.5,
+    43: 744.8,
+    44: 761.7,
+    45: 776.3,
+    46: 793.4,
+    47: 815.8,
+    48: 834.1,
+    49: 853.9,
+    50: 875.8,
+    51: 889.0,
+    52: 908.0,
+    53: 921.0,
+    54: 938.5,
+    55: 951.0
+  });
+  // DH 01 / DH 02 (eixos 56 a 68)
+  fillLinear(56, 68, 964.0, 1160.5);
+  return axes;
+})();
+
+const CHECKIN_MAP_Y_AXES = {
+  A: 30.0,
+  B: 46.5,
+  C: 62.9,
+  D: 73.5,
+  E: 97.5,
+  F: 112.0,
+  G: 138.0,
+  H: 164.0,
+  I: 190.0,
+  J: 201.2,
+  K: 213.0,
+  L: 238.0,
+  M: 263.0,
+  N: 289.0,
+  O: 304.5,
+  P: 328.5,
+  Q: 342.1,
+  R: 358.5,
+  S: 375.0
+};
+
+const CHECKIN_MAP_DH_AXIS_RANGES = {
+  'DH 09': [1, 13],
+  'DH 10': [1, 13],
+  'DH 07': [14, 26],
+  'DH 08': [14, 26],
+  'DH 05': [27, 39],
+  'DH 06': [27, 39],
+  'DH 03': [42, 55],
+  'DH 04': [42, 55],
+  'DH 01': [56, 68],
+  'DH 02': [56, 68]
+};
+
+function checkinMapGetAxisX(axisNum) {
+  const n = Number(axisNum);
+  if (!Number.isFinite(n)) return null;
+  const rounded = Math.round(n);
+  if (CHECKIN_MAP_X_AXES[rounded] != null) return CHECKIN_MAP_X_AXES[rounded];
+  if (n < 1) return CHECKIN_MAP_X_AXES[1];
+  if (n > 68) return CHECKIN_MAP_X_AXES[68];
+  return null;
+}
+
+function checkinMapAxisOptionsForDh(dh = '') {
+  const normDh = checkinMapNormalizeDh(dh);
+  const range = CHECKIN_MAP_DH_AXIS_RANGES[normDh];
+  const opts = [];
+  if (range) {
+    const [a, b] = range;
+    for (let n = a; n <= b; n++) opts.push(`Eixo ${n}`);
+    const third = Math.floor((b - a) / 3);
+    opts.push(`Eixo ${a}-${a + third}`, `Eixo ${a + third + 1}-${a + third * 2}`, `Eixo ${a + third * 2 + 1}-${b}`);
+  } else {
+    for (let n = 1; n <= 68; n++) opts.push(`Eixo ${n}`);
+  }
+  return opts;
+}
+
+function checkinMapUpdateAxisDatalist(selectEl, datalistId) {
+  const dl = document.getElementById(datalistId);
+  if (!dl) return;
+  const opts = checkinMapAxisOptionsForDh(selectEl?.value || '');
+  dl.innerHTML = opts.map(v => `<option value="${esc(v)}">`).join('');
+}
+
+function checkinMapParseAxisSpec(activity) {
+  const rawAxis = checkinMapNormalizeText(activity?.axis || '');
+  const rawLoc = checkinMapNormalizeText([activity?.location, activity?.subArea].filter(Boolean).join(' '));
+
+  const parseFromText = (text, allowBareNumbers) => {
+    if (!text) return null;
+    // Intervalo com palavra-chave: "EIXO 44 A 48", "EIXOS 44-48", "E44-48"
+    let m = text.match(/\b(?:EIXOS?|EX\.?|E)\s*0?(\d{1,2})\s*(?:-|A|AO|ATE|\/)\s*(?:EIXO\s*|E)?0?(\d{1,2})\b/);
+    if (m) {
+      const a = Number(m[1]), b = Number(m[2]);
+      if (a >= 1 && a <= 68 && b >= 1 && b <= 68) {
+        const x1 = Math.min(a, b), x2 = Math.max(a, b);
+        return { x1, x2, yAxis: '', key: x1 === x2 ? `${x1}` : `${x1}-${x2}`, shortLabel: x1 === x2 ? `E${x1}` : `E${x1}-${x2}`, displayLabel: x1 === x2 ? `Eixo ${x1}` : `Eixos ${x1}–${x2}` };
+      }
+    }
+    if (allowBareNumbers) {
+      // No campo dedicado "Eixo", aceita "44-48", "44 a 48", "Q-45", "45"
+      m = text.match(/\b0?(\d{1,2})\s*(?:-|A|AO|ATE|\/)\s*0?(\d{1,2})\b/);
+      if (m) {
+        const a = Number(m[1]), b = Number(m[2]);
+        if (a >= 1 && a <= 68 && b >= 1 && b <= 68) {
+          const x1 = Math.min(a, b), x2 = Math.max(a, b);
+          return { x1, x2, yAxis: '', key: x1 === x2 ? `${x1}` : `${x1}-${x2}`, shortLabel: x1 === x2 ? `E${x1}` : `E${x1}-${x2}`, displayLabel: x1 === x2 ? `Eixo ${x1}` : `Eixos ${x1}–${x2}` };
+        }
+      }
+      const ym = text.match(/\b([A-S])\b/);
+      const nm = text.match(/\b0?(\d{1,2})\b/);
+      if (nm) {
+        const a = Number(nm[1]);
+        if (a >= 1 && a <= 68) {
+          const yAxis = ym ? ym[1] : '';
+          return {
+            x1: a, x2: a, yAxis,
+            key: yAxis ? `${a}${yAxis}` : `${a}`,
+            shortLabel: yAxis ? `E${a}/${yAxis}` : `E${a}`,
+            displayLabel: yAxis ? `Eixo ${a} / ${yAxis}` : `Eixo ${a}`
+          };
+        }
+      }
+    } else {
+      // No campo "Local", exige prefixo "EIXO" ou "E" seguido de número (evita confundir "SUB 4.6" ou "DH 04")
+      m = text.match(/\b(?:EIXOS?|EX\.?)\s*0?(\d{1,2})\b/);
+      if (m) {
+        const a = Number(m[1]);
+        if (a >= 1 && a <= 68) {
+          return { x1: a, x2: a, yAxis: '', key: `${a}`, shortLabel: `E${a}`, displayLabel: `Eixo ${a}` };
+        }
+      }
+    }
+    return null;
+  };
+
+  return parseFromText(rawAxis, true) || parseFromText(rawLoc, false);
+}
+
+function checkinMapResolveAxisZone(zone, axisSpec) {
+  if (!zone || !axisSpec || axisSpec.x1 == null) return zone;
+  // Aplica sub-posicionamento por eixo em zonas horizontais/amplas (corredores, fan walls, PDUs, DH, cobertura)
+  if ((zone.w || 0) < 25) return zone;
+  const ax1 = checkinMapGetAxisX(axisSpec.x1);
+  const ax2 = checkinMapGetAxisX(axisSpec.x2 ?? axisSpec.x1);
+  if (ax1 == null || ax2 == null) return zone;
+
+  const minBound = zone.x + 2;
+  const maxBound = zone.x + zone.w - 2;
+  const c1 = Math.max(minBound, Math.min(maxBound, ax1));
+  const c2 = Math.max(minBound, Math.min(maxBound, ax2));
+  const isRange = Math.abs(c2 - c1) >= 4;
+  const segW = isRange ? Math.max(12, Math.abs(c2 - c1)) : Math.min(zone.w, 18);
+  const segX = isRange
+    ? Math.min(c1, c2)
+    : Math.max(zone.x, Math.min(zone.x + zone.w - segW, c1 - segW / 2));
+
+  let segY = zone.y;
+  let segH = zone.h;
+  if (axisSpec.yAxis && CHECKIN_MAP_Y_AXES[axisSpec.yAxis] != null && zone.h >= 24) {
+    const ay = CHECKIN_MAP_Y_AXES[axisSpec.yAxis];
+    if (ay >= zone.y - 4 && ay <= zone.y + zone.h + 4) {
+      segH = Math.min(zone.h, 16);
+      segY = Math.max(zone.y, Math.min(zone.y + zone.h - segH, ay - segH / 2));
+    }
+  }
+
+  return {
+    ...zone,
+    id: `${zone.id}::axis::${axisSpec.key}`,
+    baseZoneId: zone.id,
+    label: `${zone.label} (${axisSpec.displayLabel})`,
+    shortLabel: `${zone.shortLabel} · ${axisSpec.shortLabel}`,
+    x: +segX.toFixed(1),
+    y: +segY.toFixed(1),
+    w: +segW.toFixed(1),
+    h: +segH.toFixed(1),
+    isAxisSegment: true,
+    isAxisRange: isRange,
+    axisLabel: axisSpec.displayLabel
+  };
+}
+
 function checkinMapBuildZoneIndex(entries, floorData) {
   const byZone = new Map();
   const unmapped = [];
@@ -401,7 +626,9 @@ function checkinMapBuildZoneIndex(entries, floorData) {
       unmapped.push(entry);
       continue;
     }
-    for (const zone of matchedZones) {
+    const axisSpec = checkinMapParseAxisSpec(entry.activity);
+    for (const rawZone of matchedZones) {
+      const zone = axisSpec ? checkinMapResolveAxisZone(rawZone, axisSpec) : rawZone;
       let bucket = byZone.get(zone.id);
       if (!bucket) {
         bucket = {
@@ -455,10 +682,12 @@ function checkinMapTargetViewBox(floorData, focusDh) {
 }
 
 function checkinRenderMap(engineers, dataHalls, areas, disciplines, companies) {
-  // Garante que uma re-renderização nunca deixe o mapa travado em modo de arraste
+  // Garante que uma re-renderização nunca deixe o mapa travado em modo de arraste ou pinça
   checkinMapState.dragging = false;
   checkinMapState.dragStart = null;
   checkinMapState.dragMoved = false;
+  checkinMapState.pinchStart = null;
+  if (checkinMapState.pointers) checkinMapState.pointers.clear();
 
   const terreoData = checkinMapState.data.terreo;
   const cobData = checkinMapState.data.cobertura;
@@ -555,6 +784,7 @@ function checkinRenderMap(engineers, dataHalls, areas, disciplines, companies) {
 
       <div class="checkin-map-view-actions">
         <button class="button button-dark compact" onclick="checkinMapExportPdf()" title="Exportar planta iluminada em PDF">📄 PDF Iluminado</button>
+        <button class="button button-outline compact ${checkinMapState.showAxes ? 'active' : ''}" onclick="checkinMapToggleAxes()" title="Mostrar/ocultar grade de eixos estruturais">${checkinMapState.showAxes ? '📐 Ocultar eixos' : '📐 Mostrar eixos'}</button>
         <button class="button button-outline compact" onclick="checkinMapToggleLabels()" title="Mostrar/ocultar nomes das salas">${checkinMapState.showAllLabels ? '🏷️ Ocultar nomes' : '🏷️ Mostrar nomes'}</button>
         <button class="button button-outline compact" onclick="checkinMapToggleTheme()" title="Alternar tema claro/escuro">${isDark ? '☀️ Planta clara' : '🌙 Planta escura'}</button>
       </div>
@@ -592,7 +822,7 @@ function checkinRenderMap(engineers, dataHalls, areas, disciplines, companies) {
           onpointerdown="checkinMapOnPointerDown(event)"
           onpointermove="checkinMapOnPointerMove(event)"
           onpointerup="checkinMapOnPointerUp(event)"
-          onpointerleave="checkinMapOnPointerUp(event)"
+          onpointerleave="checkinMapOnPointerLeave(event)"
           onpointercancel="checkinMapOnPointerUp(event)">
           ${floorData
       ? checkinMapBuildSvg(floorData, byZone, isDark)
@@ -606,7 +836,7 @@ function checkinRenderMap(engineers, dataHalls, areas, disciplines, companies) {
           <span><i style="background:#d97706"></i> Parcial</span>
           <span><i style="background:#dc2626"></i> Suspenso / Desvio</span>
           <span><i style="background:#6366f1"></i> Planejado</span>
-          <span class="cm-legend-tip">Scroll para zoom · Arraste para mover · Clique em um local para ver as atividades</span>
+          <span class="cm-legend-tip">Pinça ou scroll para zoom · Arraste para mover · Toque duplo para aproximar · Clique em um local</span>
         </div>
       </div>
 
@@ -631,6 +861,7 @@ function checkinMapArchitecturalBaseFill(kind, isDark) {
   if (kind === 'datahall') return '#dceefb';
   if (kind === 'cag') return '#dff3ef';
   if (kind === 'fanwall') return '#e8eef5';
+  if (kind === 'corredor-gerador') return '#f1f5f9';
   if (kind === 'pdu') return '#eef2f6';
   if (kind === 'anel') return '#e2eff8';
   if (kind === 'eletrica') return '#fef3c7';
@@ -641,6 +872,46 @@ function checkinMapArchitecturalBaseFill(kind, isDark) {
   if (kind === 'shaft-roof') return '#e0f2fe';
   if (kind === 'apoio') return '#f1f5f9';
   return 'transparent';
+}
+
+function checkinMapBuildAxesSvg(zoomFactor, isDark) {
+  const step = zoomFactor >= 1.7 ? 1 : (zoomFactor >= 1.2 ? 2 : 4);
+  const lineColor = isDark ? 'rgba(148, 163, 184, 0.16)' : 'rgba(100, 116, 139, 0.18)';
+  const bubbleBg = isDark ? 'rgba(15, 23, 42, 0.90)' : 'rgba(255, 255, 255, 0.94)';
+  const bubbleStroke = isDark ? 'rgba(148, 163, 184, 0.45)' : 'rgba(71, 85, 105, 0.45)';
+  const textColor = isDark ? '#cbd5e1' : '#334155';
+  const r = +(Math.max(2.6, Math.min(4.8, 4.6 / Math.sqrt(Math.max(1, zoomFactor * 0.7))))).toFixed(1);
+  const fs = +(r * 0.92).toFixed(1);
+
+  const parts = [];
+  // Eixos verticais numéricos (1..68)
+  for (const [numStr, x] of Object.entries(CHECKIN_MAP_X_AXES)) {
+    const n = Number(numStr);
+    const isMajor = n === 1 || n === 13 || n === 14 || n === 26 || n === 27 || n === 39 || n === 42 || n === 55 || n === 56 || n === 68;
+    if (step > 1 && !isMajor && (n % step !== 0)) continue;
+    parts.push(`<line x1="${x}" y1="24" x2="${x}" y2="378" stroke="${lineColor}" stroke-width="0.45" stroke-dasharray="2.5 2.5" vector-effect="non-scaling-stroke" />`);
+    // Bolhas no topo e na base
+    parts.push(`<circle cx="${x}" cy="20.5" r="${r}" fill="${bubbleBg}" stroke="${bubbleStroke}" stroke-width="0.5" vector-effect="non-scaling-stroke" />`);
+    parts.push(`<text x="${x}" y="${(20.5 + fs * 0.35).toFixed(1)}" font-size="${fs}" fill="${textColor}" text-anchor="middle" font-weight="700">${n}</text>`);
+    parts.push(`<circle cx="${x}" cy="382.5" r="${r}" fill="${bubbleBg}" stroke="${bubbleStroke}" stroke-width="0.5" vector-effect="non-scaling-stroke" />`);
+    parts.push(`<text x="${x}" y="${(382.5 + fs * 0.35).toFixed(1)}" font-size="${fs}" fill="${textColor}" text-anchor="middle" font-weight="700">${n}</text>`);
+  }
+
+  // Eixos horizontais alfabéticos (A..S)
+  const yEntries = Object.entries(CHECKIN_MAP_Y_AXES);
+  const showAllY = zoomFactor >= 1.5;
+  for (let i = 0; i < yEntries.length; i++) {
+    const [letter, y] = yEntries[i];
+    const isMajorY = ['A', 'C', 'D', 'J', 'O', 'P', 'Q', 'S'].includes(letter);
+    if (!showAllY && !isMajorY) continue;
+    parts.push(`<line x1="34" y1="${y}" x2="1163" y2="${y}" stroke="${lineColor}" stroke-width="0.45" stroke-dasharray="2.5 2.5" vector-effect="non-scaling-stroke" />`);
+    parts.push(`<circle cx="29.5" cy="${y}" r="${r}" fill="${bubbleBg}" stroke="${bubbleStroke}" stroke-width="0.5" vector-effect="non-scaling-stroke" />`);
+    parts.push(`<text x="29.5" y="${(y + fs * 0.35).toFixed(1)}" font-size="${fs}" fill="${textColor}" text-anchor="middle" font-weight="700">${letter}</text>`);
+    parts.push(`<circle cx="1167.5" cy="${y}" r="${r}" fill="${bubbleBg}" stroke="${bubbleStroke}" stroke-width="0.5" vector-effect="non-scaling-stroke" />`);
+    parts.push(`<text x="1167.5" y="${(y + fs * 0.35).toFixed(1)}" font-size="${fs}" fill="${textColor}" text-anchor="middle" font-weight="700">${letter}</text>`);
+  }
+
+  return `<g class="cm-axes-layer" pointer-events="none">${parts.join('')}</g>`;
 }
 
 function checkinMapBuildSvg(floorData, byZone, isDark, opts = {}) {
@@ -666,7 +937,7 @@ function checkinMapBuildSvg(floorData, byZone, isDark, opts = {}) {
     const dhMainZone = zones.find(z => z.dh === dh && (z.kind === 'datahall' || z.kind === 'cag'));
     const labelX = dhMainZone ? dhMainZone.x + dhMainZone.w / 2 : b.x + b.w / 2;
     const labelY = dhMainZone ? dhMainZone.y + dhMainZone.h / 2 + 5 : b.y + b.h / 2;
-    const hasDhLit = zones.some(z => z.dh === dh && byZone.has(z.id));
+    const hasDhLit = [...byZone.values()].some(bk => bk.zone?.dh === dh);
     return `
       <g class="cm-dh-frame ${isFocused ? 'is-focused' : ''} ${hasDhLit ? 'has-lit' : ''}">
         <rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="2" />
@@ -674,11 +945,19 @@ function checkinMapBuildSvg(floorData, byZone, isDark, opts = {}) {
       </g>`;
   }).join('');
 
-  // 3. Interactive zones: idle clickable rooms + glowing status dots (pontinhos) where teams are
-  const sortedZones = [...zones].sort((a, b) => {
+  // 3. Interactive zones: idle clickable rooms + glowing status dots (including axis sub-segments)
+  const virtualAxisZones = [...byZone.values()]
+    .map(b => b.zone)
+    .filter(z => z && z.isAxisSegment);
+  const combinedZones = [...zones, ...virtualAxisZones];
+
+  const sortedZones = combinedZones.sort((a, b) => {
     const aLit = byZone.has(a.id) ? 1 : 0;
     const bLit = byZone.has(b.id) ? 1 : 0;
     if (aLit !== bLit) return aLit - bLit;
+    const aAxis = a.isAxisSegment ? 1 : 0;
+    const bAxis = b.isAxisSegment ? 1 : 0;
+    if (aAxis !== bAxis) return aAxis - bAxis;
     const aBig = (a.composite || a.kind === 'datahall' || a.kind === 'cag') ? 0 : 1;
     const bBig = (b.composite || b.kind === 'datahall' || b.kind === 'cag') ? 0 : 1;
     return aBig - bBig;
@@ -732,14 +1011,20 @@ function checkinMapBuildSvg(floorData, byZone, isDark, opts = {}) {
     const tagH = +(tagFs * 1.65).toFixed(1);
     const tagY = +(cy + dotR + 1.8 * pinScale).toFixed(1);
 
+    const segFill = z.isAxisRange
+      ? (isDark ? meta.fillDark : meta.fillLight)
+      : (isSelected ? (isDark ? 'rgba(56,189,248,0.16)' : 'rgba(2,132,199,0.10)') : 'transparent');
+    const segStroke = (isSelected || z.isAxisRange) ? stroke : 'transparent';
+    const segStrokeW = isSelected ? 1.2 : (z.isAxisRange ? 0.85 : 0);
+
     return `
       <g class="cm-zone cm-zone-lit cm-status-${meta.key} ${isSelected ? 'is-selected' : ''} ${isRunning ? 'is-pulsing' : ''}"
          data-zone-id="${esc(z.id)}"
          ${forPdf ? '' : `onclick="checkinMapSelectZone('${esc(z.id)}')" onmouseenter="checkinMapHoverZone(event, '${esc(z.id)}')" onmouseleave="checkinMapHideTooltip()"`}>
         <rect class="cm-zone-hit" x="${z.x}" y="${z.y}" width="${z.w}" height="${z.h}" rx="1.2"
-              fill="${isSelected ? (isDark ? 'rgba(56,189,248,0.16)' : 'rgba(2,132,199,0.10)') : 'transparent'}"
-              stroke="${isSelected ? stroke : 'transparent'}"
-              stroke-width="${isSelected ? 1.2 : 0}" />
+              fill="${segFill}"
+              stroke="${segStroke}"
+              stroke-width="${segStrokeW}" />
         ${showRoomLabel && !showPinTag ? `<text x="${cx}" y="${(cy - dotR - 1.5).toFixed(1)}" font-size="${fitFs.toFixed(1)}" class="cm-zone-idle-label">${esc(z.shortLabel)}</text>` : ''}
         <circle class="cm-pin-halo" cx="${cx}" cy="${cy}" r="${haloR}" fill="${meta.color}" fill-opacity="${isRunning ? '0.26' : '0.16'}" />
         <circle class="cm-pin-dot" cx="${cx}" cy="${cy}" r="${dotR}"
@@ -774,6 +1059,7 @@ function checkinMapBuildSvg(floorData, byZone, isDark, opts = {}) {
         ${paths.walls ? `<path class="cm-cad-walls" d="${paths.walls}" />` : ''}
       </g>
       <g class="cm-dh-frames">${dhOverlays}</g>
+      ${checkinMapState.showAxes ? checkinMapBuildAxesSvg(zoomFactor, isDark) : ''}
       <g class="cm-zones-layer">${zoneSvg}</g>
     </svg>
   `;
@@ -893,7 +1179,7 @@ function checkinMapRenderActivityCard(e) {
         <span class="cm-act-disc">${esc(e.discipline || 'Geral')} · ${e.shift === 'Noturno' ? '🌙' : '☀️'} ${esc(e.shift)}</span>
       </div>
       <h4>${esc(a.activity || 'Atividade sem descrição')}</h4>
-      <div class="cm-act-loc">📍 ${esc(a.location || r.dh || 'Local não informado')}</div>
+      <div class="cm-act-loc">📍 ${esc(a.location || r.dh || 'Local não informado')}${a.axis ? ` <span class="cm-act-axis-pill">📐 ${esc(/^eixo/i.test(a.axis) ? a.axis : `Eixo ${a.axis}`)}</span>` : ''}</div>
       <div class="cm-act-meta">
         <span>👤 ${esc(r.engineer || 'A definir')}</span>
         ${e.contractor ? `<span>🏢 ${esc(e.contractor)}</span>` : ''}
@@ -908,6 +1194,7 @@ function checkinMapRenderActivityCard(e) {
       ${problem ? `<div class="cm-act-problem">⚠️ ${esc(problem)}</div>` : ''}
       ${a.notes ? `<div class="cm-act-notes">${esc(a.notes)}</div>` : ''}
       <div class="cm-act-actions">
+        <button class="button button-outline compact" onclick="checkinMapOpenLocationFix('${esc(r.id)}', '${esc(a.id)}')">📍 Ajustar local</button>
         <button class="button button-outline compact" onclick="checkinMapOpenInDaily('${esc(r.workDate)}', '${esc(r.dh)}')">Abrir no Diário</button>
       </div>
     </article>
@@ -965,7 +1252,12 @@ function checkinMapSelectZone(zoneId) {
 
 function checkinMapFlyToZone(zoneId) {
   const fd = checkinMapState.data[checkinMapState.floor];
-  const zone = fd?.zones?.find(z => z.id === zoneId);
+  let zone = fd?.zones?.find(z => z.id === zoneId);
+  if (!zone && fd) {
+    const entries = checkinMapCollectFilteredEntries();
+    const { byZone } = checkinMapBuildZoneIndex(entries, fd);
+    zone = byZone.get(zoneId)?.zone || null;
+  }
   checkinMapState.selectedZoneId = zoneId;
   if (zone && fd) {
     const def = checkinMapDefaultViewBox(fd);
@@ -996,6 +1288,11 @@ function checkinMapToggleLabels() {
   renderCheckIn();
 }
 
+function checkinMapToggleAxes() {
+  checkinMapState.showAxes = !checkinMapState.showAxes;
+  renderCheckIn();
+}
+
 function checkinMapApplySvgViewBox() {
   const svg = document.getElementById('checkinMapSvg');
   const vb = checkinMapState.vb;
@@ -1006,7 +1303,36 @@ function checkinMapApplySvgViewBox() {
 
 let checkinMapZoomRefreshTimer = null;
 
+function checkinMapSvgMetrics(svg, vb) {
+  const rect = svg.getBoundingClientRect();
+  if (!rect.width || !rect.height || !vb || !vb.w || !vb.h) return null;
+  const scalePx = Math.min(rect.width / vb.w, rect.height / vb.h);
+  const renderedW = vb.w * scalePx;
+  const renderedH = vb.h * scalePx;
+  const offsetX = rect.left + (rect.width - renderedW) / 2;
+  const offsetY = rect.top + (rect.height - renderedH) / 2;
+  return { rect, scalePx, offsetX, offsetY };
+}
+
+function checkinMapClampViewBox(vb, def) {
+  const w = Math.max(def.w * 0.08, Math.min(def.w, vb.w));
+  const h = w * (def.h / def.w);
+  const padX = Math.max(20, def.w * 0.04);
+  const padY = Math.max(20, def.h * 0.04);
+  const minX = def.x - padX;
+  const maxX = def.x + def.w - w + padX;
+  const minY = def.y - padY;
+  const maxY = def.y + def.h - h + padY;
+  return {
+    x: Math.max(minX, Math.min(maxX, vb.x)),
+    y: Math.max(minY, Math.min(maxY, vb.y)),
+    w,
+    h
+  };
+}
+
 function checkinMapRefreshSvg() {
+  if (checkinMapState.pointers && checkinMapState.pointers.size > 0) return;
   const stage = document.getElementById('checkinMapStage');
   const fd = checkinMapState.data[checkinMapState.floor];
   if (!stage || !fd) return;
@@ -1019,6 +1345,11 @@ function checkinMapRefreshSvg() {
   }
 }
 
+function checkinMapScheduleRefreshSvg(delay = 140) {
+  clearTimeout(checkinMapZoomRefreshTimer);
+  checkinMapZoomRefreshTimer = setTimeout(checkinMapRefreshSvg, delay);
+}
+
 function checkinMapZoom(factor, clientX = null, clientY = null) {
   const fd = checkinMapState.data[checkinMapState.floor];
   if (!fd) return;
@@ -1027,26 +1358,24 @@ function checkinMapZoom(factor, clientX = null, clientY = null) {
   const newW = Math.max(def.w * 0.08, Math.min(def.w, vb.w * factor));
   const newH = newW * (def.h / def.w);
 
-  let rx = 0.5, ry = 0.5;
   const svg = document.getElementById('checkinMapSvg');
-  if (svg && clientX !== null && clientY !== null) {
-    const rect = svg.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      rx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      ry = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-    }
+  const m = svg ? checkinMapSvgMetrics(svg, vb) : null;
+  let newX, newY;
+  if (m && clientX !== null && clientY !== null) {
+    const anchorX = vb.x + (clientX - m.offsetX) / m.scalePx;
+    const anchorY = vb.y + (clientY - m.offsetY) / m.scalePx;
+    const newScalePx = Math.min(m.rect.width / newW, m.rect.height / newH);
+    const newOffsetX = m.rect.left + (m.rect.width - newW * newScalePx) / 2;
+    const newOffsetY = m.rect.top + (m.rect.height - newH * newScalePx) / 2;
+    newX = anchorX - (clientX - newOffsetX) / newScalePx;
+    newY = anchorY - (clientY - newOffsetY) / newScalePx;
+  } else {
+    newX = vb.x + (vb.w - newW) / 2;
+    newY = vb.y + (vb.h - newH) / 2;
   }
-  const anchorX = vb.x + vb.w * rx;
-  const anchorY = vb.y + vb.h * ry;
-  checkinMapState.vb = {
-    x: Math.max(def.x - 20, Math.min(def.x + def.w - newW + 20, anchorX - newW * rx)),
-    y: Math.max(def.y - 20, Math.min(def.y + def.h - newH + 20, anchorY - newH * ry)),
-    w: newW,
-    h: newH
-  };
+  checkinMapState.vb = checkinMapClampViewBox({ x: newX, y: newY, w: newW, h: newH }, def);
   checkinMapApplySvgViewBox();
-  clearTimeout(checkinMapZoomRefreshTimer);
-  checkinMapZoomRefreshTimer = setTimeout(checkinMapRefreshSvg, 120);
+  checkinMapScheduleRefreshSvg(120);
 }
 
 function checkinMapResetZoom() {
@@ -1064,11 +1393,79 @@ function checkinMapOnWheel(event) {
   checkinMapZoom(factor, event.clientX, event.clientY);
 }
 
+function checkinMapStartPinch(fd) {
+  const pts = [...checkinMapState.pointers.values()];
+  if (pts.length < 2) return;
+  const [p1, p2] = pts;
+  const svg = document.getElementById('checkinMapSvg');
+  const vb = { ...(checkinMapState.vb || checkinMapDefaultViewBox(fd)) };
+  const m = svg ? checkinMapSvgMetrics(svg, vb) : null;
+  const midX = (p1.clientX + p2.clientX) / 2;
+  const midY = (p1.clientY + p2.clientY) / 2;
+  const dist = Math.max(10, Math.hypot(p2.clientX - p1.clientX, p2.clientY - p1.clientY));
+  checkinMapState.pinchStart = {
+    dist,
+    midX,
+    midY,
+    vb,
+    anchorX: m ? vb.x + (midX - m.offsetX) / m.scalePx : vb.x + vb.w / 2,
+    anchorY: m ? vb.y + (midY - m.offsetY) / m.scalePx : vb.y + vb.h / 2
+  };
+  checkinMapState.dragging = false;
+  checkinMapState.dragStart = null;
+  checkinMapState.dragMoved = true;
+}
+
 function checkinMapOnPointerDown(event) {
-  if (event.button !== 0) return;
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
   if (event.target && event.target.closest && event.target.closest('button, a, input, select')) return;
   const fd = checkinMapState.data[checkinMapState.floor];
   if (!fd) return;
+
+  if (!checkinMapState.pointers) checkinMapState.pointers = new Map();
+  checkinMapState.pointers.set(event.pointerId, {
+    clientX: event.clientX,
+    clientY: event.clientY,
+    pointerType: event.pointerType
+  });
+
+  const stage = document.getElementById('checkinMapStage');
+
+  if (checkinMapState.pointers.size >= 2) {
+    if (stage) {
+      stage.classList.add('is-dragging');
+      for (const pid of checkinMapState.pointers.keys()) {
+        try { stage.setPointerCapture(pid); } catch (_) { }
+      }
+    }
+    checkinMapState.lastTap = null;
+    checkinMapStartPinch(fd);
+    return;
+  }
+
+  // Detecta toque duplo no tablet/celular para aproximar (ou resetar se já muito próximo)
+  if (event.pointerType === 'touch') {
+    const now = Date.now();
+    const prev = checkinMapState.lastTap;
+    if (prev && (now - prev.time) < 320 && Math.hypot(event.clientX - prev.x, event.clientY - prev.y) < 34) {
+      checkinMapState.lastTap = null;
+      checkinMapState.dragMoved = true;
+      const def = checkinMapDefaultViewBox(fd);
+      const curVb = checkinMapState.vb || def;
+      const currentZoom = def.w / Math.max(1, curVb.w);
+      if (currentZoom >= 3.4) {
+        checkinMapState.vb = def;
+        checkinMapApplySvgViewBox();
+        checkinMapScheduleRefreshSvg(60);
+      } else {
+        checkinMapZoom(0.55, event.clientX, event.clientY);
+      }
+      return;
+    }
+    checkinMapState.lastTap = { time: now, x: event.clientX, y: event.clientY };
+  }
+
+  checkinMapState.pinchStart = null;
   checkinMapState.dragging = true;
   checkinMapState.dragMoved = false;
   checkinMapState.dragStart = {
@@ -1080,54 +1477,143 @@ function checkinMapOnPointerDown(event) {
 }
 
 function checkinMapOnPointerMove(event) {
+  const fd = checkinMapState.data[checkinMapState.floor];
+  if (!fd) return;
+
+  if (checkinMapState.pointers && checkinMapState.pointers.has(event.pointerId)) {
+    checkinMapState.pointers.set(event.pointerId, {
+      clientX: event.clientX,
+      clientY: event.clientY,
+      pointerType: event.pointerType
+    });
+  }
+
+  const svg = document.getElementById('checkinMapSvg');
+  const stage = document.getElementById('checkinMapStage');
+  if (!svg) return;
+
+  // Gestos de pinça com 2 dedos (zoom + pan simultâneos)
+  if (checkinMapState.pointers && checkinMapState.pointers.size >= 2) {
+    if (!checkinMapState.pinchStart) checkinMapStartPinch(fd);
+    const ps = checkinMapState.pinchStart;
+    const pts = [...checkinMapState.pointers.values()];
+    const [p1, p2] = pts;
+    const dist = Math.max(10, Math.hypot(p2.clientX - p1.clientX, p2.clientY - p1.clientY));
+    const midX = (p1.clientX + p2.clientX) / 2;
+    const midY = (p1.clientY + p2.clientY) / 2;
+
+    const def = checkinMapDefaultViewBox(fd);
+    const factor = ps.dist / dist;
+    const newW = Math.max(def.w * 0.08, Math.min(def.w, ps.vb.w * factor));
+    const newH = newW * (def.h / def.w);
+
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const newScalePx = Math.min(rect.width / newW, rect.height / newH);
+    const newOffsetX = rect.left + (rect.width - newW * newScalePx) / 2;
+    const newOffsetY = rect.top + (rect.height - newH * newScalePx) / 2;
+
+    const newX = ps.anchorX - (midX - newOffsetX) / newScalePx;
+    const newY = ps.anchorY - (midY - newOffsetY) / newScalePx;
+    checkinMapState.vb = checkinMapClampViewBox({ x: newX, y: newY, w: newW, h: newH }, def);
+    checkinMapApplySvgViewBox();
+    return;
+  }
+
   if (!checkinMapState.dragging || !checkinMapState.dragStart) return;
+  if (checkinMapState.dragStart.pointerId !== event.pointerId) return;
   // Se o botão esquerdo do mouse não estiver pressionado, encerra o arraste imediatamente
   if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
     checkinMapOnPointerUp(event);
     return;
   }
-  const svg = document.getElementById('checkinMapSvg');
-  const stage = document.getElementById('checkinMapStage');
-  if (!svg) return;
-  const rect = svg.getBoundingClientRect();
-  if (!rect.width || !rect.height) return;
+  const svb = checkinMapState.dragStart.vb;
+  const m = checkinMapSvgMetrics(svg, svb);
+  if (!m) return;
   const dxPx = event.clientX - checkinMapState.dragStart.clientX;
   const dyPx = event.clientY - checkinMapState.dragStart.clientY;
   if (!checkinMapState.dragMoved && Math.hypot(dxPx, dyPx) > 6) {
     checkinMapState.dragMoved = true;
+    checkinMapState.lastTap = null;
     if (stage) {
       stage.classList.add('is-dragging');
       try { stage.setPointerCapture(event.pointerId); } catch (_) { }
     }
   }
   if (!checkinMapState.dragMoved) return;
-  const svb = checkinMapState.dragStart.vb;
-  checkinMapState.vb = {
-    x: svb.x - (dxPx / rect.width) * svb.w,
-    y: svb.y - (dyPx / rect.height) * svb.h,
+  const def = checkinMapDefaultViewBox(fd);
+  checkinMapState.vb = checkinMapClampViewBox({
+    x: svb.x - dxPx / m.scalePx,
+    y: svb.y - dyPx / m.scalePx,
     w: svb.w,
     h: svb.h
-  };
+  }, def);
   checkinMapApplySvgViewBox();
+}
+
+function checkinMapOnPointerLeave(event) {
+  // Em touch/tablet, pointerleave pode disparar durante pinça sem soltar o dedo
+  if (event && event.pointerType !== 'mouse') return;
+  checkinMapOnPointerUp(event);
 }
 
 function checkinMapOnPointerUp(event) {
   const stage = document.getElementById('checkinMapStage');
-  if (stage) {
-    stage.classList.remove('is-dragging');
-    if (event && event.pointerId != null) {
+  const hadPinch = Boolean(checkinMapState.pinchStart);
+
+  if (event && event.pointerId != null) {
+    if (stage) {
       try { if (stage.hasPointerCapture(event.pointerId)) stage.releasePointerCapture(event.pointerId); } catch (_) { }
     }
+    if (checkinMapState.pointers) checkinMapState.pointers.delete(event.pointerId);
+  } else {
+    if (checkinMapState.pointers) checkinMapState.pointers.clear();
   }
+
+  const remaining = checkinMapState.pointers ? checkinMapState.pointers.size : 0;
+  const fd = checkinMapState.data[checkinMapState.floor];
+
+  if (remaining >= 2 && fd) {
+    checkinMapStartPinch(fd);
+    return;
+  }
+
+  if (remaining === 1 && fd) {
+    // Transição suave de pinça (2 dedos) para arraste (1 dedo)
+    const [remId, remPt] = [...checkinMapState.pointers.entries()][0];
+    checkinMapState.pinchStart = null;
+    checkinMapState.dragging = true;
+    checkinMapState.dragMoved = true;
+    checkinMapState.dragStart = {
+      pointerId: remId,
+      clientX: remPt.clientX,
+      clientY: remPt.clientY,
+      vb: { ...(checkinMapState.vb || checkinMapDefaultViewBox(fd)) }
+    };
+    return;
+  }
+
+  if (stage) stage.classList.remove('is-dragging');
   checkinMapState.dragging = false;
   checkinMapState.dragStart = null;
-  setTimeout(() => { checkinMapState.dragMoved = false; }, 30);
+  checkinMapState.pinchStart = null;
+  if (hadPinch) checkinMapScheduleRefreshSvg(80);
+  setTimeout(() => { checkinMapState.dragMoved = false; }, 35);
 }
 
 if (typeof window !== 'undefined' && !window.__checkinMapGlobalDragGuard) {
   window.__checkinMapGlobalDragGuard = true;
   window.addEventListener('pointerup', checkinMapOnPointerUp);
-  window.addEventListener('blur', checkinMapOnPointerUp);
+  window.addEventListener('pointercancel', checkinMapOnPointerUp);
+  window.addEventListener('blur', () => checkinMapOnPointerUp(null));
+  // Impede o zoom nativo da página no iPad/Safari quando a pinça acontece sobre o mapa
+  const blockSafariGesture = (e) => {
+    if (e.target && e.target.closest && e.target.closest('#checkinMapStage')) {
+      e.preventDefault();
+    }
+  };
+  window.addEventListener('gesturestart', blockSafariGesture, { passive: false });
+  window.addEventListener('gesturechange', blockSafariGesture, { passive: false });
 }
 
 function checkinMapExportPdf() {
@@ -1336,12 +1822,11 @@ function checkinMapHoverZone(event, zoneId) {
   const stage = document.getElementById('checkinMapStage');
   const fd = checkinMapState.data[checkinMapState.floor];
   if (!tip || !stage || !fd) return;
-  const zone = fd.zones.find(z => z.id === zoneId);
-  if (!zone) return;
-
   const entries = checkinMapCollectFilteredEntries();
   const { byZone } = checkinMapBuildZoneIndex(entries, fd);
   const bucket = byZone.get(zoneId);
+  const zone = bucket?.zone || fd.zones.find(z => z.id === zoneId);
+  if (!zone) return;
   const stageRect = stage.getBoundingClientRect();
   const left = Math.min(stageRect.width - 245, Math.max(8, event.clientX - stageRect.left + 14));
   const top = Math.min(stageRect.height - 95, Math.max(8, event.clientY - stageRect.top + 14));
@@ -1370,6 +1855,107 @@ function checkinMapHideTooltip() {
   if (tip) tip.style.display = 'none';
 }
 
+function checkinMapOpenLocationFix(reportId, activityId) {
+  if (typeof checkinGetReport !== 'function' || typeof modal !== 'function') return;
+  const report = checkinGetReport(reportId);
+  const activity = (report?.activities || []).find(a => a.id === activityId);
+  if (!report || !activity) return;
+
+  const dh = report.dh || '';
+  const level = activity.level || checkinMapDetectFloor(report, activity);
+  const locOptions = checkinMapStandardLocations(dh, level);
+  const axisOptions = checkinMapAxisOptionsForDh(dh);
+
+  modal(`${modalHead('Ajustar local no Mapa Iluminado', `${esc(dh)} · ${esc(activity.activity || 'Atividade')}`)}
+    <form class="checkin-manual-form" onsubmit="checkinMapSaveLocationFix(event)">
+      <input type="hidden" name="reportId" value="${esc(report.id)}">
+      <input type="hidden" name="activityId" value="${esc(activity.id)}">
+      <input type="hidden" name="dh" value="${esc(dh)}">
+      <label><span>Nível / Pavimento</span>
+        <select name="level" required onchange="checkinMapSyncCascadeForm(this)">
+          <option value="terreo" ${level !== 'cobertura' ? 'selected' : ''}>🏢 Térreo (1.00)</option>
+          <option value="cobertura" ${level === 'cobertura' ? 'selected' : ''}>❄️ Cobertura (3.00)</option>
+        </select>
+      </label>
+      <label><span>Subárea / Local (padrão do projeto)</span>
+        <select name="location" required onchange="checkinMapOnLocationSelectChange(this)">${checkinMapBuildLocationSelectOptions(dh, level, activity.location || '')}</select>
+      </label>
+      <label><span>Eixo (opcional)</span>
+        <select name="axis" onchange="checkinMapOnAxisSelectChange(this)">${checkinMapBuildAxisSelectOptions(dh, activity.axis || '')}</select>
+      </label>
+      <label class="wide" style="display:flex;align-items:center;gap:8px;flex-direction:row;cursor:pointer;margin-top:4px;">
+        <input type="checkbox" name="applyAllDays" value="1" checked style="width:auto;margin:0;">
+        <span style="font-size:13px;font-weight:600;color:#0f172a;">Aplicar também aos outros dias desta mesma tarefa importada</span>
+      </label>
+      <div class="modal-foot">
+        <button type="button" class="button button-outline" onclick="closeModal()">Cancelar</button>
+        <button type="submit" class="button button-green">Salvar e atualizar mapa</button>
+      </div>
+    </form>`);
+}
+
+async function checkinMapSaveLocationFix(event) {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(event.currentTarget).entries());
+  const sourceReport = checkinGetReport(data.reportId);
+  const sourceAct = (sourceReport?.activities || []).find(a => a.id === data.activityId);
+  if (!sourceReport || !sourceAct) return closeModal();
+
+  const newLevel = data.level === 'cobertura' ? 'cobertura' : 'terreo';
+  const newLocation = String(data.location || '').trim();
+  const newAxis = String(data.axis || '').trim();
+  if (!newLocation) return;
+
+  const applyAll = data.applyAllDays === '1';
+  const recKey = (typeof checkinActivityRecurrenceKey === 'function')
+    ? checkinActivityRecurrenceKey(sourceReport.dh, sourceAct)
+    : '';
+
+  const modifiedById = new Map();
+  const applyTo = (rep, actId) => {
+    let clone = modifiedById.get(rep.id);
+    if (!clone) {
+      clone = structuredClone(rep);
+      modifiedById.set(rep.id, clone);
+    }
+    const target = (clone.activities || []).find(a => a.id === actId);
+    if (!target) return;
+    target.level = newLevel;
+    target.location = newLocation;
+    target.subArea = newLocation;
+    target.axis = newAxis;
+  };
+
+  if (applyAll && recKey && Array.isArray(checkinReports)) {
+    checkinReports.forEach(rep => {
+      if (rep.dh !== sourceReport.dh) return;
+      (rep.activities || []).forEach(act => {
+        const k = checkinActivityRecurrenceKey(rep.dh, act);
+        if (k && k === recKey) applyTo(rep, act.id);
+      });
+    });
+  } else {
+    applyTo(sourceReport, sourceAct.id);
+  }
+
+  const toPersist = [...modifiedById.values()];
+  if (toPersist.length && typeof checkinPersistReports === 'function') {
+    await checkinPersistReports(toPersist, { silent: true });
+  }
+  closeModal();
+  if (checkinMapState.floor !== newLevel) {
+    checkinMapState.floor = newLevel;
+    const fd = checkinMapState.data[newLevel];
+    if (fd) checkinMapState.vb = checkinMapTargetViewBox(fd, checkinMapState.focusDh);
+  }
+  if (typeof toast === 'function') {
+    toast(toPersist.length > 1
+      ? `Local atualizado no mapa para ${toPersist.length} dia(s) desta tarefa.`
+      : 'Local atualizado no Mapa Iluminado.');
+  }
+  renderCheckIn();
+}
+
 function checkinMapOpenInDaily(workDate, dh) {
   if (workDate) checkinSelectedDate = workDate;
   if (dh) checkinDhFilter = dh;
@@ -1379,38 +1965,59 @@ function checkinMapOpenInDaily(workDate, dh) {
 
 function checkinMapQuickAddExtra(dh, locationLabel) {
   if (dh && dh !== 'CENTRAL') checkinDhFilter = dh;
+  const mapFloor = checkinMapState.floor === 'cobertura' ? 'cobertura' : 'terreo';
   if (typeof checkinOpenStandaloneExtra === 'function') {
     checkinOpenStandaloneExtra().then(() => {
-      const locInput = document.querySelector('#modalRoot input[name="location"]');
-      if (locInput && locationLabel) locInput.value = locationLabel;
+      const form = document.querySelector('#modalRoot form');
+      const levelSel = form?.querySelector('select[name="level"]');
+      if (levelSel) {
+        levelSel.value = mapFloor;
+        checkinMapSyncCascadeForm(levelSel);
+      }
+      const locSel = form?.querySelector('[name="location"]');
+      if (locSel && locationLabel) {
+        if (locSel.tagName === 'SELECT') {
+          const dhVal = form?.querySelector('[name="dh"]')?.value || dh || '';
+          locSel.innerHTML = checkinMapBuildLocationSelectOptions(dhVal, mapFloor, locationLabel);
+        }
+        locSel.value = locationLabel;
+      }
     });
   }
 }
 
-/* ================= Lista Suspensa Padronizada de Locais ================= */
+/* ================= Lista Suspensa Padronizada por Nível + DH ================= */
 
-function checkinMapStandardLocations(dh = '') {
+function checkinMapStandardLocations(dh = '', level = '') {
   const normDh = checkinMapNormalizeDh(dh);
+  const normLevel = checkinMapNormalizeText(level);
+  const onlyTerreo = normLevel === 'TERREO' || normLevel === '1.00';
+  const onlyCobertura = normLevel === 'COBERTURA' || normLevel === 'ROOFTOP' || normLevel === '3.00';
   const n = normDh ? Number(normDh.replace(/\D+/g, '')) : 0;
   const pad = n ? String(n).padStart(2, '0') : 'XX';
-  const list = [];
+  const terreoList = [];
+  const coberturaList = [];
 
   if (n >= 1 && n <= 10) {
-    list.push(
+    terreoList.push(
       `Data Hall ${pad}`,
       `Fan Wall ${pad}A`,
       `Fan Wall ${pad}B`,
       `Corredor PDU ${pad}`,
-      `SUPERCORE`,
       `Corredor Gerador`,
+      `SUPERCORE`,
       `Salas Elétricas`,
-      `Salas RMUs`
+      `Salas RMUs`,
+      `MVSG ${pad}`,
+      `RISER ${pad}`
     );
-    for (let i = 1; i <= 6; i++) list.push(`Sala Elétrica ${n}.${i}`);
-    for (let i = 1; i <= 6; i++) list.push(`Sala RMU ${n}.${i}`);
-    if (n === 3) list.push('Sala Elétrica Z.1', 'Sala RMU Z.1', 'SC. 01');
-    if (n === 4) list.push('Sala Elétrica Z.2', 'Sala RMU Z.2', 'SCNR A');
-    list.push(
+    for (let i = 1; i <= 6; i++) terreoList.push(`Sala Elétrica ${n}.${i}`);
+    for (let i = 1; i <= 6; i++) terreoList.push(`Sala RMU ${n}.${i}`);
+    for (let i = 1; i <= 6; i++) terreoList.push(`Gerador ${n}.${i}`);
+    if (n === 3) terreoList.push('Sala Elétrica Z.1', 'Sala RMU Z.1', 'SC. 01');
+    if (n === 4) terreoList.push('Sala Elétrica Z.2', 'Sala RMU Z.2', 'SCNR A');
+
+    coberturaList.push(
       `Cobertura - CAG ${n} / Chillers`,
       `Cobertura - Anel Principal`,
       n % 2 === 1 ? `Cobertura - CAG Norte / Shafts Norte` : `Cobertura - CAG Sul / Shafts Sul`,
@@ -1423,35 +2030,209 @@ function checkinMapStandardLocations(dh = '') {
       `Dog House ${pad}F`
     );
   } else {
-    list.push(
-      'CORREDOR PDU',
-      'SALAS ELÉTRICAS',
-      'SALAS RMUS',
-      'CORREDOR GERADOR',
-      'SUPERCORE',
+    terreoList.push(
+      'Data Hall',
       'Fan Wall A',
       'Fan Wall B',
-      'Cobertura - Chillers / CAG',
-      'Cobertura - Anel Principal',
-      'Cobertura - CAG Norte / Shafts Norte',
-      'Cobertura - CAG Sul / Shafts Sul',
-      'Cobertura - Dog Houses',
+      'Corredor PDU',
+      'Corredor Gerador',
+      'SUPERCORE',
+      'Salas Elétricas',
+      'Salas RMUs',
       'Sala Elétrica Z.1',
       'Sala Elétrica Z.2',
       'Sala RMU Z.1',
       'Sala RMU Z.2',
       'SCNR A'
     );
+    coberturaList.push(
+      'Cobertura - Chillers / CAG',
+      'Cobertura - Anel Principal',
+      'Cobertura - CAG Norte / Shafts Norte',
+      'Cobertura - CAG Sul / Shafts Sul',
+      'Cobertura - Supercore',
+      'Panel Room',
+      'Dog Houses'
+    );
   }
-  return list;
+
+  if (onlyTerreo) return terreoList;
+  if (onlyCobertura) return coberturaList;
+  return [...terreoList, ...coberturaList];
+}
+
+function checkinMapBuildLocationSelectOptions(dh = '', level = 'terreo', currentValue = '') {
+  const std = checkinMapStandardLocations(dh, level);
+  const cur = String(currentValue || '').trim();
+  const curNorm = checkinMapNormalizeText(cur);
+  let matchedStd = '';
+  for (const item of std) {
+    if (curNorm && checkinMapNormalizeText(item) === curNorm) {
+      matchedStd = item;
+      break;
+    }
+  }
+  const opts = [];
+  opts.push(`<option value="" ${!cur ? 'selected' : ''}>Selecione a subárea / local...</option>`);
+  if (cur && !matchedStd) {
+    opts.push(`<option value="${esc(cur)}" selected>${esc(cur)}</option>`);
+  }
+  for (const item of std) {
+    const sel = matchedStd === item ? 'selected' : '';
+    opts.push(`<option value="${esc(item)}" ${sel}>${esc(item)}</option>`);
+  }
+  opts.push(`<option value="__custom__">✏️ Digitar outro local...</option>`);
+  return opts.join('');
+}
+
+function checkinMapBuildAxisSelectOptions(dh = '', currentValue = '') {
+  const std = checkinMapAxisOptionsForDh(dh);
+  const cur = String(currentValue || '').trim();
+  const curNorm = checkinMapNormalizeText(cur);
+  let matchedStd = '';
+  for (const item of std) {
+    const itemNorm = checkinMapNormalizeText(item);
+    if (curNorm && (itemNorm === curNorm || itemNorm === `EIXO ${curNorm}`)) {
+      matchedStd = item;
+      break;
+    }
+  }
+  const opts = [];
+  opts.push(`<option value="" ${!cur ? 'selected' : ''}>📐 Eixo (opc.)</option>`);
+  if (cur && !matchedStd) {
+    const label = /^eixo/i.test(cur) ? cur : `Eixo ${cur}`;
+    opts.push(`<option value="${esc(cur)}" selected>${esc(label)}</option>`);
+  }
+  for (const item of std) {
+    const sel = matchedStd === item ? 'selected' : '';
+    opts.push(`<option value="${esc(item)}" ${sel}>${esc(item)}</option>`);
+  }
+  opts.push(`<option value="__custom__">✏️ Outro eixo / trecho (ex: 44-48)...</option>`);
+  return opts.join('');
+}
+
+function checkinMapOnLocationSelectChange(selectEl, reportId = '') {
+  if (!selectEl) return;
+  if (selectEl.value === '__custom__') {
+    const typed = window.prompt('Digite o nome da subárea / sala (ex.: Sala Elétrica 4.2, Corredor Gerador):', '');
+    const clean = String(typed || '').trim();
+    if (clean) {
+      const opt = document.createElement('option');
+      opt.value = clean;
+      opt.textContent = clean;
+      selectEl.insertBefore(opt, selectEl.lastElementChild);
+      selectEl.value = clean;
+    } else {
+      selectEl.value = selectEl.dataset.prevValue || '';
+      return;
+    }
+  }
+  selectEl.dataset.prevValue = selectEl.value;
+  if (reportId && typeof checkinAutoSaveReport === 'function') {
+    checkinAutoSaveReport(reportId);
+  }
+}
+
+function checkinMapOnAxisSelectChange(selectEl, reportId = '') {
+  if (!selectEl) return;
+  if (selectEl.value === '__custom__') {
+    const typed = window.prompt('Digite o eixo ou trecho (ex.: 45, 44-48 ou Q-46):', '');
+    const clean = String(typed || '').trim();
+    if (clean) {
+      const opt = document.createElement('option');
+      opt.value = clean;
+      opt.textContent = /^eixo/i.test(clean) ? clean : `Eixo ${clean}`;
+      selectEl.insertBefore(opt, selectEl.lastElementChild);
+      selectEl.value = clean;
+    } else {
+      selectEl.value = selectEl.dataset.prevValue || '';
+      return;
+    }
+  }
+  selectEl.dataset.prevValue = selectEl.value;
+  if (reportId && typeof checkinAutoSaveReport === 'function') {
+    checkinAutoSaveReport(reportId);
+  }
+}
+
+function checkinMapOnInlineLevelChange(selectEl, reportId = '', dh = '') {
+  const row = selectEl?.closest ? selectEl.closest('[data-activity-id]') : null;
+  const locSel = row?.querySelector('select[data-activity-field="location"]');
+  const newLevel = selectEl?.value === 'cobertura' ? 'cobertura' : 'terreo';
+  if (locSel) {
+    const currentLoc = locSel.value === '__custom__' ? '' : locSel.value;
+    const validList = checkinMapStandardLocations(dh, newLevel).map(checkinMapNormalizeText);
+    const keepCurrent = currentLoc && validList.includes(checkinMapNormalizeText(currentLoc)) ? currentLoc : '';
+    locSel.innerHTML = checkinMapBuildLocationSelectOptions(dh, newLevel, keepCurrent);
+    locSel.dataset.prevValue = locSel.value;
+  }
+  if (reportId && typeof checkinAutoSaveReport === 'function') {
+    checkinAutoSaveReport(reportId);
+  }
+}
+
+function checkinMapSyncCascadeForm(triggerEl, locListId, axisListId) {
+  const form = triggerEl?.closest ? triggerEl.closest('form') : null;
+  const dh = form?.querySelector('[name="dh"]')?.value || '';
+  const level = form?.querySelector('[name="level"]')?.value || 'terreo';
+
+  const locEl = form?.querySelector('[name="location"]');
+  if (locEl && locEl.tagName === 'SELECT') {
+    const cur = locEl.value === '__custom__' ? '' : locEl.value;
+    const validList = checkinMapStandardLocations(dh, level).map(checkinMapNormalizeText);
+    const keepCur = cur && validList.includes(checkinMapNormalizeText(cur)) ? cur : '';
+    locEl.innerHTML = checkinMapBuildLocationSelectOptions(dh, level, keepCur);
+    locEl.dataset.prevValue = locEl.value;
+  } else {
+    const locDl = locListId ? document.getElementById(locListId) : null;
+    if (locDl) {
+      const std = checkinMapStandardLocations(dh, level);
+      locDl.innerHTML = std.map(v => `<option value="${esc(v)}">`).join('');
+    }
+    if (locEl) {
+      locEl.placeholder = level === 'cobertura'
+        ? 'Ex.: Cobertura - CAG 4 / Chillers, Anel Principal, Dog House 04A'
+        : 'Ex.: Corredor Gerador, Sala Elétrica 4.1, Fan Wall 04A';
+    }
+  }
+
+  const axisEl = form?.querySelector('[name="axis"]');
+  if (axisEl && axisEl.tagName === 'SELECT') {
+    const curAx = axisEl.value === '__custom__' ? '' : axisEl.value;
+    axisEl.innerHTML = checkinMapBuildAxisSelectOptions(dh, curAx);
+    axisEl.dataset.prevValue = axisEl.value;
+  } else if (axisListId) {
+    const axisDl = document.getElementById(axisListId);
+    if (axisDl) {
+      const opts = checkinMapAxisOptionsForDh(dh);
+      axisDl.innerHTML = opts.map(v => `<option value="${esc(v)}">`).join('');
+    }
+  }
 }
 
 function checkinMapUpdateLocationDatalist(selectEl, datalistId) {
+  const form = selectEl?.closest ? selectEl.closest('form') : null;
+  const level = form?.querySelector('[name="level"]')?.value || '';
   const dl = document.getElementById(datalistId);
   if (!dl) return;
   const dh = selectEl?.value || '';
-  const std = checkinMapStandardLocations(dh);
-  const extra = typeof checkinExtraSubAreas === 'function' ? checkinExtraSubAreas().map(s => s.name) : [];
-  const merged = [...new Set([...std, ...extra])];
-  dl.innerHTML = merged.map(v => `<option value="${esc(v)}">`).join('');
+  const std = checkinMapStandardLocations(dh, level);
+  dl.innerHTML = std.map(v => `<option value="${esc(v)}">`).join('');
+}
+
+function checkinMapPopulateInlineSuggestions(inputEl, dh, kind) {
+  const row = inputEl?.closest ? inputEl.closest('[data-activity-id]') : null;
+  const level = row?.querySelector('[data-activity-field="level"]')?.value || 'terreo';
+  const listId = kind === 'axis' ? 'checkinInlineAxisDatalist' : 'checkinInlineLocationDatalist';
+  let dl = document.getElementById(listId);
+  if (!dl) {
+    dl = document.createElement('datalist');
+    dl.id = listId;
+    document.body.appendChild(dl);
+  }
+  const opts = kind === 'axis'
+    ? checkinMapAxisOptionsForDh(dh)
+    : checkinMapStandardLocations(dh, level);
+  dl.innerHTML = opts.map(v => `<option value="${esc(v)}">`).join('');
+  inputEl.setAttribute('list', listId);
 }

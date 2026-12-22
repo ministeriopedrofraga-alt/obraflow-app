@@ -2444,10 +2444,28 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
 
   const taskDhPill = `<span class="checkin-task-dh-pill">${esc(report.dh || 'DH')}</span>`;
 
+  const taskLevel = activity.level
+    || (typeof checkinMapDetectFloor === 'function' ? checkinMapDetectFloor(report, activity) : 'terreo');
+  const locSelectOpts = typeof checkinMapBuildLocationSelectOptions === 'function'
+    ? checkinMapBuildLocationSelectOptions(report.dh || '', taskLevel, activity.location || '')
+    : `<option value="${esc(activity.location || '')}" selected>${esc(activity.location || 'Local / sala')}</option>`;
+  const axisSelectOpts = typeof checkinMapBuildAxisSelectOptions === 'function'
+    ? checkinMapBuildAxisSelectOptions(report.dh || '', activity.axis || '')
+    : `<option value="${esc(activity.axis || '')}" selected>${esc(activity.axis || 'Eixo (opc.)')}</option>`;
+
   return `<tr class="checkin-activity-row ${rowStateClass}" data-report-id="${esc(report.id)}" data-activity-id="${esc(activity.id)}">
     <td>${taskDhPill}${statusPill}${extraPill}${carryoverPill}<strong>${esc(activity.pstItem || (isExtra ? 'EXTRA' : '—'))}</strong><small>${esc(activity.scheduleId || (isExtra ? 'Atividade não programada' : 'Sem ID de cronograma'))}</small></td>
     <td>
-      <input class="checkin-inline-text strong" type="text" data-activity-field="location" value="${esc(activity.location || '')}" placeholder="Local / sala" onchange="checkinAutoSaveReport('${esc(report.id)}')">
+      <div class="checkin-loc-stack">
+        <div class="checkin-loc-top-row">
+          <select class="checkin-inline-level" data-activity-field="level" title="Nível / Pavimento no mapa" onchange="if(typeof checkinMapOnInlineLevelChange==='function')checkinMapOnInlineLevelChange(this,'${esc(report.id)}','${esc(report.dh || '')}');else checkinAutoSaveReport('${esc(report.id)}')">
+            <option value="terreo" ${taskLevel !== 'cobertura' ? 'selected' : ''}>🏢 Térreo</option>
+            <option value="cobertura" ${taskLevel === 'cobertura' ? 'selected' : ''}>❄️ Cobertura</option>
+          </select>
+          <select class="checkin-inline-axis" data-activity-field="axis" data-prev-value="${esc(activity.axis || '')}" title="Eixo estrutural no mapa" onchange="if(typeof checkinMapOnAxisSelectChange==='function')checkinMapOnAxisSelectChange(this,'${esc(report.id)}');else checkinAutoSaveReport('${esc(report.id)}')">${axisSelectOpts}</select>
+        </div>
+        <select class="checkin-inline-location-select" data-activity-field="location" data-prev-value="${esc(activity.location || '')}" title="Subárea / Local do projeto" onchange="if(typeof checkinMapOnLocationSelectChange==='function')checkinMapOnLocationSelectChange(this,'${esc(report.id)}');else checkinAutoSaveReport('${esc(report.id)}')">${locSelectOpts}</select>
+      </div>
       <textarea class="checkin-inline-textarea" rows="2" data-activity-field="activity" placeholder="Descrição da atividade" oninput="checkinResizeNote(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')">${esc(activity.activity || '')}</textarea>
       <div class="checkin-task-inline-meta">
         <select class="checkin-discipline-select" data-activity-field="discipline" onchange="checkinOnTaskDisciplineChange(this, '${esc(report.id)}')">${checkinSelectOptions(disciplineOptions, actDiscipline, 'Disciplina')}</select>
@@ -2468,7 +2486,7 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
     <td><textarea class="checkin-note-input ${((planned > 0 && executed < planned && (isClosed || isPartial || isSuspended)) || isSuspended) && !String(activity.notes || '').trim() ? 'checkin-problem-needed' : ''}" data-activity-field="notes" rows="2" oninput="checkinResizeNote(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')" placeholder="${isExtra ? 'Observação / motivo da atividade extra (opcional)' : (planned > 0 && executed < planned ? 'Obrigatório: escreva o motivo de não atingir o planejado' : 'Observação')}" maxlength="500">${esc(activity.notes || '')}</textarea></td>
     <td class="checkin-task-actions">
       <label class="checkin-task-field-label"><span>Empresa</span><select data-activity-field="contractor" onchange="checkinUpdateCardTotals(this); checkinAutoSaveReport('${esc(report.id)}')">${checkinSelectOptions(companies, taskContractor, 'Selecione a empresa')}</select></label>
-      <label class="checkin-task-field-label"><span data-crew-label>${esc(checkinActualCrewLabel(actDiscipline || report.discipline))}</span><input type="number" min="0" step="1" data-activity-field="actualCrew" value="${activity.actualCrew ?? ''}" placeholder="Pessoas" style="${isRunning ? 'border-color:#16a34a;' : ''}" oninput="checkinUpdateCardTotals(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')"></label>
+      <label class="checkin-task-field-label"><span data-crew-label>${esc(checkinActualCrewLabel(actDiscipline || report.discipline))}</span><input type="number" min="0" step="1" data-activity-field="actualCrew" value="${activity.actualCrew ?? ''}" placeholder="Pessoas" style="${isSuspended ? 'border-color:#dc2626;' : isRunning ? 'border-color:#16a34a;' : ''}" oninput="checkinUpdateCardTotals(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')"></label>
       <div class="checkin-task-equip-grid">
         <label class="checkin-task-field-label"><span>Qtd PTA</span><input type="number" min="0" step="1" data-activity-field="ptaCount" value="${activity.ptaCount ?? ''}" placeholder="0" oninput="checkinUpdateCardTotals(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')"></label>
         <label class="checkin-task-field-label"><span>Empilhadeira</span><input type="number" min="0" step="1" data-activity-field="forkliftCount" value="${activity.forkliftCount ?? ''}" placeholder="0" oninput="checkinUpdateCardTotals(this)" onchange="checkinAutoSaveReport('${esc(report.id)}')"></label>
@@ -2478,11 +2496,15 @@ function checkinRenderActivityRow(report, activity, companies = checkinCompanies
         <label class="checkin-task-field-label"><span>Término</span><input type="time" data-activity-field="checkoutTime" value="${esc(checkoutTimeVal)}"></label>
       </div>
       ${isRunning ? `
-        <div class="checkin-time-box running"><strong>● Entrada: ${checkinFormatTime(activity.checkinAt)}</strong><small>Check-in ativo — ajuste os horários acima e clique nos botões abaixo para salvar</small></div>
-        <button class="button button-green compact" onclick="checkinRegister('${esc(report.id)}','checkout','${esc(activity.id)}')">Registrar saída</button>
+        ${isSuspended
+          ? `<div class="checkin-time-box suspended"><strong>⏸ Suspensa · Entrada: ${checkinFormatTime(activity.checkinAt)}</strong><small>Atividade suspensa — ajuste os horários acima ou altere o status para retomar</small></div>`
+          : `<div class="checkin-time-box running"><strong>● Entrada: ${checkinFormatTime(activity.checkinAt)}</strong><small>Check-in ativo — ajuste os horários acima e clique nos botões abaixo para salvar</small></div>`}
+        <button class="button ${isSuspended ? 'button-outline' : 'button-green'} compact" onclick="checkinRegister('${esc(report.id)}','checkout','${esc(activity.id)}')">Registrar saída</button>
         <button class="button button-outline compact" onclick="checkinRegister('${esc(report.id)}','checkin','${esc(activity.id)}')">Salvar / atualizar entrada</button>
       ` : isClosed ? `
-        <div class="checkin-time-box closed"><strong>✓ Finalizada</strong><small>${activity.checkinAt && activity.checkoutAt ? `${checkinFormatTime(activity.checkinAt)} às ${checkinFormatTime(activity.checkoutAt)}` : timeSpanLabel || 'Concluída'}</small></div>
+        ${isSuspended
+          ? `<div class="checkin-time-box suspended"><strong>⏸ Suspensa</strong><small>${activity.checkinAt && activity.checkoutAt ? `${checkinFormatTime(activity.checkinAt)} às ${checkinFormatTime(activity.checkoutAt)}` : timeSpanLabel || 'Suspensa'}</small></div>`
+          : `<div class="checkin-time-box closed"><strong>✓ Finalizada</strong><small>${activity.checkinAt && activity.checkoutAt ? `${checkinFormatTime(activity.checkinAt)} às ${checkinFormatTime(activity.checkoutAt)}` : timeSpanLabel || 'Concluída'}</small></div>`}
         <button class="button button-outline compact" onclick="checkinRegister('${esc(report.id)}','checkout','${esc(activity.id)}')">Salvar / atualizar saída</button>
         <button class="button button-outline compact" onclick="checkinRegister('${esc(report.id)}','checkin','${esc(activity.id)}')">Salvar / atualizar entrada</button>
         <button class="button button-outline compact" onclick="checkinReopenTask('${esc(report.id)}','${esc(activity.id)}')">Reabrir tarefa</button>
@@ -3846,9 +3868,37 @@ function checkinOpenTaskEditor(recKey, startDate = '', endDate = '') {
     </tr>`;
   }).join('');
 
+  const sampleLevel = sample.level
+    || (typeof checkinMapDetectFloor === 'function' ? checkinMapDetectFloor(sampleReport, sample) : 'terreo');
+  const sampleDh = sampleReport.dh || '';
+  const sampleLocSelectOpts = typeof checkinMapBuildLocationSelectOptions === 'function'
+    ? checkinMapBuildLocationSelectOptions(sampleDh, sampleLevel, sample.location || '')
+    : `<option value="${esc(sample.location || '')}" selected>${esc(sample.location || '')}</option>`;
+  const sampleAxisSelectOpts = typeof checkinMapBuildAxisSelectOptions === 'function'
+    ? checkinMapBuildAxisSelectOptions(sampleDh, sample.axis || '')
+    : `<option value="${esc(sample.axis || '')}" selected>${esc(sample.axis || '')}</option>`;
+
   modal(`${modalHead(`Editar tarefa: ${sample.location || area}`, `${titleCode ? `${titleCode} · ` : ''}${sample.activity || 'Tarefa'} · Período: ${periodLabel}`)}
     <form class="checkin-task-editor-form" onsubmit="checkinSaveTaskEditor(event)">
       <div class="modal-body">
+        <section class="checkin-task-editor-loc-bar">
+          <input type="hidden" name="dh" value="${esc(sampleDh)}">
+          <label>
+            <span>Nível (Mapa)</span>
+            <select name="level" onchange="if(typeof checkinMapSyncCascadeForm==='function')checkinMapSyncCascadeForm(this)">
+              <option value="terreo" ${sampleLevel !== 'cobertura' ? 'selected' : ''}>🏢 Térreo (1.00)</option>
+              <option value="cobertura" ${sampleLevel === 'cobertura' ? 'selected' : ''}>❄️ Cobertura (3.00)</option>
+            </select>
+          </label>
+          <label>
+            <span>Subárea / Local (padrão do projeto — aplica em todos os dias)</span>
+            <select name="location" data-prev-value="${esc(sample.location || '')}" onchange="if(typeof checkinMapOnLocationSelectChange==='function')checkinMapOnLocationSelectChange(this)">${sampleLocSelectOpts}</select>
+          </label>
+          <label>
+            <span>Eixo (opcional)</span>
+            <select name="axis" data-prev-value="${esc(sample.axis || '')}" onchange="if(typeof checkinMapOnAxisSelectChange==='function')checkinMapOnAxisSelectChange(this)">${sampleAxisSelectOpts}</select>
+          </label>
+        </section>
         <section class="checkin-metrics" data-task-editor-summary style="margin-bottom:14px;"></section>
         <div class="checkin-activity-table-wrap">
           <table class="checkin-activity-table checkin-plan-table" style="min-width:760px;">
@@ -3935,8 +3985,13 @@ function checkinUpdateTaskEditorTotals() {
 
 async function checkinSaveTaskEditor(event) {
   event.preventDefault();
+  const form = event.currentTarget;
   const rows = [...document.querySelectorAll('[data-editor-row]')];
   if (!rows.length) return closeModal();
+
+  const sharedLevel = form?.querySelector('[name="level"]')?.value || '';
+  const sharedLocation = String(form?.querySelector('[name="location"]')?.value || '').trim();
+  const sharedAxis = String(form?.querySelector('[name="axis"]')?.value || '').trim();
 
   const modifiedById = new Map();
   const now = new Date().toISOString();
@@ -3953,6 +4008,15 @@ async function checkinSaveTaskEditor(event) {
     }
     const activity = (report.activities || []).find(item => item.id === activityId);
     if (!activity) return;
+
+    if (sharedLevel === 'terreo' || sharedLevel === 'cobertura') {
+      activity.level = sharedLevel;
+    }
+    if (sharedLocation) {
+      activity.location = sharedLocation;
+      activity.subArea = sharedLocation;
+    }
+    activity.axis = sharedAxis;
 
     const newUnit = String(row.querySelector('[data-ed-field="unit"]')?.value || activity.unit || 'm').trim();
     const newPlanned = checkinParseNumber(row.querySelector('[data-ed-field="plannedMeters"]')?.value);
@@ -4586,17 +4650,18 @@ async function checkinOpenStandaloneExtra() {
   const engineers = checkinAvailableEngineers();
   const companies = checkinCompanies();
   const defaultShift = checkinShiftFilter || 'Diurno';
+  const defaultLevel = (typeof checkinMapState !== 'undefined' && checkinMapState?.floor === 'cobertura') ? 'cobertura' : 'terreo';
   modal(`${modalHead('Planejar atividade extra', 'Registre uma tarefa fora da planilha semanal. Ela ficará identificada com a informação de Atividade Extra e seguirá o fluxo normal de check-in / check-out.')}
     <form class="checkin-manual-form" onsubmit="checkinAddStandaloneExtra(event)">
       <label><span>Data</span><input name="workDate" type="date" required value="${checkinSelectedDate}"></label>
-      <label><span>DH</span><select name="dh" required onchange="if(typeof checkinMapUpdateLocationDatalist==='function')checkinMapUpdateLocationDatalist(this,'checkinStandaloneSubAreasList')">${checkinSelectOptions(CHECKIN_DATA_HALLS, checkinDhFilter || '', 'Selecione')}</select></label>
+      <label><span>DH</span><select name="dh" required onchange="if(typeof checkinMapSyncCascadeForm==='function')checkinMapSyncCascadeForm(this)">${checkinSelectOptions(CHECKIN_DATA_HALLS, checkinDhFilter || '', 'Selecione')}</select></label>
+      <label><span>Nível / Pavimento</span><select name="level" required onchange="if(typeof checkinMapSyncCascadeForm==='function')checkinMapSyncCascadeForm(this)"><option value="terreo" ${defaultLevel !== 'cobertura' ? 'selected' : ''}>🏢 Térreo (1.00)</option><option value="cobertura" ${defaultLevel === 'cobertura' ? 'selected' : ''}>❄️ Cobertura (3.00)</option></select></label>
+      <label><span>Subárea / Local</span><select name="location" required onchange="if(typeof checkinMapOnLocationSelectChange==='function')checkinMapOnLocationSelectChange(this)">${typeof checkinMapBuildLocationSelectOptions === 'function' ? checkinMapBuildLocationSelectOptions(checkinDhFilter || '', defaultLevel, '') : '<option value="">Selecione</option>'}</select></label>
+      <label><span>Eixo (opcional)</span><select name="axis" onchange="if(typeof checkinMapOnAxisSelectChange==='function')checkinMapOnAxisSelectChange(this)">${typeof checkinMapBuildAxisSelectOptions === 'function' ? checkinMapBuildAxisSelectOptions(checkinDhFilter || '', '') : '<option value="">Eixo (opc.)</option>'}</select></label>
       <label><span>Disciplina</span><select name="discipline" required>${checkinSelectOptions(CHECKIN_DISCIPLINES, checkinDisciplineFilter || '', 'Selecione')}</select></label>
       <label><span>Turno</span><select name="shift" required><option value="Diurno" ${defaultShift === 'Diurno' ? 'selected' : ''}>☀️ Diurno</option><option value="Noturno" ${defaultShift === 'Noturno' ? 'selected' : ''}>🌙 Noturno</option></select></label>
       <label><span>Engenheiro</span><input name="engineer" list="checkinEngineersDatalist" required value="${esc(checkinEngineerFilter || (typeof currentUser !== 'undefined' && currentUser?.name ? currentUser.name : ''))}" placeholder="Selecione ou digite o engenheiro"><datalist id="checkinEngineersDatalist">${engineers.map(eng => `<option value="${esc(eng)}">`).join('')}</datalist></label>
       <label><span>Empreiteira</span><input name="contractor" list="checkinCompaniesDatalist" value="${esc(checkinCompanyFilter || '')}" placeholder="Selecione ou digite a empresa"><datalist id="checkinCompaniesDatalist">${companies.map(comp => `<option value="${esc(comp)}">`).join('')}</datalist></label>
-      <label><span>Local / sala</span><input name="location" list="checkinStandaloneSubAreasList" placeholder="Ex.: Sala Elétrica 4.1, Sala RMU 4.4, Fan Wall 04A, Cobertura - CAG 4"><datalist id="checkinStandaloneSubAreasList">${[...new Set([...(typeof checkinMapStandardLocations === 'function' ? checkinMapStandardLocations(checkinDhFilter || '') : []), ...checkinExtraSubAreas().map(sub => sub.name)])].map(name => `<option value="${esc(name)}">`).join('')}</datalist></label>
-      <label><span>Setor (opcional)</span><select name="sector">${checkinExtraSectorOptions()}</select></label>
-      <label><span>Subárea (opcional)</span><select name="subArea">${checkinExtraSubAreaOptions()}</select></label>
       <label class="wide"><span>Atividade / serviço</span><input name="activity" required placeholder="Descreva o serviço fora do planejamento"></label>
       ${checkinExtraReasonFields()}
       <label><span>Unidade</span><select name="unit">${CHECKIN_UNITS.map((value, index) => `<option value="${value}" ${index === 0 ? 'selected' : ''}>${value}</option>`).join('')}</select></label>
@@ -4632,9 +4697,13 @@ async function checkinAddStandaloneExtra(event) {
     if (data.contractor && !report.contractor) report.contractor = data.contractor;
   }
   const taskId = `${report.id}-extra-${Date.now().toString(36)}`;
+  const selectedLevel = data.level === 'cobertura' ? 'cobertura' : 'terreo';
+  const cleanLocation = checkinComposeExtraLocation(data.location, subArea, sector);
   const newActivity = {
-    id: taskId, pstItem: '', scheduleId: '', location: checkinComposeExtraLocation(data.location, subArea, sector),
-    sector: sector?.id || '', sectorName: sector?.name || '', subArea: subArea?.name || '', discipline: data.discipline,
+    id: taskId, pstItem: '', scheduleId: '', location: cleanLocation,
+    level: selectedLevel,
+    axis: String(data.axis || '').trim(),
+    sector: sector?.id || '', sectorName: sector?.name || '', subArea: subArea?.name || cleanLocation, discipline: data.discipline,
     shift: selectedShift,
     contractor: String(data.contractor || report.contractor || '').trim(),
     actualCrew: null,
@@ -4665,19 +4734,23 @@ async function checkinOpenManualActivity(reportId = '', isExtra = false) {
   const engineers = checkinAvailableEngineers();
   const companies = checkinCompanies();
   const defaultShift = checkinShiftFilter || checkinNormalizeShift(current.shift) || 'Diurno';
+  const defaultLevel = /cobertura|rooftop|cag|chiller/i.test(String(current.stage || ''))
+    || (typeof checkinMapState !== 'undefined' && checkinMapState?.floor === 'cobertura')
+    ? 'cobertura'
+    : 'terreo';
   modal(`${modalHead('Adicionar atividade extra', current.checkoutAt ? 'O diário fechado será reaberto para registrar esta atividade.' : 'Registre a atividade extra neste diário. Ela ficará identificada como Extra e seguirá o fluxo normal de check-in.')}
     <form class="checkin-manual-form" onsubmit="checkinAddManualActivity(event)">
       <input type="hidden" name="reportId" value="${esc(current.id)}">
       <input type="hidden" name="taskType" value="extra">
       <label><span>Data</span><input name="workDate" type="date" required value="${date}" readonly></label>
-      <label><span>DH</span><select name="dh" required onchange="if(typeof checkinMapUpdateLocationDatalist==='function')checkinMapUpdateLocationDatalist(this,'checkinManualSubAreasList')">${checkinSelectOptions(CHECKIN_DATA_HALLS, current.dh, 'Selecione')}</select></label>
+      <label><span>DH</span><select name="dh" required onchange="if(typeof checkinMapSyncCascadeForm==='function')checkinMapSyncCascadeForm(this)">${checkinSelectOptions(CHECKIN_DATA_HALLS, current.dh, 'Selecione')}</select></label>
+      <label><span>Nível / Pavimento</span><select name="level" required onchange="if(typeof checkinMapSyncCascadeForm==='function')checkinMapSyncCascadeForm(this)"><option value="terreo" ${defaultLevel !== 'cobertura' ? 'selected' : ''}>🏢 Térreo (1.00)</option><option value="cobertura" ${defaultLevel === 'cobertura' ? 'selected' : ''}>❄️ Cobertura (3.00)</option></select></label>
+      <label><span>Subárea / Local</span><select name="location" required onchange="if(typeof checkinMapOnLocationSelectChange==='function')checkinMapOnLocationSelectChange(this)">${typeof checkinMapBuildLocationSelectOptions === 'function' ? checkinMapBuildLocationSelectOptions(current.dh, defaultLevel, '') : '<option value="">Selecione</option>'}</select></label>
+      <label><span>Eixo (opcional)</span><select name="axis" onchange="if(typeof checkinMapOnAxisSelectChange==='function')checkinMapOnAxisSelectChange(this)">${typeof checkinMapBuildAxisSelectOptions === 'function' ? checkinMapBuildAxisSelectOptions(current.dh, '') : '<option value="">Eixo (opc.)</option>'}</select></label>
       <label><span>Disciplina</span><select name="discipline" required>${checkinSelectOptions(CHECKIN_DISCIPLINES, CHECKIN_DISCIPLINES.includes(current.discipline) ? current.discipline : 'Duto', 'Selecione')}</select></label>
       <label><span>Turno</span><select name="shift" required><option value="Diurno" ${defaultShift === 'Diurno' ? 'selected' : ''}>☀️ Diurno</option><option value="Noturno" ${defaultShift === 'Noturno' ? 'selected' : ''}>🌙 Noturno</option></select></label>
       <label><span>Engenheiro</span><input name="engineer" list="checkinManualEngineersList" required value="${esc(current.engineer)}"><datalist id="checkinManualEngineersList">${engineers.map(eng => `<option value="${esc(eng)}">`).join('')}</datalist></label>
       <label><span>Empreiteira</span><input name="contractor" list="checkinManualCompaniesList" value="${esc(current.contractor || '')}" placeholder="Empresa"><datalist id="checkinManualCompaniesList">${companies.map(comp => `<option value="${esc(comp)}">`).join('')}</datalist></label>
-      <label><span>Local / sala</span><input name="location" list="checkinManualSubAreasList" placeholder="Ex.: Sala Elétrica 4.1, Sala RMU 4.4, Fan Wall 04A, Cobertura - CAG 4"><datalist id="checkinManualSubAreasList">${[...new Set([...(typeof checkinMapStandardLocations === 'function' ? checkinMapStandardLocations(current.dh) : []), ...checkinExtraSubAreas().map(sub => sub.name)])].map(name => `<option value="${esc(name)}">`).join('')}</datalist></label>
-      <label><span>Setor (opcional)</span><select name="sector">${checkinExtraSectorOptions()}</select></label>
-      <label><span>Subárea (opcional)</span><select name="subArea">${checkinExtraSubAreaOptions()}</select></label>
       <label class="wide"><span>Atividade / serviço (texto livre)</span><input name="activity" required placeholder="Digite a descrição da atividade extra"></label>
       ${checkinExtraReasonFields()}
       <label><span>Unidade</span><select name="unit">${CHECKIN_UNITS.map((value, index) => `<option value="${value}" ${index === 0 ? 'selected' : ''}>${value}</option>`).join('')}</select></label>
@@ -4715,14 +4788,17 @@ async function checkinAddManualActivity(event) {
     });
   }
   const taskId = `${report.id}-extra-${Date.now().toString(36)}`;
+  const selectedLevel = data.level === 'cobertura' ? 'cobertura' : 'terreo';
+  const cleanLocation = checkinComposeExtraLocation(data.location, subArea, sector);
   const newActivity = {
     id: taskId, pstItem: '', scheduleId: '',
-    sector: sector?.id || '', sectorName: sector?.name || '', subArea: subArea?.name || '',
+    sector: sector?.id || '', sectorName: sector?.name || '', subArea: subArea?.name || cleanLocation,
     discipline: String(data.discipline || report.discipline || '').trim(),
     shift: selectedShift,
     contractor: String(data.contractor || report.contractor || '').trim(),
     actualCrew: null,
-    location: checkinComposeExtraLocation(data.location, subArea, sector), activity: data.activity.trim(), unit: data.unit.trim() || 'm',
+    level: selectedLevel,
+    location: cleanLocation, axis: String(data.axis || '').trim(), activity: data.activity.trim(), unit: data.unit.trim() || 'm',
     plannedMeters: checkinParseNumber(data.plannedMeters), executedMeters: 0,
     isExtra: data.taskType === 'extra',
     status: 'Não iniciado',
